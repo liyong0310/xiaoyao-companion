@@ -2,18 +2,22 @@
 
 ## 项目概述
 
-陪伴独居老人的智能机器人：M260C 硬件唤醒词「小药小药」+ 语音对话（在线 DeepSeek / 离线 Ollama 自动切换），并复用「物联网智能药盒」的用药提醒能力。
+陪伴独居老人的智能机器人：M260C 硬件唤醒词「小药小药」+ 本地语音识别（`arecord` + VAD + `faster-whisper`）+ 语音对话（在线 DeepSeek / 离线 Ollama 自动切换）+ 本地离线 VITS 语音播报（`sherpa-onnx`）。
+
+> 注：用药提醒与云端 MQTT/后端联动属于与 `iot-smart-medicine-box` 的后续集成规划，当前仓库代码暂未包含相关实现。
 
 ## 代码结构
 
 | 文件 | 作用 |
 |---|---|
-| `main.py` | 唤醒/聊天状态机（`--wake` 硬件唤醒 / `--mic` 一直听） |
-| `wake.py` | M260C 串口唤醒（ttyACM0，握手 0x01→0xFF ACK，唤醒事件 0x04） |
-| `asr.py` | faster-whisper 语音识别（VAD 自动起停） |
-| `chat.py` | 对话大脑（在线 DeepSeek + 离线 Ollama 自动切换） |
-| `persona.py` | 人设系统提示词 |
-| `tts.py` | 本地离线 VITS 语音合成（sherpa-onnx） |
+| `companion/main.py` | 唤醒/聊天/文字状态机（`--wake` / `--mic` / 默认文字，`--no-voice`） |
+| `companion/wake.py` | M260C 串口唤醒（`ttyACM0`，握手 `0x01→0xFF` ACK，帧校验与重同步，心跳/断线重连，唤醒事件 `0x04`） |
+| `companion/asr.py` | `arecord` + VAD + `faster-whisper` 语音识别（兼容 Python 3.13+，无 `audioop` 依赖） |
+| `companion/chat.py` | 对话大脑（在线 DeepSeek + 熔断冷却回退离线 Ollama + 双端兜底） |
+| `companion/persona.py` | 人设系统提示词 |
+| `companion/tts.py` | 本地离线 VITS 语音合成（`sherpa-onnx`），支持 `XIAOYAO_AUDIO_DEVICE` 指定输出设备 |
+| `tests/` | 纯离线 `pytest` 单元测试（无硬件依赖） |
+| `requirements.txt` / `README.md` | Python 依赖声明与使用文档 |
 
 ## 运行
 
@@ -21,24 +25,25 @@
 source ~/.bashrc                      # 加载 DEEPSEEK_API_KEY
 python3 -m companion.main --wake      # 硬件唤醒模式（推荐）
 python3 -m companion.main --mic       # 一直听模式（无唤醒词）
+python3 -m companion.main --no-voice  # 文字对话模式（关闭语音播报）
+python3 -m companion.wake             # 刷写 M260C 唤醒词
 ```
 
 ## 依赖
 
-- **硬件**：M260C 麦克风阵列（串口 ttyACM0 + XFM 音频）、USB 喇叭。
-- **Python 包**：pyserial、faster-whisper、sherpa-onnx、soundfile、paho-mqtt。
-- **本地模型**（`~/models/`，不上传 Git）：faster-whisper-small、vits-zh-aishell3。
+- **硬件**：M260C 麦克风阵列（串口 `/dev/ttyACM0` + XFM 音频）、USB 喇叭。
+- **系统依赖**：`alsa-utils`（`arecord` / `aplay`）、`pulseaudio-utils`（`paplay`）、`libsndfile1`。
+- **Python 包**（见 `requirements.txt`）：`pyserial`、`faster-whisper`、`sherpa-onnx`、`soundfile`（开发测试另需 `pytest`）。
+- **本地模型**（`~/models/`，不上传 Git）：`faster-whisper-small`、`vits-zh-aishell3`。
 - **在线**：`DEEPSEEK_API_KEY`；**离线**：Ollama + `qwen2.5:7b`。
-- **云端**：阿里云后端 `47.100.15.167:8000`（与药盒共用，见 iot-smart-medicine-box 仓库）。
 
 ## 密钥（不上传 Git）
 
-- `DEEPSEEK_API_KEY` → `~/.bashrc`。
-- VL 密钥（`Q问_VL_Key.txt`）等单独拷贝。
+- `DEEPSEEK_API_KEY` → `~/.bashrc` 或本地 `.env`（严禁硬编码或提交到 Git）。
+- 云端后端地址与服务密钥均通过本地环境变量配置，不在文档或代码中记录生产 IP。
 
 ## 已知坑
 
-- M260C USB 反复掉线（-71）：直插板子 USB 口 + 好线；串口掉线可软件重置（authorized 切换）救回。
+- M260C USB 反复掉线（-71）：直插板子 USB 口 + 好线；串口掉线可软件重置（authorized 切换）救回，重连后 ALSA 卡号可能漂移，`asr.py` 会在设备失败时自动重新探测。
 - **唤醒串口读取必须是后台常驻线程**，聊天期间也要持续 ACK 握手，否则唤醒会失灵。
-- 用户服务 `Linger=no`，板子重启后需登录才自动启动；要无人值守需开 Linger。
-- OCR 图片需缩到约 640 宽才稳定出文字（若复用药盒的 OCR 能力）。
+- 用户服务 `Linger=no`，板子重启后需登录才自动启动；要无人值守需开 Linger，并通过 `XIAOYAO_AUDIO_DEVICE` 指定 USB 喇叭避免 `paplay` 不可用时回退到 HDMI 输出。

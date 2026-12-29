@@ -1,0 +1,10 @@
+# 核心运行依赖（Python >= 3.10）
+# 系统级音频依赖（Ubuntu / Jetson）：
+#   sudo apt-get install -y alsa-utils pulseaudio-utils libsndfile1
+pyserial>=3.5
+faster-whisper>=1.0.0
+sherpa-onnx>=1.10.0
+soundfile>=0.12.1
+
+# 离线单元测试（可选，开发环境安装）：
+# pytest>=8.0.0

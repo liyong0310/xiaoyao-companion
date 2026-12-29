@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
+.pytest_cache/
 .venv/
 venv/
 env/
@@ -11,6 +12,9 @@ env/
 *.env
 *.key
 *Key*.txt
+*key*.txt
+*Secret*
+*secret*
 credentials/
 
 # 本地模型权重（不上传）
