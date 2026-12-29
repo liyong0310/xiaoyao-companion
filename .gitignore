@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+env/
+
+# 密钥与本地配置（不上传）
+.env
+*.env
+*.key
+*Key*.txt
+credentials/
+
+# 本地模型权重（不上传）
+*.onnx
+*.gguf
+models/
