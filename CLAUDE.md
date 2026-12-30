@@ -18,6 +18,7 @@
 | `companion/tts.py` | 本地离线 VITS 语音合成（`sherpa-onnx`），支持 `XIAOYAO_AUDIO_DEVICE` 指定输出设备 |
 | `tests/` | 纯离线 `pytest` 单元测试（无硬件依赖） |
 | `requirements.txt` / `README.md` | Python 依赖声明与使用文档 |
+| mobile/ | 手机端 Flutter APP（远程控制 + 摄像头监控），归「手机端开发」bot 负责，仅该目录归其修改 |
 
 ## 运行
 
