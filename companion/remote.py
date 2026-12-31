@@ -18,6 +18,7 @@ import json
 import logging
 import os
 import queue
+import socket
 import threading
 import time
 from typing import Callable
@@ -419,6 +420,25 @@ class RemoteHTTPServer(ThreadingHTTPServer):
         try:
             request.settimeout(1.0)  # 拒绝路径也不能阻塞 accept 线程
             request.sendall(head + body)
+            # 半关闭后短时间读掉客户端已发送的请求数据，避免带未读数据 close 触发 RST
+            try:
+                request.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            deadline = time.monotonic() + 0.05
+            drained = 0
+            while drained < 8192:
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    break
+                request.settimeout(remain)
+                try:
+                    chunk = request.recv(4096)
+                except OSError:
+                    break
+                if not chunk:
+                    break
+                drained += len(chunk)
         except OSError:
             pass
         finally:
@@ -478,6 +498,7 @@ class _RemoteRequestHandler(BaseHTTPRequestHandler):
         self._request_started = time.monotonic()
         self._response_status: int | None = None
         self._response_sent = False
+        self._body_consumed = False
         try:
             super().handle_one_request()
         except (BrokenPipeError, ConnectionResetError):
@@ -494,6 +515,42 @@ class _RemoteRequestHandler(BaseHTTPRequestHandler):
                     )
                 except Exception:
                     pass
+        finally:
+            self._drain_unread_body()
+
+    def _drain_unread_body(self) -> None:
+        """响应后关闭连接前，尽量读掉小体积未读请求体，避免 TCP RST 吞掉响应。
+
+        仅处理 <=16KB 且声明了 Content-Length 的请求；最多等待 0.05s，
+        防止慢速/恶意客户端拖住连接槽。超大 body（413）不读取。
+        """
+        if getattr(self, "_body_consumed", True):
+            return
+        headers = getattr(self, "headers", None)
+        if not headers:
+            return
+        length_header = headers.get("Content-Length")
+        if not length_header:
+            return
+        try:
+            remaining = int(length_header.strip())
+        except (TypeError, ValueError):
+            return
+        if remaining <= 0 or remaining > MAX_BODY_BYTES:
+            return
+        try:
+            deadline = time.monotonic() + 0.05
+            while remaining > 0:
+                remain = deadline - time.monotonic()
+                if remain <= 0:
+                    break
+                self.connection.settimeout(remain)
+                chunk = self.rfile.read(remaining)
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+        except (OSError, ValueError):
+            pass
 
     def send_response(self, code: int, message: str | None = None) -> None:
         self._response_status = int(code)
@@ -743,6 +800,7 @@ class _RemoteRequestHandler(BaseHTTPRequestHandler):
             return
 
         raw = self.rfile.read(length) if length else b""
+        self._body_consumed = True
         if len(raw) != length:
             self._send_error(400, "invalid_request", "请求体不完整")
             return
