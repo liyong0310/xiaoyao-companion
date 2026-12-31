@@ -38,7 +38,8 @@ class RemoteControlPanel extends StatelessWidget {
             ),
             const SizedBox(height: 4),
             Text(
-              '当前为 Mock 模拟实现，后续可替换为真实 HTTP/MQTT 接口。',
+              '控制指令发送到当前连接的服务；接口返回 200 仅表示已受理，'
+              '设备模式以随后刷新的状态为准。',
               style: theme.textTheme.bodySmall,
             ),
             const SizedBox(height: 12),
@@ -87,9 +88,87 @@ class RemoteControlPanel extends StatelessWidget {
   }
 
   Future<void> _run(BuildContext context, RemoteCommand command) async {
-    final result = await controller.executeCommand(command);
+    Map<String, Object?>? params;
+    if (command == RemoteCommand.playReminder) {
+      final text = await _askReminderText(context);
+      if (text == null || !context.mounted) return;
+      params = <String, Object?>{'text': text};
+    }
+    final result = await controller.executeCommand(command, params: params);
     if (!context.mounted) return;
     showResultSnackBar(context, result.message, success: result.success);
+  }
+
+  Future<String?> _askReminderText(BuildContext context) {
+    return showDialog<String>(
+      context: context,
+      builder: (_) => const _ReminderTextDialog(),
+    );
+  }
+}
+
+/// 播放提醒前的文本输入与本地校验（trim 后 1~200 字符）。
+class _ReminderTextDialog extends StatefulWidget {
+  const _ReminderTextDialog();
+
+  @override
+  State<_ReminderTextDialog> createState() => _ReminderTextDialogState();
+}
+
+class _ReminderTextDialogState extends State<_ReminderTextDialog> {
+  final GlobalKey<FormState> _formKey = GlobalKey<FormState>();
+  final TextEditingController _controller = TextEditingController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  String? _validate(String? value) {
+    final text = (value ?? '').trim();
+    if (text.isEmpty) return '提醒内容不能为空';
+    if (text.runes.length > 200) return '提醒内容不能超过 200 个字符';
+    return null;
+  }
+
+  void _submit() {
+    if (!(_formKey.currentState?.validate() ?? false)) return;
+    Navigator.of(context).pop(_controller.text.trim());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('播放提醒'),
+      content: Form(
+        key: _formKey,
+        child: TextFormField(
+          key: const Key('reminder-text-field'),
+          controller: _controller,
+          autofocus: true,
+          minLines: 1,
+          maxLines: 3,
+          decoration: const InputDecoration(
+            labelText: '提醒内容',
+            helperText: '发送前去除首尾空白，长度 1~200 个字符',
+          ),
+          validator: _validate,
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('reminder-cancel'),
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('reminder-confirm'),
+          onPressed: _submit,
+          child: const Text('播放提醒'),
+        ),
+      ],
+    );
   }
 }
 

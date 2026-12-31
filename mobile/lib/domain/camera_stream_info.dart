@@ -2,7 +2,8 @@
 enum CameraConnectionStatus {
   connecting('连接中'),
   connected('已连接'),
-  disconnected('已断开');
+  disconnected('已断开'),
+  unavailable('摄像头不可用');
 
   const CameraConnectionStatus(this.label);
 

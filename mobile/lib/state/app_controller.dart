@@ -76,6 +76,9 @@ class AppController extends ChangeNotifier {
       (status) {
         if (!_isCurrent(generation)) return;
         _connectionStatus = status;
+        if (status == ConnectionStatus.offline) {
+          _deviceStatus = null;
+        }
         _notify();
       },
       onError: (Object _) {},

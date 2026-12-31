@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  一期按接口契约 v1.0 通过局域网明文 HTTP 访问 Jetson（companion/remote.py 默认 http://）。
+  Android 的 domain-config 只能配置域名，无法枚举用户在界面输入的局域网 IP，因此这里
+  放行明文；应用仅应配置可信局域网内的 Jetson 地址。Jetson 端支持 TLS 后，可在连接配置中
+  开启 HTTPS/TLS，并在后续收紧该配置。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>

@@ -3,7 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import '../state/app_controller.dart';
 import 'app_snackbar.dart';
 
-/// 设备状态卡片：在线状态、当前模式、麦克风/摄像头/扬声器等（Mock 数据，可刷新）。
+/// 设备状态卡片：在线状态、当前模式、麦克风/摄像头/扬声器等（可刷新）。
 class DeviceStatusCard extends StatelessWidget {
   const DeviceStatusCard({super.key, required this.controller});
 

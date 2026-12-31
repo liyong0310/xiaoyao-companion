@@ -173,8 +173,9 @@ class _ConnectionPageState extends State<ConnectionPage> {
                     controller: _streamPathController,
                     decoration: const InputDecoration(
                       labelText: '视频流路径（可选）',
-                      hintText: '/stream',
-                      helperText: r'可留空；填写时需以 / 开头，不能含 //、.. 或 \',
+                      hintText: '/api/v1/camera/stream',
+                      helperText:
+                          r'留空默认 /api/v1/camera/stream；填写时需以 / 开头，不能含 //、.. 或 \',
                       prefixIcon: Icon(Icons.stream),
                     ),
                     validator: ConfigValidator.validateStreamPath,
@@ -211,7 +212,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
                       key: const Key('use-tls-switch'),
                       secondary: const Icon(Icons.lock_outline),
                       title: const Text('使用 HTTPS/TLS'),
-                      subtitle: const Text('预留开关，待 Jetson 端确认；当前 Mock 阶段仅保存配置'),
+                      subtitle: const Text('开启后以 https:// 连接；默认 http:// 仅限可信局域网'),
                       value: _useTls,
                       onChanged: busy
                           ? null
@@ -261,7 +262,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
                   const SizedBox(height: 12),
                   Text(
                     '非敏感配置保存在应用支持目录，访问令牌写入系统安全存储（Android Keystore / iOS Keychain），不会上传。'
-                    '接入真实接口前请与 Jetson 端确认协议、端口与鉴权方式，并优先启用 HTTPS/TLS。',
+                    '默认按接口契约 v1.0 通过局域网 HTTP 明文连接，仅限可信网络使用；Jetson 端支持 TLS 后建议开启 HTTPS/TLS。',
                     style: theme.textTheme.bodySmall,
                   ),
                 ],

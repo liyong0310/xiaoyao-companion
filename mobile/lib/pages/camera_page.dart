@@ -58,7 +58,9 @@ class _CameraPageState extends State<CameraPage> {
       if (!mounted || generation != _connectGeneration) return;
       setState(() {
         _streamInfo = null;
-        _status = CameraConnectionStatus.disconnected;
+        _status = error is RemoteServiceException && error.code == 'unavailable'
+            ? CameraConnectionStatus.unavailable
+            : CameraConnectionStatus.disconnected;
         _error = error is RemoteServiceException
             ? error.message
             : '摄像头连接失败，请检查设备与网络';
@@ -153,7 +155,8 @@ class _CameraPageState extends State<CameraPage> {
                         ),
                       ],
                     ),
-                    CameraConnectionStatus.disconnected => Column(
+                    CameraConnectionStatus.disconnected ||
+                    CameraConnectionStatus.unavailable => Column(
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         const Icon(
@@ -162,9 +165,11 @@ class _CameraPageState extends State<CameraPage> {
                           color: Colors.white54,
                         ),
                         const SizedBox(height: 8),
-                        const Text(
-                          '视频流已断开',
-                          style: TextStyle(color: Colors.white70),
+                        Text(
+                          _status == CameraConnectionStatus.unavailable
+                              ? '摄像头不可用'
+                              : '视频流已断开',
+                          style: const TextStyle(color: Colors.white70),
                         ),
                         if (_error != null)
                           Padding(
@@ -248,7 +253,8 @@ class _CameraStatusChip extends StatelessWidget {
     final color = switch (status) {
       CameraConnectionStatus.connecting => scheme.primary,
       CameraConnectionStatus.connected => Colors.green.shade700,
-      CameraConnectionStatus.disconnected => scheme.error,
+      CameraConnectionStatus.disconnected ||
+      CameraConnectionStatus.unavailable => scheme.error,
     };
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),

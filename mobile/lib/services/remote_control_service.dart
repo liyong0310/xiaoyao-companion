@@ -43,10 +43,12 @@ typedef RemoteControlServiceFactory =
 /// 服务层异常（带用户可读消息）。
 ///
 /// 只有本异常的 [message] 可以展示到 UI；其他底层异常由调用方映射为通用脱敏提示。
+/// [code] 为可选的契约错误码（如 `unavailable` 表示摄像头未接入），供界面区分子状态。
 class RemoteServiceException implements Exception {
-  const RemoteServiceException(this.message);
+  const RemoteServiceException(this.message, {this.code});
 
   final String message;
+  final String? code;
 
   @override
   String toString() => message;
