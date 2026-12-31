@@ -383,6 +383,41 @@ def test_handler_body_read_timeout_returns_400_json(make_server, monkeypatch, ca
     assert "超时" in caplog.text
 
 
+def test_write_header_timeout_does_not_send_second_response(
+    server, monkeypatch, caplog
+):
+    caplog.set_level(logging.WARNING, logger="companion.remote")
+    svc, _ = server
+
+    def raise_timeout(self, code, message=None):
+        raise TimeoutError("write timed out")
+
+    monkeypatch.setattr(remote._RemoteRequestHandler, "send_response", raise_timeout)
+    with socket.create_connection(("127.0.0.1", svc.port), timeout=3) as sock:
+        sock.settimeout(2.0)
+        sock.sendall(
+            (
+                "GET /api/v1/health HTTP/1.0\r\n"
+                f"Authorization: Bearer {TOKEN}\r\n"
+                "Host: 127.0.0.1\r\n\r\n"
+            ).encode("utf-8")
+        )
+        chunks = []
+        while True:
+            data = sock.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+
+    assert b"".join(chunks) == b""  # 写响应头超时后直接关闭，不二次输出 400
+    assert "写远程控制响应超时" in caplog.text
+    assert "读取远程控制请求超时" not in caplog.text
+
+    # 恢复后服务仍可正常响应
+    monkeypatch.undo()
+    assert http_request(svc.port, "GET", "/api/v1/health").status == 200
+
+
 def test_concurrency_limit_returns_503_when_slots_full(make_server, caplog):
     caplog.set_level(logging.WARNING, logger="companion.remote")
     svc, _ = make_server(max_connections=1)
@@ -409,38 +444,68 @@ def test_concurrency_limit_returns_503_when_slots_full(make_server, caplog):
         sock.close()
 
 
-def test_auth_failure_rate_limit_delays_and_resets(make_server, monkeypatch, caplog):
+def test_auth_failure_tracking_is_non_blocking_and_resets(
+    make_server, monkeypatch, caplog
+):
     caplog.set_level(logging.WARNING, logger="companion.remote")
-    slept: list[float] = []
-    monkeypatch.setattr(remote.time, "sleep", lambda seconds: slept.append(seconds))
     svc, _ = make_server()
     wrong = "wrong-token-xyz-123"
 
-    for _ in range(4):
+    def forbid_sleep(seconds):
+        raise AssertionError("401 限流不应阻塞 sleep 占用并发槽")
+
+    monkeypatch.setattr(remote.time, "sleep", forbid_sleep)
+
+    # 连续失败达到阈值仍立即返回 401（无 sleep），并记录一次阈值告警
+    for _ in range(5):
         res = http_request(svc.port, "GET", "/api/v1/health", token=wrong)
         assert_error(res, 401, "unauthorized")
-    assert slept == []
-
-    # 第 5 次起按 IP 递增退避，但仍返回 401
-    assert http_request(svc.port, "GET", "/api/v1/health", token=wrong).status == 401
-    assert slept == [pytest.approx(0.1)]
-    assert http_request(svc.port, "GET", "/api/v1/health", token=wrong).status == 401
-    assert slept[-1] == pytest.approx(0.2)
-    assert len(slept) == 2
-
-    # 成功鉴权后重置该 IP 失败计数
-    assert http_request(svc.port, "GET", "/api/v1/health").status == 200
-    assert http_request(svc.port, "GET", "/api/v1/health", token=wrong).status == 401
-    assert len(slept) == 2
-
-    # 退避封顶
-    delays = [svc.server.note_auth_failure("10.0.0.9") for _ in range(30)]
-    assert delays[:4] == [0.0, 0.0, 0.0, 0.0]
-    assert delays[4] == pytest.approx(0.1)
-    assert max(delays) == remote.AUTH_FAILURE_MAX_BACKOFF_SEC
-    assert "鉴权连续失败" in caplog.text
+        assert res.headers.get("www-authenticate") == "Bearer"
+    assert "鉴权连续失败 5 次" in caplog.text
     assert wrong not in caplog.text
     assert TOKEN not in caplog.text
+
+    # 成功鉴权后重置该 IP 计数
+    assert http_request(svc.port, "GET", "/api/v1/health").status == 200
+    assert svc.server.note_auth_failure("127.0.0.1") == 1
+
+
+def test_auth_failure_window_throttled_log_and_oldest_eviction(make_server, caplog):
+    caplog.set_level(logging.WARNING, logger="companion.remote")
+    svc, _ = make_server()
+    now = [100.0]
+    svc.server._clock = lambda: now[0]
+
+    # 窗口内递增，达到阈值记日志；间隔内节流不重复告警
+    counts = [svc.server.note_auth_failure("10.0.0.1") for _ in range(5)]
+    assert counts == [1, 2, 3, 4, 5]
+    log_count = caplog.text.count("鉴权连续失败")
+    assert log_count == 1
+    assert svc.server.note_auth_failure("10.0.0.1") == 6
+    assert caplog.text.count("鉴权连续失败") == 1
+    now[0] += remote.AUTH_FAILURE_LOG_INTERVAL_SEC + 0.1
+    assert svc.server.note_auth_failure("10.0.0.1") == 7
+    assert caplog.text.count("鉴权连续失败") == 2
+
+    # 超过窗口重新计数
+    now[0] += remote.AUTH_FAILURE_WINDOW_SEC + 0.1
+    assert svc.server.note_auth_failure("10.0.0.1") == 1
+
+    # 超过上限按最旧失败时间淘汰，不整表清空
+    svc2, _ = make_server()
+    clock = [0.0]
+    svc2.server._clock = lambda: clock[0]
+    for i in range(remote.AUTH_FAILURE_MAX_IPS):
+        clock[0] += 1.0
+        svc2.server.note_auth_failure(f"10.1.{i // 256}.{i % 256}")
+    assert len(svc2.server._auth_failures) == remote.AUTH_FAILURE_MAX_IPS
+    assert "10.1.0.0" in svc2.server._auth_failures
+    clock[0] += 1.0
+    svc2.server.note_auth_failure("10.9.9.9")
+    assert len(svc2.server._auth_failures) == remote.AUTH_FAILURE_MAX_IPS
+    assert "10.1.0.0" not in svc2.server._auth_failures
+    assert "10.1.0.1" in svc2.server._auth_failures
+    assert "10.9.9.9" in svc2.server._auth_failures
 
 
 # ---------------------------------------------------------------------------
@@ -466,7 +531,7 @@ def test_status_is_memory_snapshot_and_reflects_modes(server, monkeypatch):
     data = res.json
     assert set(data) == {
         "online", "mode", "microphoneReady", "cameraReady",
-        "speakerReady", "firmwareVersion", "updatedAt",
+        "speakerReady", "firmwareVersion", "uptimeSeconds", "updatedAt",
     }
     assert data["online"] is True
     assert data["mode"] == "idle"
@@ -474,6 +539,8 @@ def test_status_is_memory_snapshot_and_reflects_modes(server, monkeypatch):
     assert data["cameraReady"] is False
     assert data["speakerReady"] is False
     assert data["firmwareVersion"] == SERVICE_VERSION
+    assert isinstance(data["uptimeSeconds"], int)
+    assert data["uptimeSeconds"] >= 0
     assert re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", data["updatedAt"])
     updated = datetime.strptime(data["updatedAt"], "%Y-%m-%dT%H:%M:%SZ").replace(
         tzinfo=timezone.utc
@@ -491,6 +558,22 @@ def test_status_is_memory_snapshot_and_reflects_modes(server, monkeypatch):
     assert data["microphoneReady"] is False
     assert data["speakerReady"] is True
     assert data["cameraReady"] is False
+
+
+def test_health_and_status_share_uptime_source(make_server):
+    now = [1000.0]
+    controller = RemoteController(
+        microphone_ready=lambda: True,
+        speaker_ready=lambda: True,
+        clock=lambda: now[0],
+    )
+    svc, _ = make_server(controller)
+    now[0] = 1007.8
+    health = http_request(svc.port, "GET", "/api/v1/health").json
+    status = http_request(svc.port, "GET", "/api/v1/status").json
+    assert health["uptimeSeconds"] == 7
+    assert status["uptimeSeconds"] == 7
+    assert controller.status_snapshot()["uptimeSeconds"] == 7
 
 
 def test_camera_stream_returns_503_json_without_stream(server):
@@ -1211,6 +1294,22 @@ def test_build_remote_controller_readiness_callbacks():
     # --no-voice：speaker=None → speakerReady=False
     controller_no_voice = main._build_remote_controller(rec, None, "idle")
     assert controller_no_voice.status_snapshot()["speakerReady"] is False
+
+
+def test_play_remote_announcement_discards_pending_queue_on_entry():
+    controller = RemoteController(speaker_ready=lambda: True)
+    # 模拟 poll_command 取出后、进入 reminder 前的微秒窗口内又入队一条命令
+    assert controller.dispatch_command(COMMAND_TEST_ANNOUNCEMENT, {}) == "已开始"
+    speaker = RecordingSpeaker(mode_provider=lambda: controller.mode)
+    main._play_remote_announcement(
+        {"command": COMMAND_TEST_ANNOUNCEMENT, "params": {}},
+        speaker=speaker,
+        controller=controller,
+    )
+    assert speaker.spoken == [main.TEST_ANNOUNCEMENT_TEXT]
+    assert speaker.mode_during_speak == ["reminder"]
+    assert controller.mode == "idle"
+    assert controller.poll_command() is None  # 残留命令已随进入 reminder 被丢弃
 
 
 def test_play_remote_announcement_stop_cancels_and_restores_mode():

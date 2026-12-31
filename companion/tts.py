@@ -88,7 +88,11 @@ class Speaker:
         cleaned = _clean_text(text)
         if not cleaned:
             return False
+        if stop_event is not None and stop_event.is_set():
+            return False
         with self._lock:
+            if stop_event is not None and stop_event.is_set():
+                return False
             tmp_wav: str | None = None
             try:
                 audio = self._engine.generate(cleaned, sid=self._sid, speed=1.0)

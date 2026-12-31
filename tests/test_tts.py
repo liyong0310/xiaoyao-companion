@@ -171,10 +171,26 @@ def test_speak_returns_false_when_all_players_fail_and_cleans_tmp_file(monkeypat
     assert not os.path.exists(written[0])
 
 
-def test_speak_returns_false_when_cancelled_after_generation(monkeypatch):
+def test_speak_returns_false_when_stop_event_set_before_or_during_generation(monkeypatch):
+    # 已取消时不进入耗时 VITS 合成
     spk, generated, written = _make_speaker_with_fake_engine(monkeypatch)
     stop_event = threading.Event()
     stop_event.set()
+    assert spk.speak("测试", stop_event=stop_event) is False
+    assert generated == []
+    assert written == []
+
+    # 合成期间被取消：完成后不再写文件/播放
+    spk, generated, written = _make_speaker_with_fake_engine(monkeypatch)
+    stop_event = threading.Event()
+    original_generate = spk._engine.generate
+
+    def generate_then_cancel(text, sid=0, speed=1.0):
+        audio = original_generate(text, sid=sid, speed=speed)
+        stop_event.set()
+        return audio
+
+    spk._engine.generate = generate_then_cancel
     assert spk.speak("测试", stop_event=stop_event) is False
     assert generated == ["测试"]
     assert written == []

@@ -239,7 +239,7 @@ def _play_remote_announcement(item: dict, speaker, controller) -> None:
         logger.warning("忽略空播报内容 (command=%s)", command)
         return
     previous_mode = controller.mode
-    stop_event = controller.begin_activity("reminder")
+    stop_event = controller.begin_activity("reminder", discard_pending=True)
     try:
         logger.info(
             "远程播报开始 (command=%s, reminderId=%s)",
