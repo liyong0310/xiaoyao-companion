@@ -4,6 +4,9 @@
 - 仅监听局域网，明文 HTTP，固定 Bearer token；token 来自 XIAOYAO_REMOTE_TOKEN。
 - HTTP 线程只做鉴权/校验/入队 + 状态读取；主循环是唯一命令消费者。
 - 本模块不 import wake.py/asr.py/tts.py，只依赖注入的 RemoteController 接口。
+- 环境变量：XIAOYAO_REMOTE_TOKEN（必填，空则不启动）、XIAOYAO_REMOTE_HOST
+  （默认 0.0.0.0）、XIAOYAO_REMOTE_PORT（默认 8080）、XIAOYAO_CAMERA_DEVICE
+  （二期预留，一期不启用摄像头）。
 """
 from __future__ import annotations
 
@@ -36,6 +39,17 @@ MIN_TOKEN_LEN = 16
 MAX_BODY_BYTES = 16 * 1024
 MAX_REMINDER_TEXT = 200
 MAX_REMINDER_ID = 64
+
+# 单连接读写超时（秒）：防止慢速/半开连接永久占用线程
+DEFAULT_REQUEST_TIMEOUT_SEC = 10.0
+# 并发连接上限：超限直接 503 JSON
+DEFAULT_MAX_CONNECTIONS = 32
+# 在途命令有效期（秒）：主循环取出时超过该时长视为过期并丢弃
+COMMAND_TTL_SEC = 5.0
+# 未授权失败按 IP 的简单退避参数
+AUTH_FAILURE_THRESHOLD = 5
+AUTH_FAILURE_BACKOFF_STEP_SEC = 0.1
+AUTH_FAILURE_MAX_BACKOFF_SEC = 1.0
 
 COMMAND_WAKE = "wake_conversation"
 COMMAND_STOP = "stop_conversation"
@@ -152,6 +166,7 @@ class RemoteController:
         initial_mode: str = "idle",
         microphone_ready: Callable[[], bool] | None = None,
         speaker_ready: Callable[[], bool] | None = None,
+        clock: Callable[[], float] | None = None,
     ):
         if initial_mode not in VALID_MODES:
             raise ValueError(f"无效 mode: {initial_mode}")
@@ -161,6 +176,7 @@ class RemoteController:
         self._queue: queue.Queue = queue.Queue(maxsize=1)
         self._microphone_ready = microphone_ready or (lambda: False)
         self._speaker_ready = speaker_ready or (lambda: False)
+        self._clock = clock or time.monotonic
 
     # ---- 主循环侧接口 ----
     @property
@@ -174,14 +190,30 @@ class RemoteController:
         with self._lock:
             self._mode = mode
 
-    def begin_activity(self, mode: str) -> threading.Event:
-        """进入 chatting/reminder：清理取消标志并返回本次活动的 cancel 事件。"""
+    def begin_activity(self, mode: str, *,
+                       discard_pending: bool = False) -> threading.Event:
+        """进入 chatting/reminder：清理取消标志并返回本次活动的 cancel 事件。
+
+        discard_pending=True 时在同一把锁内先丢弃队列中残留的 idle 命令，
+        避免硬件唤醒与远程入队竞态导致对话结束后执行过期命令。
+        """
         if mode not in VALID_MODES:
             raise ValueError(f"无效 mode: {mode}")
+        discarded: list[str | None] = []
         with self._lock:
+            if discard_pending:
+                while True:
+                    try:
+                        item = self._queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    discarded.append(item.get("command"))
             self._cancel_event.clear()
             self._mode = mode
-            return self._cancel_event
+            event = self._cancel_event
+        for command in discarded:
+            logger.info("进入 %s 前丢弃在途远程命令: %s", mode, command)
+        return event
 
     def end_activity(self, restore_mode: str = "idle") -> None:
         """结束活动并回落到指定 mode（reminder 回落到播放前状态）。"""
@@ -192,11 +224,29 @@ class RemoteController:
             self._cancel_event.clear()
 
     def poll_command(self) -> dict | None:
-        """主循环非阻塞取出唯一在途命令。"""
-        try:
-            return self._queue.get_nowait()
-        except queue.Empty:
-            return None
+        """主循环非阻塞取出唯一在途命令；过期或非 idle 状态下的命令直接丢弃。"""
+        while True:
+            try:
+                item = self._queue.get_nowait()
+            except queue.Empty:
+                return None
+            command = item.get("command")
+            with self._lock:
+                mode = self._mode
+            if mode != "idle":
+                logger.warning(
+                    "丢弃非 idle（%s）状态下的在途远程命令: %s", mode, command
+                )
+                continue
+            enqueued_at = item.get("_enqueuedAt")
+            if enqueued_at is not None:
+                age = self._clock() - enqueued_at
+                if age > COMMAND_TTL_SEC:
+                    logger.warning(
+                        "丢弃过期远程命令: %s（已等待 %.1fs）", command, age
+                    )
+                    continue
+            return {"command": command, "params": item.get("params", {})}
 
     # ---- HTTP 侧接口 ----
     def status_snapshot(self) -> dict:
@@ -267,17 +317,26 @@ class RemoteController:
                 return "当前无进行中的对话"
 
         # play_reminder / test_announcement：仅 idle 可入队（一期 --mic 不支持）
+        # 优先级：409（mode 非 idle）→ 503（无可用 speaker）；外部回调在锁外调用。
         with self._lock:
             if self._mode != "idle":
                 raise RemoteApiError(409, "busy", "设备正忙，请稍后再试")
-            if not self._speaker_ready():
+        speaker_ready = self._speaker_ready()
+        with self._lock:
+            if self._mode != "idle":
+                raise RemoteApiError(409, "busy", "设备正忙，请稍后再试")
+            if not speaker_ready:
                 raise RemoteApiError(503, "unavailable", "语音播报不可用")
             self._enqueue_locked(command, payload)
             return "已开始"
 
     def _enqueue_locked(self, command: str, params: dict) -> None:
         try:
-            self._queue.put_nowait({"command": command, "params": params})
+            self._queue.put_nowait({
+                "command": command,
+                "params": params,
+                "_enqueuedAt": self._clock(),
+            })
         except queue.Full:
             raise RemoteApiError(409, "busy", "上一条指令仍在处理中") from None
 
@@ -286,25 +345,96 @@ class RemoteHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, server_address, controller: RemoteController, token: str):
+    def __init__(self, server_address, controller: RemoteController, token: str,
+                 max_connections: int = DEFAULT_MAX_CONNECTIONS):
+        if max_connections < 1:
+            raise ValueError("max_connections 必须 >= 1")
         self.controller = controller
         self.token_bytes = token.encode("utf-8")
         self.started_monotonic = time.monotonic()
+        self.max_connections = int(max_connections)
+        self._connection_slots = threading.BoundedSemaphore(self.max_connections)
+        self._capacity_lock = threading.Lock()
+        self._active_connections = 0
         self._auth_failures_lock = threading.Lock()
-        self._consecutive_auth_failures = 0
+        self._auth_failures: dict[str, int] = {}
         super().__init__(server_address, _RemoteRequestHandler)
 
-    def note_auth_failure(self) -> None:
-        with self._auth_failures_lock:
-            self._consecutive_auth_failures += 1
-            count = self._consecutive_auth_failures
-        if count >= 5 and (count == 5 or count % 10 == 0):
-            logger.warning("远程控制接口连续鉴权失败 %d 次，请检查令牌配置", count)
+    @property
+    def active_connections(self) -> int:
+        with self._capacity_lock:
+            return self._active_connections
 
-    def note_auth_success(self) -> None:
-        if self._consecutive_auth_failures:
-            with self._auth_failures_lock:
-                self._consecutive_auth_failures = 0
+    def process_request(self, request, client_address) -> None:
+        if not self._connection_slots.acquire(blocking=False):
+            self._reject_over_capacity(request, client_address)
+            return
+        with self._capacity_lock:
+            self._active_connections += 1
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            with self._capacity_lock:
+                self._active_connections -= 1
+            self._connection_slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address) -> None:
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self._capacity_lock:
+                self._active_connections -= 1
+            self._connection_slots.release()
+
+    def _reject_over_capacity(self, request, client_address) -> None:
+        host = client_address[0] if client_address else "-"
+        logger.warning(
+            "远程控制并发连接数达到上限（%d），拒绝新连接（客户端 %s）",
+            self.max_connections, host,
+        )
+        body = json.dumps(
+            _error_payload("unavailable", "并发连接过多"), ensure_ascii=False
+        ).encode("utf-8")
+        head = (
+            b"HTTP/1.0 503 Service Unavailable\r\n"
+            b"Content-Type: application/json; charset=utf-8\r\n"
+            + f"Content-Length: {len(body)}\r\n".encode("ascii")
+            + b"Cache-Control: no-store\r\n"
+            b"Connection: close\r\n\r\n"
+        )
+        try:
+            request.sendall(head + body)
+        except OSError:
+            pass
+        finally:
+            self.shutdown_request(request)
+
+    def note_auth_failure(self, client_ip: str) -> float:
+        """记录按 IP 的连续鉴权失败，返回需延迟的秒数（逐次递增，封顶）。"""
+        with self._auth_failures_lock:
+            count = self._auth_failures.get(client_ip, 0) + 1
+            self._auth_failures[client_ip] = count
+            if len(self._auth_failures) > 1024:
+                # 防止异常大量来源 IP 导致内存增长
+                self._auth_failures = {client_ip: count}
+        if count >= AUTH_FAILURE_THRESHOLD and (
+            count == AUTH_FAILURE_THRESHOLD or count % 10 == 0
+        ):
+            logger.warning(
+                "远程控制接口鉴权连续失败 %d 次（客户端 %s），请检查令牌配置",
+                count, client_ip,
+            )
+        if count < AUTH_FAILURE_THRESHOLD:
+            return 0.0
+        delay = AUTH_FAILURE_BACKOFF_STEP_SEC * (count - AUTH_FAILURE_THRESHOLD + 1)
+        return min(delay, AUTH_FAILURE_MAX_BACKOFF_SEC)
+
+    def note_auth_success(self, client_ip: str) -> None:
+        if not self._auth_failures:
+            return
+        with self._auth_failures_lock:
+            self._auth_failures.pop(client_ip, None)
 
     def handle_error(self, request, client_address):
         host = client_address[0] if client_address else "-"
@@ -314,6 +444,8 @@ class RemoteHTTPServer(ThreadingHTTPServer):
 class _RemoteRequestHandler(BaseHTTPRequestHandler):
     server: RemoteHTTPServer  # type: ignore[assignment]
     # 保持默认 protocol_version（HTTP/1.0），响应显式 Content-Length
+    # 单连接读写超时：慢速/半开连接不会永久占用线程（BaseHTTPRequestHandler 捕获 TimeoutError）
+    timeout = DEFAULT_REQUEST_TIMEOUT_SEC
 
     # ---- 日志：只记方法 + 路径（不含 query）+ 状态码 + 耗时 ----
     def handle_one_request(self) -> None:
@@ -324,6 +456,9 @@ class _RemoteRequestHandler(BaseHTTPRequestHandler):
             super().handle_one_request()
         except (BrokenPipeError, ConnectionResetError):
             logger.debug("远程控制客户端连接中断")
+        except TimeoutError:
+            logger.warning("远程控制请求读取/写入超时，关闭连接")
+            self.close_connection = True
         except Exception:
             logger.exception("处理远程控制请求时发生未预期异常")
             if not getattr(self, "_response_sent", False):
@@ -352,7 +487,15 @@ class _RemoteRequestHandler(BaseHTTPRequestHandler):
         logger.info("%s %s %s %.1fms", method, path, status, elapsed_ms)
 
     def log_error(self, format: str, *args) -> None:
-        # 统一走 JSON 错误响应；避免默认日志把查询串等写进日志
+        # 统一走 JSON 错误响应；日志只记录错误类型与安全访问行，不写原始请求内容
+        try:
+            text = format % args if args else str(format)
+        except Exception:
+            text = str(format)
+        if "timed out" in text.lower() or "timeout" in text.lower():
+            logger.warning("远程控制请求读取/写入超时，关闭连接")
+        else:
+            logger.warning("远程控制请求处理错误")
         self.log_message(format, *args)
 
     # ---- 统一 JSON 响应/错误 ----
@@ -379,6 +522,9 @@ class _RemoteRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            except TimeoutError:
+                logger.warning("写远程控制响应超时，关闭连接")
+                self.close_connection = True
 
     def _send_error(
         self,
@@ -390,7 +536,10 @@ class _RemoteRequestHandler(BaseHTTPRequestHandler):
         self._send_json(status, _error_payload(code, message), headers=headers)
 
     def _send_unauthorized(self) -> None:
-        self.server.note_auth_failure()
+        client_ip = self.client_address[0] if self.client_address else "-"
+        delay = self.server.note_auth_failure(client_ip)
+        if delay > 0:
+            time.sleep(delay)
         self._send_error(
             401,
             "unauthorized",
@@ -481,7 +630,8 @@ class _RemoteRequestHandler(BaseHTTPRequestHandler):
             if not self._is_authorized():
                 self._send_unauthorized()
                 return
-            self.server.note_auth_success()
+            client_ip = self.client_address[0] if self.client_address else "-"
+            self.server.note_auth_success(client_ip)
 
             path = self._request_path()
             allow = _ALLOWED_METHODS.get(path)
@@ -509,6 +659,17 @@ class _RemoteRequestHandler(BaseHTTPRequestHandler):
                 self._send_error(404, "not_found", "接口不存在")
         except RemoteApiError as exc:
             self._send_error(exc.status, exc.code, exc.message)
+        except TimeoutError:
+            logger.warning(
+                "读取远程控制请求超时，关闭连接（%s %s）",
+                method, self._request_path(),
+            )
+            self.close_connection = True
+            if not getattr(self, "_response_sent", False):
+                try:
+                    self._send_error(400, "invalid_request", "请求超时")
+                except Exception:
+                    pass
         except (BrokenPipeError, ConnectionResetError):
             logger.debug("远程控制客户端连接中断")
         except Exception:
@@ -595,12 +756,16 @@ class RemoteService:
         token: str,
         host: str = DEFAULT_HOST,
         port: int = DEFAULT_PORT,
+        max_connections: int = DEFAULT_MAX_CONNECTIONS,
     ):
         token_trimmed = token.strip() if isinstance(token, str) else ""
         if not token_trimmed:
             raise ValueError("远程控制 token 不能为空")
         self._server = RemoteHTTPServer(
-            (host, port), controller=controller, token=token_trimmed
+            (host, port),
+            controller=controller,
+            token=token_trimmed,
+            max_connections=max_connections,
         )
         self._thread: threading.Thread | None = None
         self._shutdown_done = False

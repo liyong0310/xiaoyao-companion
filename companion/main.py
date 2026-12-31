@@ -197,8 +197,8 @@ def _build_remote_controller(recognizer, speaker,
 
 
 def _remote_wake_chat(brain, speaker, recognizer, history, controller) -> str:
-    """远程/硬件唤醒后进入对话：先清取消标志，结束时回 idle。"""
-    stop_event = controller.begin_activity("chatting")
+    """远程/硬件唤醒后进入对话：清取消标志、丢弃残留 idle 命令，结束回 idle。"""
+    stop_event = controller.begin_activity("chatting", discard_pending=True)
     try:
         _speak(speaker, "我在呢，想聊点什么？", stop_event)
         if stop_event.is_set():
@@ -209,6 +209,20 @@ def _remote_wake_chat(brain, speaker, recognizer, history, controller) -> str:
         )
     finally:
         controller.end_activity("idle")
+
+
+def _wake_conversation_with_waker(brain, speaker, recognizer, history,
+                                  waker, controller) -> str:
+    """唤醒事件与对话的显式清理：wait_for_wake 使用 clear_first=False，
+    因此进入前（远程唤醒时可能挂起硬件唤醒）与退出后（对话期间到来的唤醒）
+    都必须 clear_wake()，避免丢失轮询间的唤醒或退出后立刻二次唤醒。"""
+    waker.clear_wake()
+    try:
+        return _remote_wake_chat(
+            brain, speaker, recognizer, history, controller
+        )
+    finally:
+        waker.clear_wake()
 
 
 def _play_remote_announcement(item: dict, speaker, controller) -> None:
@@ -269,11 +283,13 @@ def run(voice: bool = True, mic: bool = False, wake: bool = False) -> None:
             remote_service = remote.start_remote_service(controller)
             while True:
                 try:
-                    # 0.2s 超时轮询：兼顾硬件唤醒事件与远程命令队列
-                    if waker.wait_for_wake(timeout=0.2) is not None:
+                    # 0.2s 超时轮询：兼顾硬件唤醒事件与远程命令队列。
+                    # clear_first=False 保留两次轮询之间到来的硬件唤醒事件，
+                    # 由 _wake_conversation_with_waker 在进入/退出对话时显式清理。
+                    if waker.wait_for_wake(timeout=0.2, clear_first=False) is not None:
                         print("🔔 已唤醒！")
-                        result = _remote_wake_chat(
-                            brain, speaker, recognizer, history, controller
+                        result = _wake_conversation_with_waker(
+                            brain, speaker, recognizer, history, waker, controller
                         )
                         if result == "quit":
                             break
@@ -283,11 +299,10 @@ def run(voice: bool = True, mic: bool = False, wake: bool = False) -> None:
                         continue
                     command = item.get("command")
                     if command == remote.COMMAND_WAKE:
-                        # 先清理唤醒事件，避免退出对话后立刻再次被唤醒
-                        waker.clear_wake()
+                        # 进入前显式 clear_wake()，避免挂起的硬件唤醒/退出后立刻再唤醒
                         print("🔔 已唤醒（远程指令）！")
-                        result = _remote_wake_chat(
-                            brain, speaker, recognizer, history, controller
+                        result = _wake_conversation_with_waker(
+                            brain, speaker, recognizer, history, waker, controller
                         )
                         if result == "quit":
                             break

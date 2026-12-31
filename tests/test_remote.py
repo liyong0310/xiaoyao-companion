@@ -77,6 +77,18 @@ def http_request(port: int, method: str, path: str, *, body: bytes | None = None
         conn.close()
 
 
+def parse_raw_response(raw: bytes) -> tuple[int, dict, bytes]:
+    head, _, body = raw.partition(b"\r\n\r\n")
+    lines = head.split(b"\r\n")
+    status = int(lines[0].split(b" ", 2)[1])
+    headers = {}
+    for line in lines[1:]:
+        if b":" in line:
+            k, v = line.split(b":", 1)
+            headers[k.decode("latin1").lower()] = v.decode("latin1").strip()
+    return status, headers, body
+
+
 def raw_http(port: int, request_bytes: bytes) -> tuple[int, dict, bytes]:
     with socket.create_connection(("127.0.0.1", port), timeout=3) as sock:
         sock.sendall(request_bytes)
@@ -90,16 +102,7 @@ def raw_http(port: int, request_bytes: bytes) -> tuple[int, dict, bytes]:
             if not data:
                 break
             chunks.append(data)
-    raw = b"".join(chunks)
-    head, _, body = raw.partition(b"\r\n\r\n")
-    lines = head.split(b"\r\n")
-    status = int(lines[0].split(b" ", 2)[1])
-    headers = {}
-    for line in lines[1:]:
-        if b":" in line:
-            k, v = line.split(b":", 1)
-            headers[k.decode("latin1").lower()] = v.decode("latin1").strip()
-    return status, headers, body
+    return parse_raw_response(b"".join(chunks))
 
 
 def raw_post_headers(port: int, header_lines: list[str], body: bytes = b"") -> tuple[int, dict, bytes]:
@@ -119,13 +122,18 @@ def make_server():
     services: list[RemoteService] = []
 
     def _make(controller: RemoteController | None = None,
-              token: str = TOKEN) -> tuple[RemoteService, RemoteController]:
+              token: str = TOKEN,
+              max_connections: int = remote.DEFAULT_MAX_CONNECTIONS,
+              ) -> tuple[RemoteService, RemoteController]:
         if controller is None:
             controller = RemoteController(
                 microphone_ready=lambda: True,
                 speaker_ready=lambda: True,
             )
-        svc = RemoteService(controller, token=token, host="127.0.0.1", port=0)
+        svc = RemoteService(
+            controller, token=token, host="127.0.0.1", port=0,
+            max_connections=max_connections,
+        )
         svc.start()
         services.append(svc)
         return svc, controller
@@ -314,6 +322,125 @@ def test_access_log_has_no_query_or_token(server, caplog):
     assert "ms" in log_text
     assert secret_query not in log_text
     assert TOKEN not in log_text
+
+
+def test_handler_socket_timeout_closes_idle_connection(make_server, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger="companion.remote")
+    monkeypatch.setattr(remote._RemoteRequestHandler, "timeout", 0.2)
+    svc, _ = make_server()
+
+    sock = socket.create_connection(("127.0.0.1", svc.port), timeout=3)
+    try:
+        sock.settimeout(2.0)
+        started = time.monotonic()
+        data = sock.recv(1)
+        elapsed = time.monotonic() - started
+    finally:
+        sock.close()
+
+    assert data == b""  # 服务端主动关闭半开连接
+    assert elapsed < 2.0
+    assert "超时" in caplog.text
+    # 超时连接不影响后续请求
+    assert http_request(svc.port, "GET", "/api/v1/health").status == 200
+
+
+def test_handler_body_read_timeout_returns_400_json(make_server, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger="companion.remote")
+    monkeypatch.setattr(remote._RemoteRequestHandler, "timeout", 0.2)
+    svc, _ = make_server()
+
+    sock = socket.create_connection(("127.0.0.1", svc.port), timeout=3)
+    try:
+        request = (
+            "POST /api/v1/commands HTTP/1.0\r\n"
+            f"Authorization: Bearer {TOKEN}\r\n"
+            "Host: 127.0.0.1\r\n"
+            "Content-Type: application/json\r\n"
+            "Content-Length: 100\r\n\r\n"
+            '{"command"'
+        ).encode("utf-8")
+        sock.sendall(request)
+        sock.settimeout(2.0)
+        chunks = []
+        started = time.monotonic()
+        while True:
+            data = sock.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+        elapsed = time.monotonic() - started
+    finally:
+        sock.close()
+
+    assert elapsed < 2.0
+    status, headers, body = parse_raw_response(b"".join(chunks))
+    assert status == 400
+    assert headers.get("content-type", "").startswith("application/json")
+    parsed = json.loads(body.decode("utf-8"))
+    assert parsed["success"] is False
+    assert parsed["error"]["code"] == "invalid_request"
+    assert "超时" in caplog.text
+
+
+def test_concurrency_limit_returns_503_when_slots_full(make_server, caplog):
+    caplog.set_level(logging.WARNING, logger="companion.remote")
+    svc, _ = make_server(max_connections=1)
+
+    sock = socket.create_connection(("127.0.0.1", svc.port), timeout=3)
+    try:
+        deadline = time.monotonic() + 2.0
+        while svc.server.active_connections < 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert svc.server.active_connections == 1
+
+        rejected = http_request(svc.port, "GET", "/api/v1/health")
+        assert_error(rejected, 503, "unavailable")
+        assert "并发" in rejected.json["message"]
+        assert "并发连接数达到上限" in caplog.text
+
+        sock.close()
+        deadline = time.monotonic() + 2.0
+        while svc.server.active_connections > 0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert svc.server.active_connections == 0
+        assert http_request(svc.port, "GET", "/api/v1/health").status == 200
+    finally:
+        sock.close()
+
+
+def test_auth_failure_rate_limit_delays_and_resets(make_server, monkeypatch, caplog):
+    caplog.set_level(logging.WARNING, logger="companion.remote")
+    slept: list[float] = []
+    monkeypatch.setattr(remote.time, "sleep", lambda seconds: slept.append(seconds))
+    svc, _ = make_server()
+    wrong = "wrong-token-xyz-123"
+
+    for _ in range(4):
+        res = http_request(svc.port, "GET", "/api/v1/health", token=wrong)
+        assert_error(res, 401, "unauthorized")
+    assert slept == []
+
+    # 第 5 次起按 IP 递增退避，但仍返回 401
+    assert http_request(svc.port, "GET", "/api/v1/health", token=wrong).status == 401
+    assert slept == [pytest.approx(0.1)]
+    assert http_request(svc.port, "GET", "/api/v1/health", token=wrong).status == 401
+    assert slept[-1] == pytest.approx(0.2)
+    assert len(slept) == 2
+
+    # 成功鉴权后重置该 IP 失败计数
+    assert http_request(svc.port, "GET", "/api/v1/health").status == 200
+    assert http_request(svc.port, "GET", "/api/v1/health", token=wrong).status == 401
+    assert len(slept) == 2
+
+    # 退避封顶
+    delays = [svc.server.note_auth_failure("10.0.0.9") for _ in range(30)]
+    assert delays[:4] == [0.0, 0.0, 0.0, 0.0]
+    assert delays[4] == pytest.approx(0.1)
+    assert max(delays) == remote.AUTH_FAILURE_MAX_BACKOFF_SEC
+    assert "鉴权连续失败" in caplog.text
+    assert wrong not in caplog.text
+    assert TOKEN not in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -644,15 +771,16 @@ def test_stop_bypasses_full_queue_in_chatting_and_reminder(server):
     res = post_command(svc.port, {"command": "stop_conversation"})
     assert_200(res, "已请求停止")
     assert cancel_event.is_set()
+    controller.set_mode("idle")
     assert controller.poll_command()["command"] == COMMAND_WAKE
 
     # reminder + 队列中仍有在途命令：stop 仍 200 并置位取消事件
-    controller.set_mode("idle")
     assert_200(post_command(svc.port, {"command": "test_announcement"}))
     cancel_event = controller.begin_activity("reminder")
     res = post_command(svc.port, {"command": "stop_conversation"})
     assert_200(res, "已请求停止")
     assert cancel_event.is_set()
+    controller.set_mode("idle")
     assert controller.poll_command()["command"] == COMMAND_TEST_ANNOUNCEMENT
 
 
@@ -671,6 +799,121 @@ def test_dispatch_command_raises_for_unknown_command():
         controller.dispatch_command("nope", {})
     assert exc.value.status == 400
     assert exc.value.code == "invalid_request"
+
+
+@pytest.mark.parametrize(
+    "mode, speaker_ready, payload, expected_status, expected_code",
+    [
+        # 400（参数校验）优先于 409/503
+        ("chatting", True, {"command": "play_reminder", "params": {}}, 400, "invalid_request"),
+        ("listening", True, {"command": "play_reminder", "params": {"text": "   "}}, 400, "invalid_request"),
+        ("idle", False, {"command": "play_reminder", "params": {"text": "字" * 201}}, 400, "invalid_request"),
+        ("chatting", True, {"command": "unknown_cmd"}, 400, "invalid_request"),
+        # 409（忙碌）优先于 503（无 speaker）
+        ("chatting", True, {"command": "play_reminder", "params": {"text": "提醒"}}, 409, "busy"),
+        ("reminder", False, {"command": "test_announcement"}, 409, "busy"),
+        ("listening", False, {"command": "play_reminder", "params": {"text": "提醒"}}, 409, "busy"),
+        # idle 下无 speaker → 503
+        ("idle", False, {"command": "test_announcement"}, 503, "unavailable"),
+        ("idle", False, {"command": "play_reminder", "params": {"text": "提醒"}}, 503, "unavailable"),
+    ],
+)
+def test_command_validation_priority(make_server, mode, speaker_ready, payload,
+                                     expected_status, expected_code):
+    controller = RemoteController(
+        microphone_ready=lambda: True, speaker_ready=lambda: speaker_ready,
+    )
+    controller.set_mode(mode)
+    svc, _ = make_server(controller)
+    res = post_command(svc.port, payload)
+    if expected_status == 409:
+        assert_error(res, 409, "busy")
+    elif expected_status == 503:
+        assert_error(res, 503, "unavailable")
+    else:
+        assert_error(res, expected_status, expected_code)
+    assert controller.poll_command() is None
+
+
+def test_route_priority_before_body_validation(server, make_server):
+    svc, _ = server
+    # 未授权优先级已在其他用例覆盖；404/405 优先于 Content-Length/Content-Type 校验
+    res = http_request(
+        svc.port, "GET", "/api/v1/not-exist",
+        headers={"Content-Length": "99999"},
+    )
+    assert_error(res, 404, "not_found")
+    res = http_request(
+        svc.port, "PUT", "/api/v1/health",
+        headers={"Content-Length": "99999"},
+    )
+    assert_error(res, 405, "method_not_allowed")
+    assert res.headers.get("allow") == "GET"
+
+    # Content-Length 校验仅限 POST /commands；GET /status 带 Content-Length 正常 200
+    res = http_request(
+        svc.port, "GET", "/api/v1/status",
+        headers={"Content-Length": "99999"},
+    )
+    assert res.status == 200
+
+    # Content-Type 按 MIME 匹配（大小写不敏感、允许参数）
+    svc2, _ = make_server()
+    res = http_request(
+        svc2.port, "POST", "/api/v1/commands",
+        body=b'{"command":"test_announcement"}',
+        headers={"Content-Type": "Application/JSON; charset=utf-8"},
+    )
+    assert_200(res)
+
+
+def test_speaker_ready_callback_runs_outside_lock(make_server):
+    controller = RemoteController()
+    observed_modes: list[str] = []
+
+    def speaker_ready():
+        # 若在持有 self._lock 时调用，此处获取同一把不可重入锁会死锁
+        observed_modes.append(controller.mode)
+        return True
+
+    controller._speaker_ready = speaker_ready
+    svc, _ = make_server(controller)
+    res = post_command(svc.port, {"command": "test_announcement"})
+    assert_200(res)
+    assert observed_modes == ["idle"]
+
+
+def test_begin_activity_discard_pending_drops_queued_commands():
+    controller = RemoteController(speaker_ready=lambda: True)
+    assert controller.dispatch_command(COMMAND_WAKE, {}) == "已开始"
+    controller.begin_activity("chatting", discard_pending=True)
+    # 切回 idle 后队列也已为空：被丢弃而非残留
+    controller.set_mode("idle")
+    assert controller.poll_command() is None
+
+
+def test_poll_command_discards_expired_commands(caplog):
+    caplog.set_level(logging.WARNING, logger="companion.remote")
+    now = [100.0]
+    controller = RemoteController(
+        speaker_ready=lambda: True, clock=lambda: now[0],
+    )
+    assert controller.dispatch_command(COMMAND_WAKE, {}) == "已开始"
+    now[0] += remote.COMMAND_TTL_SEC + 0.1
+    assert controller.poll_command() is None
+    assert "过期" in caplog.text
+
+
+def test_poll_command_discards_commands_when_mode_not_idle(caplog):
+    caplog.set_level(logging.WARNING, logger="companion.remote")
+    controller = RemoteController(speaker_ready=lambda: True)
+    assert controller.dispatch_command(COMMAND_WAKE, {}) == "已开始"
+    controller.set_mode("chatting")
+    assert controller.poll_command() is None
+    assert "非 idle" in caplog.text
+    # 队列已清空：切回 idle 也不会再执行
+    controller.set_mode("idle")
+    assert controller.poll_command() is None
 
 
 # ---------------------------------------------------------------------------
@@ -1017,6 +1260,7 @@ class FakeWaker:
         self.closed = False
         self.clear_calls = 0
         self.wait_calls = 0
+        self.clear_first_values: list[bool] = []
         self.wait_behaviour = None
 
     def open(self):
@@ -1030,6 +1274,7 @@ class FakeWaker:
 
     def wait_for_wake(self, timeout=None, clear_first=True):
         self.wait_calls += 1
+        self.clear_first_values.append(clear_first)
         if self.wait_behaviour is not None:
             return self.wait_behaviour(self.wait_calls)
         raise KeyboardInterrupt
@@ -1156,10 +1401,58 @@ def test_run_wake_loop_consumes_queued_wake_command(monkeypatch):
 
     main.run(voice=True, mic=False, wake=True)
     controller, svc = started[0]
-    assert wakers[0].clear_calls == 1  # 进入对话前清理唤醒事件
+    # 主循环以 clear_first=False 轮询；进入前与退出后各显式清理一次
+    assert wakers[0].clear_first_values == [False]
+    assert wakers[0].clear_calls == 2
     assert recognizer_holder["rec"].modes_seen == ["chatting"]
     assert speakers[0].spoken == ["我在呢，想聊点什么？"]
     assert controller.mode == "idle"  # 异常退出后恢复 idle
+    assert svc.shutdown_calls == 1 and svc.close_calls == 1
+    assert wakers[0].closed
+
+
+def test_run_wake_hardware_wake_discards_pending_queued_command(monkeypatch):
+    started: list[tuple[RemoteController, FakeRemoteService]] = []
+    speaker_holder = {}
+
+    def fake_start(controller, environ=None):
+        svc = FakeRemoteService()
+        # 模拟远程 play_reminder 已受理但尚未被消费时，硬件唤醒同时到来
+        assert controller.dispatch_command(
+            COMMAND_PLAY_REMINDER, {"text": "不应播放的旧提醒"}
+        ) == "已开始"
+        started.append((controller, svc))
+        return svc
+
+    monkeypatch.setattr(main.remote, "start_remote_service", fake_start)
+    monkeypatch.setattr(main, "ChatBrain", FakeBrain)
+    monkeypatch.setattr(main, "SpeechRecognizer", InterruptRecognizer)
+
+    def make_speaker(*args, **kwargs):
+        s = FakeSpeakerForRun()
+        speaker_holder["spk"] = s
+        return s
+
+    monkeypatch.setattr(main, "Speaker", make_speaker)
+
+    wakers: list[FakeWaker] = []
+
+    def make_waker(*args, **kwargs):
+        w = FakeWaker()
+        w.wait_behaviour = lambda n: {"keyword": "xiao3 yao4"}  # 立即硬件唤醒
+        wakers.append(w)
+        return w
+
+    monkeypatch.setattr(main, "WakeListener", make_waker)
+
+    main.run(voice=True, mic=False, wake=True)
+    controller, svc = started[0]
+    assert speaker_holder["spk"].spoken == ["我在呢，想聊点什么？"]
+    assert controller.mode == "idle"
+    # 进入对话时已丢弃残留的 play_reminder 命令，未执行旧提醒
+    assert controller.poll_command() is None
+    assert wakers[0].clear_first_values == [False]
+    assert wakers[0].clear_calls == 2
     assert svc.shutdown_calls == 1 and svc.close_calls == 1
     assert wakers[0].closed
 
@@ -1225,6 +1518,7 @@ def test_run_wake_loop_plays_reminder_and_restores_idle(monkeypatch):
     class WakeThenInterrupt(FakeWaker):
         def wait_for_wake(self, timeout=None, clear_first=True):
             self.wait_calls += 1
+            self.clear_first_values.append(clear_first)
             if self.wait_calls == 1:
                 return None  # 先轮询队列执行播报
             raise KeyboardInterrupt
