@@ -72,8 +72,7 @@ class JetsonConfig {
       'port': port,
       'streamPath': streamPath,
       'useTls': useTls,
-      if (includeAuthToken && authToken != null && authToken!.isNotEmpty)
-        'authToken': authToken,
+      if (includeAuthToken && hasAuthToken) 'authToken': authToken!.trim(),
     };
   }
 

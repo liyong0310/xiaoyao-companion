@@ -260,11 +260,8 @@ void main() {
       const candidateB = JetsonConfig(host: '10.0.0.8', port: 9000);
       final result = await controller.testConnection(candidateB);
       expect(result.success, isTrue);
-      expect(statuses, isNot(contains(ConnectionStatus.connecting)));
-      expect(
-        statuses.every((s) => s == ConnectionStatus.online),
-        isTrue,
-      );
+      // 候选配置测试对全局监听者零通知，不出现「连接中」闪烁或多余重建。
+      expect(statuses, isEmpty);
       expect(controller.connectionStatus, ConnectionStatus.online);
       expect(controller.deviceStatus, savedStatus);
       expect(controller.lastError, isNull);

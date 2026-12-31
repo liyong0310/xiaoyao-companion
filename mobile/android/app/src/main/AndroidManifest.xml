@@ -1,8 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-    <!-- 关闭 Auto Backup：避免仅备份 flutter_secure_storage 密文而丢失 Keystore 密钥，
-         导致跨设备恢复/重装后令牌无法解密。 -->
+    <!-- 关闭 Auto Backup（Android 11 及以下），并通过 dataExtractionRules 在 Android 12+
+         的云备份与设备间换机传输中排除 flutter_secure_storage 的 SharedPreferences，
+         避免仅备份密文而丢失 Keystore 密钥，导致跨设备恢复/重装后令牌无法解密。 -->
     <application
         android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
         android:label="xiaoyao_mobile"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">

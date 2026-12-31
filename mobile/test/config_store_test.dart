@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xiaoyao_mobile/config/config_store.dart';
 import 'package:xiaoyao_mobile/config/token_store.dart';
@@ -38,6 +39,46 @@ class _ThrowingWriteSecretStore implements SecretStore {
   }
 }
 
+class _ReadThrowingSecretStore implements SecretStore {
+  _ReadThrowingSecretStore([Map<String, String>? initialValues])
+    : values = <String, String>{...?initialValues};
+
+  final Map<String, String> values;
+
+  @override
+  Future<String?> read(String key) async => throw StateError('read failed');
+
+  @override
+  Future<void> write(String key, String value) async {
+    values[key] = value;
+  }
+
+  @override
+  Future<void> delete(String key) async {
+    values.remove(key);
+  }
+}
+
+class _DelayedWriteSecretStore implements SecretStore {
+  final Map<String, String> values = <String, String>{};
+
+  @override
+  Future<String?> read(String key) async => values[key];
+
+  @override
+  Future<void> write(String key, String value) async {
+    if (value == 'token-a') {
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+    }
+    values[key] = value;
+  }
+
+  @override
+  Future<void> delete(String key) async {
+    values.remove(key);
+  }
+}
+
 void main() {
   group('JetsonConfig', () {
     test('toJson/fromJson 往返保持字段一致', () {
@@ -69,6 +110,26 @@ void main() {
       final fullJson = config.toJson(includeAuthToken: true);
       expect(fullJson['authToken'], 'secret-token');
       expect(JetsonConfig.fromJson(fullJson), config);
+
+      // 全空格令牌视为未配置，不输出 authToken；带首尾空白的令牌按 trim 后输出。
+      const blankToken = JetsonConfig(
+        host: 'jetson.local',
+        port: 8080,
+        authToken: '   ',
+      );
+      expect(
+        blankToken.toJson(includeAuthToken: true).containsKey('authToken'),
+        isFalse,
+      );
+      const paddedToken = JetsonConfig(
+        host: 'jetson.local',
+        port: 8080,
+        authToken: '  secret-token  ',
+      );
+      expect(
+        paddedToken.toJson(includeAuthToken: true)['authToken'],
+        'secret-token',
+      );
     });
 
     test('streamPath 允许留空，不会回填 /stream', () {
@@ -187,6 +248,20 @@ void main() {
         protocol: 'MJPEG',
       );
       expect(noToken.toString(), contains('hasAuthToken: false'));
+    });
+  });
+
+  group('SecureSecretStore', () {
+    test('默认在 macOS 使用传统 Keychain，不依赖 keychain-access-groups', () {
+      final store = SecureSecretStore();
+      final options = store.storage.mOptions;
+      expect(options, isA<MacOsOptions>());
+      expect((options as MacOsOptions).usesDataProtectionKeychain, isFalse);
+    });
+
+    test('支持注入自定义 FlutterSecureStorage', () {
+      const custom = FlutterSecureStorage();
+      expect(SecureSecretStore(storage: custom).storage, same(custom));
     });
   });
 
@@ -411,6 +486,106 @@ void main() {
       await store.clear();
       expect(secretStore.snapshot(), isEmpty);
       expect(await store.load(), isNull);
+    });
+
+    test('文件替换失败时清理临时文件并回滚为旧令牌', () async {
+      final secretStore = InMemorySecretStore(<String, String>{
+        FileConfigStore.authTokenKey: 'old-token',
+      });
+      final store = buildStore(secretStore: secretStore);
+      // 预先把配置路径占为目录，使临时文件 rename 到配置路径必然失败。
+      await Directory('${tempDir.path}${Platform.pathSeparator}config.json')
+          .create();
+
+      await expectLater(
+        store.save(
+          const JetsonConfig(
+            host: 'new.local',
+            port: 9000,
+            authToken: 'new-token',
+          ),
+        ),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      expect(secretStore.snapshot()[FileConfigStore.authTokenKey], 'old-token');
+      expect(tempDir.listSync().where((e) => e.path.endsWith('.tmp')), isEmpty);
+    });
+
+    test('文件替换失败且原本无令牌时，回滚清空新写入的令牌', () async {
+      final secretStore = InMemorySecretStore();
+      final store = buildStore(secretStore: secretStore);
+      await Directory('${tempDir.path}${Platform.pathSeparator}config.json')
+          .create();
+
+      await expectLater(
+        store.save(
+          const JetsonConfig(
+            host: 'new.local',
+            port: 9000,
+            authToken: 'new-token',
+          ),
+        ),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      expect(secretStore.snapshot(), isEmpty);
+      expect(tempDir.listSync().where((e) => e.path.endsWith('.tmp')), isEmpty);
+    });
+
+    test('旧令牌读取失败时，文件替换失败不会误删新写入的令牌', () async {
+      final secretStore = _ReadThrowingSecretStore();
+      final store = buildStore(secretStore: secretStore);
+      await Directory('${tempDir.path}${Platform.pathSeparator}config.json')
+          .create();
+
+      await expectLater(
+        store.save(
+          const JetsonConfig(
+            host: 'new.local',
+            port: 9000,
+            authToken: 'new-token',
+          ),
+        ),
+        throwsA(isA<FileSystemException>()),
+      );
+
+      expect(secretStore.values[FileConfigStore.authTokenKey], 'new-token');
+      expect(tempDir.listSync().where((e) => e.path.endsWith('.tmp')), isEmpty);
+    });
+
+    test('并发 save 在实例内串行执行，磁盘配置与安全存储保持一致', () async {
+      final secretStore = _DelayedWriteSecretStore();
+      final store = buildStore(secretStore: secretStore);
+      const configA = JetsonConfig(
+        host: 'a.local',
+        port: 8080,
+        authToken: 'token-a',
+      );
+      const configB = JetsonConfig(
+        host: 'b.local',
+        port: 9000,
+        authToken: 'token-b',
+      );
+
+      await Future.wait(<Future<void>>[
+        store.save(configA),
+        store.save(configB),
+      ]);
+
+      final file = File('${tempDir.path}${Platform.pathSeparator}config.json');
+      final decoded =
+          jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+      expect(decoded['host'], 'b.local');
+      expect(secretStore.values[FileConfigStore.authTokenKey], 'token-b');
+      expect(
+        tempDir.listSync().map((e) => e.uri.pathSegments.last).toList(),
+        <String>['config.json'],
+      );
+      final loaded = await buildStore(
+        secretStore: InMemorySecretStore(secretStore.values),
+      ).load();
+      expect(loaded, configB);
     });
   });
 }

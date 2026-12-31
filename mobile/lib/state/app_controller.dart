@@ -232,7 +232,8 @@ class AppController extends ChangeNotifier {
       service.dispose();
       if (!_disposed && _activeTestId == testId) {
         _activeTestId = null;
-        _notify();
+        // 候选配置测试对外可见状态无变化，不触发多余通知。
+        if (affectsSavedConfig) _notify();
       }
     }
   }

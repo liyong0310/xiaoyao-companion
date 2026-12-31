@@ -86,17 +86,31 @@ class FileConfigStore implements ConfigStore {
 
   static int _tempCounter = 0;
 
+  /// 同一实例上的 save/clear 串行执行，避免并发调用导致配置文件与安全存储不一致。
+  Future<void> _pending = Future<void>.value();
+
+  Future<T> _serialize<T>(Future<T> Function() action) {
+    final result = _pending.then((_) => action());
+    _pending = result.then<void>((_) {}, onError: (Object _) {});
+    return result;
+  }
+
   @override
-  Future<void> save(JetsonConfig config) async {
+  Future<void> save(JetsonConfig config) => _serialize(() => _save(config));
+
+  Future<void> _save(JetsonConfig config) async {
     final file = await _configFile();
     await file.parent.create(recursive: true);
     final newToken = config.hasAuthToken ? config.authToken!.trim() : null;
 
     // 先写安全存储：若其失败，普通配置文件保持原样，避免出现「新配置 + 旧令牌」的半更新状态。
     String? previousToken;
+    var previousTokenLoaded = false;
     try {
       previousToken = await secretStore.read(authTokenKey);
+      previousTokenLoaded = true;
     } catch (_) {
+      // 读取失败时无法得知原令牌，回滚阶段不主动写入或删除令牌，避免误删旧令牌。
       previousToken = null;
     }
     if (newToken != null) {
@@ -105,11 +119,10 @@ class FileConfigStore implements ConfigStore {
       await secretStore.delete(authTokenKey);
     }
 
-    // 临时文件名带进程号、时间戳与递增序号，避免并发调用 save 互相覆盖临时文件。
-    final tempFile = File(
-      '${file.path}.$pid.${DateTime.now().microsecondsSinceEpoch}.'
-      '${_tempCounter++}.tmp',
-    );
+    // 临时文件与备份文件共用同一次生成的唯一后缀（进程号 + 时间戳 + 递增序号）。
+    final suffix =
+        '$pid.${DateTime.now().microsecondsSinceEpoch}.${_tempCounter++}';
+    final tempFile = File('${file.path}.$suffix.tmp');
     try {
       // 默认 toJson() 不包含 authToken；先写临时文件再 rename，避免写入中断导致配置文件损坏。
       await tempFile.writeAsString(jsonEncode(config.toJson()), flush: true);
@@ -117,9 +130,7 @@ class FileConfigStore implements ConfigStore {
         await tempFile.rename(file.path);
       } catch (_) {
         // Windows 等平台无法直接覆盖目标文件：先备份旧文件再替换，替换失败时还原。
-        final backup = File(
-          '${file.path}.$pid.${DateTime.now().microsecondsSinceEpoch}.bak',
-        );
+        final backup = File('${file.path}.$suffix.bak');
         final hadExisting = await file.exists();
         if (hadExisting) {
           await file.rename(backup.path);
@@ -141,25 +152,29 @@ class FileConfigStore implements ConfigStore {
         }
       }
     } catch (_) {
-      // 配置文件写入/替换失败时清理临时文件，并尽量回滚安全存储中的令牌。
+      // 配置文件写入/替换失败时清理临时文件；仅在成功读取过旧令牌时回滚安全存储。
       try {
         if (await tempFile.exists()) {
           await tempFile.delete();
         }
       } catch (_) {}
-      try {
-        if (previousToken != null && previousToken.trim().isNotEmpty) {
-          await secretStore.write(authTokenKey, previousToken.trim());
-        } else {
-          await secretStore.delete(authTokenKey);
-        }
-      } catch (_) {}
+      if (previousTokenLoaded) {
+        try {
+          if (previousToken != null && previousToken.trim().isNotEmpty) {
+            await secretStore.write(authTokenKey, previousToken.trim());
+          } else {
+            await secretStore.delete(authTokenKey);
+          }
+        } catch (_) {}
+      }
       rethrow;
     }
   }
 
   @override
-  Future<void> clear() async {
+  Future<void> clear() => _serialize(_clear);
+
+  Future<void> _clear() async {
     try {
       final file = await _configFile();
       if (await file.exists()) {

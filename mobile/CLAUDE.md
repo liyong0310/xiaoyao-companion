@@ -29,7 +29,7 @@ mobile/
 │   │   └── camera_stream_info.dart # 摄像头状态枚举与视频流信息占位（endpoint/protocol/authToken）
 │   ├── config/
 │   │   ├── config_validator.dart # 输入校验：host（IPv4/主机名）、端口 1-65535、视频流路径、令牌
-│   │   ├── token_store.dart     # 敏感信息存储抽象 SecretStore + InMemorySecretStore + SecureSecretStore（flutter_secure_storage）
+│   │   ├── token_store.dart     # 敏感信息存储抽象 SecretStore + InMemorySecretStore + SecureSecretStore（flutter_secure_storage，macOS 用传统 Keychain）
 │   │   └── config_store.dart     # 配置存储抽象 ConfigStore + InMemoryConfigStore + FileConfigStore
 │   ├── services/
 │   │   ├── remote_control_service.dart      # RemoteControlService 抽象（含状态流/参数/释放接口）、工厂类型与 RemoteServiceException
@@ -134,16 +134,16 @@ flutter build apk         # 构建 Android APK（release 需签名配置）
 - 抽象接口：`lib/config/config_store.dart`、`lib/config/token_store.dart`。
 - 当前实现：
   - 非敏感配置（host、port、streamPath、useTls）由 `FileConfigStore` 写入 `getApplicationSupportDirectory()` 下的 `config.json`，采用「临时文件（唯一后缀）+ rename」原子替换；`JetsonConfig.toJson()` 默认**不包含** `authToken`（仅显式 `includeAuthToken: true` 时输出，供内存往返测试等场景使用），`load()` 会先剥离磁盘 JSON 中可能残留的明文 `authToken` 再叠加安全存储结果。
-  - `save()` 先写安全存储再替换配置文件：安全存储写入失败时普通配置文件保持不变；配置文件写入失败时清理临时文件并尽量回滚令牌，避免出现「新配置 + 旧令牌」的半更新状态。
-  - 访问令牌由 `SecureSecretStore`（`flutter_secure_storage`，Android Keystore / iOS Keychain）单独保存，key 为 `FileConfigStore.authTokenKey`；不写普通文件、不写 `Directory.systemTemp`。
+  - `save()` 先写安全存储再替换配置文件：安全存储写入失败时普通配置文件保持不变；配置文件写入失败时清理临时文件并尽量回滚令牌（仅在成功读取过旧令牌时回滚，避免读取异常时误删旧令牌），避免出现「新配置 + 旧令牌」的半更新状态；同一 `FileConfigStore` 实例上的 `save()`/`clear()` 通过 Future 链串行执行，调用方无需额外加锁。
+  - 访问令牌由 `SecureSecretStore`（`flutter_secure_storage`，Android Keystore / iOS Keychain / macOS 传统 Keychain）单独保存，key 为 `FileConfigStore.authTokenKey`；不写普通文件、不写 `Directory.systemTemp`。
   - 测试使用 `InMemoryConfigStore` / `InMemorySecretStore`；`FileConfigStore` 的目录与 `SecretStore` 均可注入。
 - **安全警示**：严禁将 `authToken` 写回普通文件、缓存目录（如 `Directory.systemTemp`）或日志；不要在 `toString()` / 异常信息中输出令牌（`JetsonConfig.toString()` 与 `CameraStreamInfo.toString()` 均只输出 `hasAuthToken`）。若后续替换 `ConfigStore` / `SecretStore`，必须保持「令牌仅存平台安全存储」的约定。旧版本曾将含令牌的明文 `config.json` 写入 `systemTemp/xiaoyao_mobile/`，正式接入真实鉴权前请确认设备上无旧文件残留。
 - 若安全存储暂不可用，`load()` 会降级返回不含令牌的基础配置；`save()` 失败时控制器返回 `false` 并显示脱敏提示「保存配置失败，请检查存储权限后重试」。
 - **平台限制**：当前 `FileConfigStore` 依赖 `dart:io`，且 `path_provider` / `flutter_secure_storage` 面向移动/桌面端，**Web 平台暂不支持**；目标平台为 Android/iOS（桌面端用于开发调试）。
 - **发布前平台配置（需实机验证）**：
-  - Android：`android/app/src/main/AndroidManifest.xml` 已设置 `android:allowBackup="false"`，避免 Auto Backup 只备份 `flutter_secure_storage` 密文而丢失 Keystore 密钥，导致跨设备恢复/重装后令牌解密失败。
-  - macOS：`macos/Runner/DebugProfile.entitlements` 与 `Release.entitlements` 已补充 `keychain-access-groups` entitlement，避免沙盒下 Keychain 写入返回 `OSStatus -34018`。启用 Keychain Sharing 后签名需要对应 provisioning profile（免费开发者账号仅限本机运行）。
-  - 以上平台配置**尚未在真机/签名构建上验证**；接入真实鉴权发版前，需分别在 Android 真机（自动备份/换机恢复行为）与 macOS 签名构建（沙盒下 Keychain 读写、Token 持久化）上实机验证后再发布。
+  - Android：`android/app/src/main/AndroidManifest.xml` 已设置 `android:allowBackup="false"`（Android 11 及以下关闭 Auto Backup），并引用 `android/app/src/main/res/xml/data_extraction_rules.xml`，在 Android 12+ 的 `cloud-backup` 与 `device-transfer`（换机传输不受 `allowBackup=false` 限制）中均排除 `flutter_secure_storage` 的 `FlutterSecureStorage.xml` / `FlutterSecureKeyStorage.xml`，避免只备份密文而丢失 Keystore 密钥，导致跨设备恢复/重装后令牌解密失败。
+  - macOS：`SecureSecretStore` 对 macOS 配置 `MacOsOptions(usesDataProtectionKeychain: false)`，使用传统 macOS Keychain；两份 `.entitlements` **不添加** `keychain-access-groups` 受限权限，因此默认 ad-hoc 签名（`CODE_SIGN_IDENTITY = "-"`、无 Team）即可本地 `flutter run/build -d macos`，无需 Provisioning Profile。若未来改为 Data Protection Keychain 或 Mac App Store 分发，需在 Xcode 配置 Apple Developer Team 与 Provisioning Profile，并在两份 entitlements 中重新加入 `keychain-access-groups`。
+  - 以上平台配置**尚未在真机/签名构建上验证**；接入真实鉴权发版前，需分别在 Android 真机（自动备份/换机恢复行为、dataExtractionRules 生效）与 macOS 构建（沙盒下传统 Keychain 读写、Token 持久化、ad-hoc 签名可启动）上实机验证后再发布。
 - 仅保存用户输入的配置；代码中不硬编码生产 IP 或密钥。配置页的默认端口 `8080`、视频流路径提示 `/stream` 仅为表单占位值（路径可留空），待与 Jetson 端确认。
 
 ### 3. 摄像头视频流接入点
