@@ -62,13 +62,17 @@ class JetsonConfig {
     );
   }
 
-  Map<String, dynamic> toJson() {
+  /// 序列化配置。
+  ///
+  /// 默认**不包含** `authToken`（令牌仅存平台安全存储，不得写入普通 JSON）；
+  /// 仅在确需完整往返（如内存测试）时显式传入 `includeAuthToken: true`。
+  Map<String, dynamic> toJson({bool includeAuthToken = false}) {
     return <String, dynamic>{
       'host': host,
       'port': port,
       'streamPath': streamPath,
       'useTls': useTls,
-      if (authToken != null && authToken!.isNotEmpty) 'authToken': authToken,
+      if (includeAuthToken && hasAuthToken) 'authToken': authToken!.trim(),
     };
   }
 

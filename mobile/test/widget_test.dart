@@ -93,7 +93,8 @@ void main() {
     await tapVisible(tester, find.byKey(const Key('test-connection-button')));
     await tester.pump();
     expect(find.text('测试中…'), findsOneWidget);
-    expect(find.text('连接中'), findsOneWidget);
+    // 测试未保存的候选配置不更新全局状态，顶部已保存配置徽标不应闪烁为「连接中」。
+    expect(find.text('连接中'), findsNothing);
 
     await tester.pump(const Duration(milliseconds: 400));
     await tester.pump(const Duration(milliseconds: 200));

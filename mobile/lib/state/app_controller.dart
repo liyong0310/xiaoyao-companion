@@ -173,7 +173,8 @@ class AppController extends ChangeNotifier {
   /// 测试连接。使用临时 service 探测候选配置，测试完成后立即释放；
   /// 不会修改已保存的 `_config` / `_service`（仅 [saveConfig] 会替换），也不会自动保存配置。
   ///
-  /// 仅当测试对象等于当前已保存配置时更新在线状态与设备状态；测试未保存的候选配置无状态副作用。
+  /// 仅当测试对象等于当前已保存配置时更新全局连接状态、设备状态与错误信息（含「连接中」中间态）；
+  /// 测试未保存的候选配置对全局状态零副作用，不会导致界面状态徽标闪烁。
   Future<ConnectionResult> testConnection(JetsonConfig config) async {
     if (_disposed) {
       return const ConnectionResult(success: false, message: '应用已关闭');
@@ -188,23 +189,18 @@ class AppController extends ChangeNotifier {
     final generation = _configGeneration;
     final testId = ++_testSequence;
     final affectsSavedConfig = _config == config;
-    final previousStatus = _connectionStatus;
-    final previousDeviceStatus = _deviceStatus;
-    final previousError = _lastError;
     final service = serviceFactory(config);
     _activeTestId = testId;
-    _connectionStatus = ConnectionStatus.connecting;
-    _lastError = null;
-    _notify();
+    // 仅测试已保存配置时才更新全局状态，避免候选配置测试导致界面状态徽标闪烁。
+    if (affectsSavedConfig) {
+      _connectionStatus = ConnectionStatus.connecting;
+      _lastError = null;
+      _notify();
+    }
     try {
       final response = await service.testConnection();
       if (!_isCurrent(generation)) return staleResult;
-      if (!affectsSavedConfig) {
-        _connectionStatus = previousStatus;
-        _deviceStatus = previousDeviceStatus;
-        _lastError = previousError;
-        return response;
-      }
+      if (!affectsSavedConfig) return response;
       if (response.success) {
         _connectionStatus = ConnectionStatus.online;
         _lastError = null;
@@ -226,9 +222,6 @@ class AppController extends ChangeNotifier {
       if (!_isCurrent(generation)) return staleResult;
       final message = _userMessage(error, '连接异常，请检查网络与设备状态');
       if (!affectsSavedConfig) {
-        _connectionStatus = previousStatus;
-        _deviceStatus = previousDeviceStatus;
-        _lastError = previousError;
         return ConnectionResult(success: false, message: message);
       }
       _connectionStatus = ConnectionStatus.offline;
@@ -239,7 +232,8 @@ class AppController extends ChangeNotifier {
       service.dispose();
       if (!_disposed && _activeTestId == testId) {
         _activeTestId = null;
-        _notify();
+        // 候选配置测试对外可见状态无变化，不触发多余通知。
+        if (affectsSavedConfig) _notify();
       }
     }
   }

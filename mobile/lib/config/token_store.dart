@@ -36,20 +36,27 @@ class InMemorySecretStore implements SecretStore {
 }
 
 /// 基于 `flutter_secure_storage` 的实现：
-/// Android 使用 Keystore 加密存储，iOS/macOS 使用 Keychain。
+/// Android 使用 Keystore 加密存储，iOS 使用 Keychain，macOS 使用传统 Keychain。
 class SecureSecretStore implements SecretStore {
   SecureSecretStore({FlutterSecureStorage? storage})
-    : _storage = storage ?? const FlutterSecureStorage();
+    : storage =
+          storage ??
+          const FlutterSecureStorage(
+            // macOS 沙盒下关闭 Data Protection Keychain，改用传统 Keychain：
+            // 避免依赖受限权限 keychain-access-groups 与 Provisioning Profile，
+            // 默认 ad-hoc 签名（CODE_SIGN_IDENTITY = "-"）即可本地构建运行。
+            mOptions: MacOsOptions(usesDataProtectionKeychain: false),
+          );
 
-  final FlutterSecureStorage _storage;
+  final FlutterSecureStorage storage;
 
   @override
-  Future<String?> read(String key) => _storage.read(key: key);
+  Future<String?> read(String key) => storage.read(key: key);
 
   @override
   Future<void> write(String key, String value) =>
-      _storage.write(key: key, value: value);
+      storage.write(key: key, value: value);
 
   @override
-  Future<void> delete(String key) => _storage.delete(key: key);
+  Future<void> delete(String key) => storage.delete(key: key);
 }
