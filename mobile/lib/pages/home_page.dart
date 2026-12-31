@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../state/app_controller.dart';
+import '../widgets/app_snackbar.dart';
 import '../widgets/camera_entry_card.dart';
 import '../widgets/connection_summary_card.dart';
 import '../widgets/device_status_card.dart';
@@ -43,11 +44,13 @@ class HomePage extends StatelessWidget {
           ),
           body: RefreshIndicator(
             onRefresh: () async {
-              final messenger = ScaffoldMessenger.of(context);
               final status = await controller.refreshDeviceStatus();
+              if (!context.mounted) return;
               if (status == null) {
-                messenger.showSnackBar(
-                  SnackBar(content: Text(controller.lastError ?? '刷新失败')),
+                showResultSnackBar(
+                  context,
+                  controller.lastError ?? '刷新设备状态失败',
+                  success: false,
                 );
               }
             },

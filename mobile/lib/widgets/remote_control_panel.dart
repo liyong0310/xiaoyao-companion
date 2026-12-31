@@ -1,7 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../models/remote_command.dart';
+import '../domain/remote_command.dart';
 import '../state/app_controller.dart';
+import 'app_snackbar.dart';
 
 /// 远程控制面板：占位控制按钮，点击后显示加载/成功/失败反馈。
 class RemoteControlPanel extends StatelessWidget {
@@ -86,9 +87,9 @@ class RemoteControlPanel extends StatelessWidget {
   }
 
   Future<void> _run(BuildContext context, RemoteCommand command) async {
-    final messenger = ScaffoldMessenger.of(context);
     final result = await controller.executeCommand(command);
-    messenger.showSnackBar(SnackBar(content: Text(result.message)));
+    if (!context.mounted) return;
+    showResultSnackBar(context, result.message, success: result.success);
   }
 }
 

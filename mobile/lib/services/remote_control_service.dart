@@ -1,25 +1,37 @@
-import '../models/camera_stream_info.dart';
-import '../models/connection_status.dart';
-import '../models/device_status.dart';
-import '../models/jetson_config.dart';
-import '../models/remote_command.dart';
+import '../domain/camera_stream_info.dart';
+import '../domain/connection_status.dart';
+import '../domain/device_status.dart';
+import '../domain/jetson_config.dart';
+import '../domain/remote_command.dart';
 
 /// 远程控制服务抽象。
 ///
-/// 第一阶段由 [MockRemoteControlService] 实现；后续接入真实 HTTP / MQTT 时，
+/// 第一阶段由 `MockRemoteControlService` 实现；后续接入真实 HTTP / MQTT 时，
 /// 只需新增实现类并通过 [RemoteControlServiceFactory] 注入，UI 与控制器无需改动。
 abstract class RemoteControlService {
-  /// 测试与指定配置的连通性。
-  Future<ConnectionResult> testConnection(JetsonConfig config);
+  /// 测试当前服务实例所绑定配置的连通性（配置由工厂注入，不再重复传参）。
+  Future<ConnectionResult> testConnection();
 
-  /// 执行一条远程控制指令。
-  Future<CommandResult> executeCommand(RemoteCommand command);
+  /// 执行一条远程控制指令；[params] 预留后续提醒文本/ID 等可选载荷。
+  Future<CommandResult> executeCommand(
+    RemoteCommand command, {
+    Map<String, Object?>? params,
+  });
 
   /// 拉取设备状态快照。
   Future<DeviceStatus> fetchDeviceStatus();
 
+  /// 预留：真实 MQTT / WebSocket 服务的连接状态推送流（Mock 为空流）。
+  Stream<ConnectionStatus> get connectionStatusStream;
+
+  /// 预留：真实服务的设备状态推送流（Mock 为空流）。
+  Stream<DeviceStatus> get deviceStatusStream;
+
   /// 建立摄像头视频流连接（返回地址与鉴权参数占位，不负责真正播放）。
   Future<CameraStreamInfo> connectCamera();
+
+  /// 释放摄像头视频流连接（Mock 为空操作）。
+  Future<void> disconnectCamera();
 
   void dispose();
 }
@@ -29,6 +41,8 @@ typedef RemoteControlServiceFactory =
     RemoteControlService Function(JetsonConfig config);
 
 /// 服务层异常（带用户可读消息）。
+///
+/// 只有本异常的 [message] 可以展示到 UI；其他底层异常由调用方映射为通用脱敏提示。
 class RemoteServiceException implements Exception {
   const RemoteServiceException(this.message);
 

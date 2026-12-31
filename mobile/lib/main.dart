@@ -1,4 +1,5 @@
 import 'package:material_ui/material_ui.dart';
+import 'package:path_provider/path_provider.dart';
 
 import 'config/config_store.dart';
 import 'pages/home_page.dart';
@@ -10,10 +11,12 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   final mockSettings = MockSettings();
   final controller = AppController(
-    configStore: FileConfigStore(),
+    configStore: FileConfigStore(
+      directoryProvider: getApplicationSupportDirectory,
+    ),
     serviceFactory: (config) =>
         MockRemoteControlService(config: config, settings: mockSettings),
-    mockSettings: mockSettings,
+    simulationControls: mockSettings,
   );
   await controller.initialize();
   runApp(XiaoyaoApp(controller: controller));

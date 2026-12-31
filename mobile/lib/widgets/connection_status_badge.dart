@@ -1,6 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../models/connection_status.dart';
+import '../domain/connection_status.dart';
 
 /// 连接状态徽标：在线 / 连接中 / 离线。
 class ConnectionStatusBadge extends StatelessWidget {

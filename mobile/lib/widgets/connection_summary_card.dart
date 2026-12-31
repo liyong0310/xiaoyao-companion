@@ -1,8 +1,9 @@
 import 'package:material_ui/material_ui.dart';
 
-import '../models/jetson_config.dart';
+import '../domain/jetson_config.dart';
 import '../pages/connection_page.dart';
 import '../state/app_controller.dart';
+import 'app_snackbar.dart';
 import 'connection_status_badge.dart';
 
 /// 首页连接状态卡片：显示地址与在线状态，提供测试连接与进入配置入口。
@@ -94,8 +95,8 @@ class ConnectionSummaryCard extends StatelessWidget {
     BuildContext context,
     JetsonConfig config,
   ) async {
-    final messenger = ScaffoldMessenger.of(context);
     final result = await controller.testConnection(config);
-    messenger.showSnackBar(SnackBar(content: Text(result.message)));
+    if (!context.mounted) return;
+    showResultSnackBar(context, result.message, success: result.success);
   }
 }

@@ -1,6 +1,8 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 
-import '../models/camera_stream_info.dart';
+import '../domain/camera_stream_info.dart';
 import '../services/remote_control_service.dart';
 import '../state/app_controller.dart';
 
@@ -18,34 +20,53 @@ class _CameraPageState extends State<CameraPage> {
   CameraConnectionStatus _status = CameraConnectionStatus.connecting;
   CameraStreamInfo? _streamInfo;
   String? _error;
+  bool _connecting = false;
+  int _connectGeneration = 0;
 
   @override
   void initState() {
     super.initState();
-    _connect();
+    // 初始状态已是 connecting，首连无需额外 setState。
+    _connect(initial: true);
   }
 
-  Future<void> _connect() async {
-    setState(() {
-      _status = CameraConnectionStatus.connecting;
-      _error = null;
-    });
+  @override
+  void dispose() {
+    _connectGeneration++;
+    unawaited(widget.controller.disconnectCamera());
+    super.dispose();
+  }
+
+  Future<void> _connect({bool initial = false}) async {
+    if (_connecting) return;
+    _connecting = true;
+    final generation = ++_connectGeneration;
+    if (!initial) {
+      setState(() {
+        _status = CameraConnectionStatus.connecting;
+        _error = null;
+      });
+    }
     try {
       final info = await widget.controller.connectCamera();
-      if (!mounted) return;
+      if (!mounted || generation != _connectGeneration) return;
       setState(() {
         _streamInfo = info;
         _status = CameraConnectionStatus.connected;
       });
     } catch (error) {
-      if (!mounted) return;
+      if (!mounted || generation != _connectGeneration) return;
       setState(() {
         _streamInfo = null;
         _status = CameraConnectionStatus.disconnected;
         _error = error is RemoteServiceException
             ? error.message
-            : '摄像头连接失败：$error';
+            : '摄像头连接失败，请检查设备与网络';
       });
+    } finally {
+      if (generation == _connectGeneration) {
+        _connecting = false;
+      }
     }
   }
 
@@ -65,7 +86,7 @@ class _CameraPageState extends State<CameraPage> {
             tooltip: '重新连接',
             onPressed: _status == CameraConnectionStatus.connecting
                 ? null
-                : _connect,
+                : () => _connect(),
             icon: const Icon(Icons.refresh),
           ),
         ],
@@ -160,7 +181,7 @@ class _CameraPageState extends State<CameraPage> {
                         const SizedBox(height: 12),
                         FilledButton.tonalIcon(
                           key: const Key('camera-retry'),
-                          onPressed: _connect,
+                          onPressed: () => _connect(),
                           icon: const Icon(Icons.refresh),
                           label: const Text('重新连接'),
                         ),

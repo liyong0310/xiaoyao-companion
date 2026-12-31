@@ -2,7 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:xiaoyao_mobile/config/config_store.dart';
 import 'package:xiaoyao_mobile/main.dart';
-import 'package:xiaoyao_mobile/models/jetson_config.dart';
+import 'package:xiaoyao_mobile/domain/jetson_config.dart';
 import 'package:xiaoyao_mobile/services/mock_remote_control_service.dart';
 import 'package:xiaoyao_mobile/state/app_controller.dart';
 
@@ -22,13 +22,14 @@ AppController buildController({
   ConfigStore? configStore,
   MockSettings? mockSettings,
   JetsonConfig? initialConfig,
+  bool enableMockControls = true,
 }) {
   final settings = mockSettings ?? deterministicMockSettings();
   return AppController(
     configStore: configStore ?? InMemoryConfigStore(initialConfig),
     serviceFactory: (config) =>
         MockRemoteControlService(config: config, settings: settings),
-    mockSettings: settings,
+    simulationControls: enableMockControls ? settings : null,
   );
 }
 

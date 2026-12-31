@@ -1,11 +1,12 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../config/config_validator.dart';
-import '../models/jetson_config.dart';
+import '../domain/jetson_config.dart';
 import '../state/app_controller.dart';
+import '../widgets/app_snackbar.dart';
 import '../widgets/connection_status_badge.dart';
 
-/// 连接配置页：配置并本地保存 Jetson 地址、端口、视频流路径与访问令牌。
+/// 连接配置页：配置并本地保存 Jetson 地址、端口、视频流路径、访问令牌与 TLS 开关。
 class ConnectionPage extends StatefulWidget {
   const ConnectionPage({super.key, required this.controller});
 
@@ -21,6 +22,10 @@ class _ConnectionPageState extends State<ConnectionPage> {
   late final TextEditingController _portController;
   late final TextEditingController _streamPathController;
   late final TextEditingController _authTokenController;
+  bool _obscureToken = true;
+  bool _useTls = false;
+  bool _testing = false;
+  bool _saving = false;
 
   @override
   void initState() {
@@ -31,11 +36,12 @@ class _ConnectionPageState extends State<ConnectionPage> {
       text: config?.port.toString() ?? '8080',
     );
     _streamPathController = TextEditingController(
-      text: config?.streamPath ?? '/stream',
+      text: config?.streamPath ?? '',
     );
     _authTokenController = TextEditingController(
       text: config?.authToken ?? '',
     );
+    _useTls = config?.useTls ?? false;
   }
 
   @override
@@ -53,27 +59,38 @@ class _ConnectionPageState extends State<ConnectionPage> {
     return JetsonConfig(
       host: _hostController.text.trim(),
       port: int.parse(_portController.text.trim()),
-      streamPath: streamPath.isEmpty ? '/stream' : streamPath,
+      streamPath: streamPath,
       authToken: token.isEmpty ? null : token,
+      useTls: _useTls,
     );
   }
 
   Future<void> _testConnection() async {
+    if (_testing || _saving) return;
     if (!(_formKey.currentState?.validate() ?? false)) return;
     final config = _buildConfig();
-    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _testing = true);
     final result = await widget.controller.testConnection(config);
     if (!mounted) return;
-    messenger.showSnackBar(SnackBar(content: Text(result.message)));
+    setState(() => _testing = false);
+    showResultSnackBar(context, result.message, success: result.success);
   }
 
   Future<void> _saveConfig() async {
+    if (_saving || _testing) return;
     if (!(_formKey.currentState?.validate() ?? false)) return;
     final config = _buildConfig();
-    final messenger = ScaffoldMessenger.of(context);
-    await widget.controller.saveConfig(config);
+    setState(() => _saving = true);
+    final saved = await widget.controller.saveConfig(config);
     if (!mounted) return;
-    messenger.showSnackBar(const SnackBar(content: Text('配置已保存到本机')));
+    setState(() => _saving = false);
+    showResultSnackBar(
+      context,
+      saved
+          ? '配置已保存到本机'
+          : (widget.controller.lastError ?? '保存配置失败，请稍后重试'),
+      success: saved,
+    );
   }
 
   @override
@@ -84,6 +101,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
       builder: (context, _) {
         final status = widget.controller.connectionStatus;
         final connecting = status.isConnecting;
+        final busy = connecting || _testing || _saving;
         final current = widget.controller.config;
         return Scaffold(
           appBar: AppBar(title: const Text('连接配置')),
@@ -103,7 +121,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
                                 Text(
-                                  '当前连接状态',
+                                  '当前已保存配置',
                                   style: theme.textTheme.titleSmall,
                                 ),
                                 const SizedBox(height: 4),
@@ -128,7 +146,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
                     decoration: const InputDecoration(
                       labelText: 'Jetson 地址',
                       hintText: '例如 192.168.1.50 或 jetson.local',
-                      helperText: '仅填写 IP 或主机名，不含 http:// 与端口',
+                      helperText: '仅填写 IPv4 或主机名，不含 http://、IPv6 与端口',
                       prefixIcon: Icon(Icons.computer_outlined),
                     ),
                     validator: ConfigValidator.validateHost,
@@ -156,6 +174,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
                     decoration: const InputDecoration(
                       labelText: '视频流路径（可选）',
                       hintText: '/stream',
+                      helperText: r'可留空；填写时需以 / 开头，不能含 //、.. 或 \',
                       prefixIcon: Icon(Icons.stream),
                     ),
                     validator: ConfigValidator.validateStreamPath,
@@ -165,15 +184,39 @@ class _ConnectionPageState extends State<ConnectionPage> {
                   TextFormField(
                     key: const Key('auth-token-field'),
                     controller: _authTokenController,
-                    decoration: const InputDecoration(
+                    decoration: InputDecoration(
                       labelText: '访问令牌（可选）',
-                      hintText: '后续接口鉴权用，仅保存在本机',
-                      prefixIcon: Icon(Icons.key_outlined),
+                      hintText: '仅保存在系统安全存储，不写入普通配置文件',
+                      prefixIcon: const Icon(Icons.key_outlined),
+                      suffixIcon: IconButton(
+                        key: const Key('toggle-token-visibility'),
+                        tooltip: _obscureToken ? '显示令牌' : '隐藏令牌',
+                        onPressed: () =>
+                            setState(() => _obscureToken = !_obscureToken),
+                        icon: Icon(
+                          _obscureToken
+                              ? Icons.visibility_outlined
+                              : Icons.visibility_off_outlined,
+                        ),
+                      ),
                     ),
                     validator: ConfigValidator.validateAuthToken,
-                    obscureText: true,
+                    obscureText: _obscureToken,
                     autocorrect: false,
                     enableSuggestions: false,
+                  ),
+                  const SizedBox(height: 12),
+                  Card(
+                    child: SwitchListTile(
+                      key: const Key('use-tls-switch'),
+                      secondary: const Icon(Icons.lock_outline),
+                      title: const Text('使用 HTTPS/TLS'),
+                      subtitle: const Text('预留开关，待 Jetson 端确认；当前 Mock 阶段仅保存配置'),
+                      value: _useTls,
+                      onChanged: busy
+                          ? null
+                          : (value) => setState(() => _useTls = value),
+                    ),
                   ),
                   const SizedBox(height: 20),
                   Row(
@@ -181,8 +224,8 @@ class _ConnectionPageState extends State<ConnectionPage> {
                       Expanded(
                         child: FilledButton.icon(
                           key: const Key('test-connection-button'),
-                          onPressed: connecting ? null : _testConnection,
-                          icon: connecting
+                          onPressed: busy ? null : _testConnection,
+                          icon: (_testing || connecting)
                               ? const SizedBox(
                                   width: 16,
                                   height: 16,
@@ -191,23 +234,34 @@ class _ConnectionPageState extends State<ConnectionPage> {
                                   ),
                                 )
                               : const Icon(Icons.lan_outlined),
-                          label: Text(connecting ? '测试中…' : '测试连接'),
+                          label: Text(
+                            (_testing || connecting) ? '测试中…' : '测试连接',
+                          ),
                         ),
                       ),
                       const SizedBox(width: 12),
                       Expanded(
                         child: OutlinedButton.icon(
                           key: const Key('save-config-button'),
-                          onPressed: connecting ? null : _saveConfig,
-                          icon: const Icon(Icons.save_outlined),
-                          label: const Text('保存配置'),
+                          onPressed: busy ? null : _saveConfig,
+                          icon: _saving
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(Icons.save_outlined),
+                          label: Text(_saving ? '保存中…' : '保存配置'),
                         ),
                       ),
                     ],
                   ),
                   const SizedBox(height: 12),
                   Text(
-                    '配置仅保存在本机，不会上传；接入真实接口前请与 Jetson 端确认协议、端口与鉴权方式。',
+                    '非敏感配置保存在应用支持目录，访问令牌写入系统安全存储（Android Keystore / iOS Keychain），不会上传。'
+                    '接入真实接口前请与 Jetson 端确认协议、端口与鉴权方式，并优先启用 HTTPS/TLS。',
                     style: theme.textTheme.bodySmall,
                   ),
                 ],

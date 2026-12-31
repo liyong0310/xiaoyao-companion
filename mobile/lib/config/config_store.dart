@@ -1,9 +1,10 @@
 import 'dart:convert';
 import 'dart:io';
 
-import '../models/jetson_config.dart';
+import '../domain/jetson_config.dart';
+import 'secret_store.dart';
 
-/// 连接配置的本地存储抽象，便于测试与后续替换为 shared_preferences / 安全存储。
+/// 连接配置的本地存储抽象，便于测试与后续替换实现。
 abstract class ConfigStore {
   Future<JetsonConfig?> load();
 
@@ -12,7 +13,7 @@ abstract class ConfigStore {
   Future<void> clear();
 }
 
-/// 内存实现，主要用于单元测试与 widget 测试。
+/// 内存实现，主要用于单元测试与 widget 测试（令牌同样仅保存在内存中）。
 class InMemoryConfigStore implements ConfigStore {
   InMemoryConfigStore([this._config]);
 
@@ -32,45 +33,88 @@ class InMemoryConfigStore implements ConfigStore {
   }
 }
 
-/// 基于 `dart:io` 的本地 JSON 文件实现（第一阶段不引入额外依赖）。
+/// 文件实现：非敏感配置写入应用支持目录的 JSON 文件，访问令牌单独存入 [SecretStore]。
 ///
-/// 默认写入系统临时/缓存目录下的 `xiaoyao_mobile/config.json`；后续若需更可靠的持久化，
-/// 可替换为 shared_preferences 或 platform 应用文档目录，只需实现 [ConfigStore] 接口。
+/// - 目录由 [directoryProvider] 注入（正式运行使用 `path_provider` 的
+///   `getApplicationSupportDirectory()`，测试使用临时目录），避免写入 `Directory.systemTemp` 缓存目录。
+/// - 令牌默认使用 [SecureSecretStore]（`flutter_secure_storage`：Android Keystore / iOS Keychain），
+///   不会出现在 JSON 文件中；测试注入 [InMemorySecretStore]。
 class FileConfigStore implements ConfigStore {
-  FileConfigStore({File? file}) : _file = file ?? _defaultFile();
+  FileConfigStore({
+    required this.directoryProvider,
+    SecretStore? secretStore,
+    this.fileName = 'config.json',
+  }) : secretStore = secretStore ?? SecureSecretStore();
 
-  final File _file;
+  final Future<Directory> Function() directoryProvider;
+  final SecretStore secretStore;
+  final String fileName;
 
-  static File _defaultFile() {
-    final separator = Platform.pathSeparator;
-    final directory = '${Directory.systemTemp.path}${separator}xiaoyao_mobile';
-    return File('$directory${separator}config.json');
+  static const String authTokenKey = 'xiaoyao_jetson_auth_token';
+
+  Future<File> _configFile() async {
+    final directory = await directoryProvider();
+    return File('${directory.path}${Platform.pathSeparator}$fileName');
   }
 
   @override
   Future<JetsonConfig?> load() async {
+    final JetsonConfig base;
     try {
-      if (!await _file.exists()) return null;
-      final raw = await _file.readAsString();
+      final file = await _configFile();
+      if (!await file.exists()) return null;
+      final raw = await file.readAsString();
       final decoded = jsonDecode(raw);
       if (decoded is! Map<String, dynamic>) return null;
-      return JetsonConfig.fromJson(decoded);
+      final parsed = JetsonConfig.fromJson(decoded);
+      if (parsed == null) return null;
+      base = parsed;
     } catch (_) {
       // 文件损坏或不可读时视为未配置，避免阻塞应用启动。
       return null;
+    }
+    try {
+      final token = await secretStore.read(authTokenKey);
+      if (token == null || token.trim().isEmpty) return base;
+      return base.copyWith(authToken: token.trim());
+    } catch (_) {
+      // 安全存储暂不可用时仍返回非敏感配置，令牌视为未配置。
+      return base;
     }
   }
 
   @override
   Future<void> save(JetsonConfig config) async {
-    await _file.parent.create(recursive: true);
-    await _file.writeAsString(jsonEncode(config.toJson()), flush: true);
+    final file = await _configFile();
+    await file.parent.create(recursive: true);
+    // 先写临时文件再 rename，避免写入中断导致配置文件损坏（POSIX 上 rename 为原子替换）。
+    final tempFile = File('${file.path}.tmp');
+    final publicJson = config.copyWith(clearAuthToken: true).toJson();
+    await tempFile.writeAsString(jsonEncode(publicJson), flush: true);
+    try {
+      await tempFile.rename(file.path);
+    } catch (_) {
+      if (await file.exists()) {
+        await file.delete();
+      }
+      await tempFile.rename(file.path);
+    }
+    if (config.hasAuthToken) {
+      await secretStore.write(authTokenKey, config.authToken!.trim());
+    } else {
+      await secretStore.delete(authTokenKey);
+    }
   }
 
   @override
   Future<void> clear() async {
-    if (await _file.exists()) {
-      await _file.delete();
+    try {
+      final file = await _configFile();
+      if (await file.exists()) {
+        await file.delete();
+      }
+    } finally {
+      await secretStore.delete(authTokenKey);
     }
   }
 }

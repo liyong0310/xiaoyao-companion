@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import '../state/app_controller.dart';
+import 'app_snackbar.dart';
 
 /// 设备状态卡片：在线状态、当前模式、麦克风/摄像头/扬声器等（Mock 数据，可刷新）。
 class DeviceStatusCard extends StatelessWidget {
@@ -83,14 +84,16 @@ class DeviceStatusCard extends StatelessWidget {
   }
 
   Future<void> _refresh(BuildContext context) async {
-    final messenger = ScaffoldMessenger.of(context);
     final status = await controller.refreshDeviceStatus();
+    if (!context.mounted) return;
     if (status == null) {
-      messenger.showSnackBar(
-        SnackBar(content: Text(controller.lastError ?? '刷新设备状态失败')),
+      showResultSnackBar(
+        context,
+        controller.lastError ?? '刷新设备状态失败',
+        success: false,
       );
     } else {
-      messenger.showSnackBar(const SnackBar(content: Text('设备状态已刷新')));
+      showResultSnackBar(context, '设备状态已刷新', success: true);
     }
   }
 

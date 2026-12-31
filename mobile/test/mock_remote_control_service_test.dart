@@ -1,7 +1,8 @@
 import 'package:flutter_test/flutter_test.dart';
-import 'package:xiaoyao_mobile/models/device_status.dart';
-import 'package:xiaoyao_mobile/models/jetson_config.dart';
-import 'package:xiaoyao_mobile/models/remote_command.dart';
+import 'package:xiaoyao_mobile/domain/connection_status.dart';
+import 'package:xiaoyao_mobile/domain/device_status.dart';
+import 'package:xiaoyao_mobile/domain/jetson_config.dart';
+import 'package:xiaoyao_mobile/domain/remote_command.dart';
 import 'package:xiaoyao_mobile/services/mock_remote_control_service.dart';
 import 'package:xiaoyao_mobile/services/remote_control_service.dart';
 
@@ -29,7 +30,7 @@ void main() {
   group('MockRemoteControlService', () {
     test('测试连接成功返回地址信息', () async {
       final service = buildService();
-      final result = await service.testConnection(config);
+      final result = await service.testConnection();
       expect(result.success, isTrue);
       expect(result.message, contains('192.168.1.50:8080'));
     });
@@ -38,7 +39,7 @@ void main() {
       final settings = MockSettings(latency: Duration.zero, failureRate: 0);
       final service = buildService(settings: settings);
       settings.simulateFailure = true;
-      final result = await service.testConnection(config);
+      final result = await service.testConnection();
       expect(result.success, isFalse);
       expect(result.message, contains('连接失败'));
     });
@@ -48,13 +49,13 @@ void main() {
         settings: MockSettings(latency: Duration.zero, failureRate: 1),
       );
       for (var i = 0; i < 5; i++) {
-        expect((await alwaysFail.testConnection(config)).success, isFalse);
+        expect((await alwaysFail.testConnection()).success, isFalse);
       }
       final neverFail = buildService(
         settings: MockSettings(latency: Duration.zero, failureRate: 0),
       );
       for (var i = 0; i < 5; i++) {
-        expect((await neverFail.testConnection(config)).success, isTrue);
+        expect((await neverFail.testConnection()).success, isTrue);
       }
     });
 
@@ -128,6 +129,25 @@ void main() {
       final service = buildService(settings: settings);
       settings.simulateFailure = true;
       expect(service.connectCamera(), throwsA(isA<RemoteServiceException>()));
+    });
+
+    test('指令可选参数会被记录并透传', () async {
+      final service = buildService();
+      const params = <String, Object?>{'text': '该吃药了', 'duration': 5};
+      final result = await service.executeCommand(
+        RemoteCommand.playReminder,
+        params: params,
+      );
+      expect(result.success, isTrue);
+      expect(service.lastParams, params);
+    });
+
+    test('disconnectCamera 空实现与状态流为空流', () async {
+      final service = buildService();
+      await expectLater(service.disconnectCamera(), completes);
+      await expectLater(service.connectionStatusStream.toList(), completion(isEmpty));
+      await expectLater(service.deviceStatusStream.toList(), completion(isEmpty));
+      expect(ConnectionStatus.values, contains(ConnectionStatus.online));
     });
   });
 }

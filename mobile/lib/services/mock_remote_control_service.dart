@@ -1,18 +1,19 @@
 import 'dart:math';
 
-import '../models/camera_stream_info.dart';
-import '../models/connection_status.dart';
-import '../models/device_status.dart';
-import '../models/jetson_config.dart';
-import '../models/remote_command.dart';
+import '../domain/camera_stream_info.dart';
+import '../domain/connection_status.dart';
+import '../domain/device_status.dart';
+import '../domain/jetson_config.dart';
+import '../domain/remote_command.dart';
 import 'remote_control_service.dart';
+import 'simulation_controls.dart';
 
 /// Mock 行为配置。
 ///
-/// - [simulateFailure]：界面「Mock 调试」开关控制的强制失败。
+/// - [simulateFailure]：界面「Mock 调试」开关控制的强制失败（实现 [SimulationControls]）。
 /// - [failureRate]：偶发失败概率（0-1），默认 0.15；测试时可设为 0 或注入固定 [random]。
 /// - [latency]：模拟网络延迟。
-class MockSettings {
+class MockSettings implements SimulationControls {
   MockSettings({
     this.simulateFailure = false,
     this.failureRate = 0.15,
@@ -20,6 +21,7 @@ class MockSettings {
     Random? random,
   }) : random = random ?? Random();
 
+  @override
   bool simulateFailure;
   final double failureRate;
   final Duration latency;
@@ -48,12 +50,14 @@ class MockRemoteControlService implements RemoteControlService {
 
   DeviceMode _mode = DeviceMode.idle;
   RemoteCommand? _lastCommand;
+  Map<String, Object?>? _lastParams;
 
   DeviceMode get currentMode => _mode;
   RemoteCommand? get lastCommand => _lastCommand;
+  Map<String, Object?>? get lastParams => _lastParams;
 
   @override
-  Future<ConnectionResult> testConnection(JetsonConfig config) async {
+  Future<ConnectionResult> testConnection() async {
     await _delay();
     if (settings.shouldFail()) {
       return ConnectionResult(
@@ -68,7 +72,10 @@ class MockRemoteControlService implements RemoteControlService {
   }
 
   @override
-  Future<CommandResult> executeCommand(RemoteCommand command) async {
+  Future<CommandResult> executeCommand(
+    RemoteCommand command, {
+    Map<String, Object?>? params,
+  }) async {
     await _delay();
     if (settings.shouldFail()) {
       return CommandResult(
@@ -77,6 +84,7 @@ class MockRemoteControlService implements RemoteControlService {
       );
     }
     _lastCommand = command;
+    _lastParams = params;
     _mode = switch (command) {
       RemoteCommand.wakeConversation => DeviceMode.chatting,
       RemoteCommand.stopConversation => DeviceMode.idle,
@@ -107,6 +115,14 @@ class MockRemoteControlService implements RemoteControlService {
   }
 
   @override
+  Stream<ConnectionStatus> get connectionStatusStream =>
+      const Stream<ConnectionStatus>.empty();
+
+  @override
+  Stream<DeviceStatus> get deviceStatusStream =>
+      const Stream<DeviceStatus>.empty();
+
+  @override
   Future<CameraStreamInfo> connectCamera() async {
     await _delay();
     if (settings.shouldFail()) {
@@ -118,6 +134,9 @@ class MockRemoteControlService implements RemoteControlService {
       authToken: config.authToken,
     );
   }
+
+  @override
+  Future<void> disconnectCamera() async {}
 
   Future<void> _delay({bool short = false}) async {
     final total = settings.latency.inMilliseconds;

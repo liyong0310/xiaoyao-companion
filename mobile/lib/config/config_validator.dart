@@ -10,15 +10,20 @@ class ConfigValidator {
     r'^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$',
   );
   static final RegExp _digitsOnlyPattern = RegExp(r'^\d+$');
+  static final RegExp _visibleAsciiPattern = RegExp(r'^[\x21-\x7E]+$');
 
   /// 校验 Jetson 地址：支持 IPv4 或主机名，不允许携带协议前缀、端口或路径。
+  ///
+  /// 暂不支持 IPv6 字面量（含 `:` 的地址会被拒绝），见 `mobile/CLAUDE.md` 已知限制。
   static String? validateHost(String? value) {
     final host = (value ?? '').trim();
     if (host.isEmpty) return '请输入 Jetson 地址（IP 或主机名）';
     if (host.length > 253) return '地址长度不能超过 253 个字符';
     if (host.contains('://')) return '只需填写主机地址，不要包含 http:// 等协议前缀';
+    if (host.contains(':')) {
+      return '暂不支持 IPv6 或带端口的地址，请只填写 IPv4 或主机名';
+    }
     if (host.contains('/') ||
-        host.contains(':') ||
         host.contains('?') ||
         host.contains('#') ||
         host.contains('@') ||
@@ -28,6 +33,7 @@ class ConfigValidator {
     if (_numericOrDotPattern.hasMatch(host)) {
       final match = _ipv4Pattern.firstMatch(host);
       if (match == null) return 'IPv4 地址格式不正确';
+      if (host == '0.0.0.0') return '请填写可访问的 Jetson 地址（不能为 0.0.0.0）';
       for (var i = 1; i <= 4; i++) {
         final part = match.group(i)!;
         if (part.length > 1 && part.startsWith('0')) {
@@ -61,25 +67,32 @@ class ConfigValidator {
     return null;
   }
 
-  /// 校验视频流路径：可留空；填写时需以 `/` 开头且不含空格、查询串或片段。
+  /// 校验视频流路径：可留空；填写时需以 `/` 开头，仅允许可见 ASCII 字符，
+  /// 且拒绝 `//`、`..`、反斜杠、查询串与片段，避免协议相对 URL 与路径穿越。
   static String? validateStreamPath(String? value) {
     final path = (value ?? '').trim();
     if (path.isEmpty) return null;
     if (!path.startsWith('/')) return '视频流路径需以 / 开头，例如 /stream';
-    if (RegExp(r'\s').hasMatch(path) ||
-        path.contains('?') ||
-        path.contains('#')) {
-      return '视频流路径不能包含空格、? 或 #';
+    if (path.contains('//')) return '视频流路径不能包含 //';
+    if (path.contains('..')) return '视频流路径不能包含 ..';
+    if (path.contains(r'\')) return r'视频流路径不能包含反斜杠 \';
+    if (path.contains('?') || path.contains('#')) {
+      return '视频流路径不能包含 ? 或 #';
+    }
+    if (!_visibleAsciiPattern.hasMatch(path)) {
+      return '视频流路径只能包含可见 ASCII 字符（不含空格与控制字符）';
     }
     return null;
   }
 
-  /// 校验访问令牌：可留空；填写时不能包含空格且长度不超过 512。
+  /// 校验访问令牌：可留空；填写时仅允许可见 ASCII 字符（不含空白/控制字符）且长度不超过 512。
   static String? validateAuthToken(String? value) {
     final token = (value ?? '').trim();
     if (token.isEmpty) return null;
     if (token.length > 512) return '访问令牌过长（最多 512 个字符）';
-    if (RegExp(r'\s').hasMatch(token)) return '访问令牌不能包含空白字符';
+    if (!_visibleAsciiPattern.hasMatch(token)) {
+      return '访问令牌只能包含可见 ASCII 字符（不含空白与控制字符）';
+    }
     return null;
   }
 }
