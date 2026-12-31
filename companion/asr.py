@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import wave
 
@@ -53,10 +54,12 @@ def _find_xfm_device(arecord_bin: str | None = None) -> str:
     return DEFAULT_DEVICE
 
 
-def _read_exact(stream, size: int, timeout_sec: float) -> tuple[bytes, bool]:
+def _read_exact(stream, size: int, timeout_sec: float,
+                stop_event: threading.Event | None = None) -> tuple[bytes, bool]:
     """从音频流读取 size 字节；POSIX 真实管道使用 select 防止 USB 掉线阻塞死锁。
 
     返回 (data, timed_out)。若流结束（EOF），data 长度可能小于 size。
+    传入 stop_event 时每 0.1s 检查一次取消标志，便于及时打断 listen。
     """
     fd: int | None = None
     if os.name != "nt":
@@ -73,12 +76,19 @@ def _read_exact(stream, size: int, timeout_sec: float) -> tuple[bytes, bool]:
     if fd is not None:
         deadline = time.monotonic() + timeout_sec
         while len(buf) < size:
+            if stop_event is not None and stop_event.is_set():
+                return bytes(buf), False
             remain = deadline - time.monotonic()
             if remain <= 0:
                 return bytes(buf), True
-            ready, _, _ = select.select([fd], [], [], remain)
-            if not ready:
-                return bytes(buf), True
+            if stop_event is None:
+                ready, _, _ = select.select([fd], [], [], remain)
+                if not ready:
+                    return bytes(buf), True
+            else:
+                ready, _, _ = select.select([fd], [], [], min(remain, 0.1))
+                if not ready:
+                    continue
             chunk = os.read(fd, size - len(buf))
             if not chunk:
                 break
@@ -86,6 +96,8 @@ def _read_exact(stream, size: int, timeout_sec: float) -> tuple[bytes, bool]:
         return bytes(buf), False
 
     while len(buf) < size:
+        if stop_event is not None and stop_event.is_set():
+            return bytes(buf), False
         chunk = stream.read(size - len(buf))
         if not chunk:
             break
@@ -191,11 +203,15 @@ class SpeechRecognizer:
     def listen(self, wav_path: str | None = None,
                threshold: int = 1500, silence_sec: float = 0.8,
                max_sec: float = 20.0, max_wait_sec: float = 10.0,
-               read_timeout_sec: float = 3.0) -> str | None:
+               read_timeout_sec: float = 3.0,
+               stop_event: threading.Event | None = None) -> str | None:
         """VAD 自动录音：等待语音（最长 max_wait_sec 秒），检测到连续语音后开始，
-        静音 silence_sec 秒结束。没检测到语音返回 None。"""
+        静音 silence_sec 秒结束。没检测到语音返回 None。
+        stop_event 置位时尽快结束并返回 None，不记为设备故障。"""
         if not self._arecord:
             logger.error("系统未找到 arecord，无法录音")
+            return None
+        if stop_event is not None and stop_event.is_set():
             return None
 
         rate = 16000
@@ -224,12 +240,22 @@ class SpeechRecognizer:
         idx = 0
         wait_frames = 0
         timed_out = False
+        cancelled = False
         read_any_frame = False
         stderr_snippet = ""
 
         try:
             while True:
-                data, timed_out = _read_exact(proc.stdout, frame_bytes, read_timeout_sec)
+                if stop_event is not None and stop_event.is_set():
+                    cancelled = True
+                    break
+                data, timed_out = _read_exact(
+                    proc.stdout, frame_bytes, read_timeout_sec,
+                    stop_event=stop_event,
+                )
+                if stop_event is not None and stop_event.is_set():
+                    cancelled = True
+                    break
                 if timed_out:
                     break
                 if not data:
@@ -270,13 +296,20 @@ class SpeechRecognizer:
                     if len(chunks) * frame_ms >= max_sec:
                         break
         finally:
-            if not read_any_frame and proc.stderr is not None and proc.poll() is not None:
+            if (
+                not read_any_frame
+                and not cancelled
+                and proc.stderr is not None
+                and proc.poll() is not None
+            ):
                 try:
                     stderr_snippet = proc.stderr.read(512).decode("utf-8", errors="ignore").strip()
                 except Exception:
                     stderr_snippet = ""
-            rc = _cleanup_proc(proc, wait_timeout=3.0)
+            rc = _cleanup_proc(proc, wait_timeout=0.5 if cancelled else 3.0)
 
+        if cancelled:
+            return None
         if timed_out:
             self._handle_device_failure(f"读取音频流超过 {read_timeout_sec}s 无数据")
             return None
