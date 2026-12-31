@@ -8,8 +8,59 @@ import 'package:xiaoyao_mobile/domain/remote_command.dart';
 import 'package:xiaoyao_mobile/services/mock_remote_control_service.dart';
 import 'package:xiaoyao_mobile/services/remote_control_service.dart';
 import 'package:xiaoyao_mobile/state/app_controller.dart';
+import 'package:xiaoyao_mobile/widgets/connection_status_badge.dart';
 
 import 'test_helpers.dart';
+
+class _PollingService implements RemoteControlService, PollingControl {
+  int pauseCount = 0;
+  int resumeCount = 0;
+
+  @override
+  Future<ConnectionResult> testConnection() async =>
+      const ConnectionResult(success: true, message: '连接成功：设备在线');
+
+  @override
+  Future<CommandResult> executeCommand(
+    RemoteCommand command, {
+    Map<String, Object?>? params,
+  }) async => const CommandResult(success: true, message: '已开始');
+
+  @override
+  Future<DeviceStatus> fetchDeviceStatus() async => DeviceStatus(
+    online: true,
+    mode: DeviceMode.idle,
+    microphoneReady: true,
+    cameraReady: false,
+    speakerReady: true,
+    firmwareVersion: '0.1.0',
+    updatedAt: DateTime.utc(2026, 12, 31, 9),
+  );
+
+  @override
+  Stream<ConnectionStatus> get connectionStatusStream =>
+      const Stream<ConnectionStatus>.empty();
+
+  @override
+  Stream<DeviceStatus> get deviceStatusStream =>
+      const Stream<DeviceStatus>.empty();
+
+  @override
+  Future<CameraStreamInfo> connectCamera() async =>
+      throw const RemoteServiceException('摄像头不可用', code: 'unavailable');
+
+  @override
+  Future<void> disconnectCamera() async {}
+
+  @override
+  void pausePolling() => pauseCount++;
+
+  @override
+  void resumePolling() => resumeCount++;
+
+  @override
+  void dispose() {}
+}
 
 class _CameraUnavailableService implements RemoteControlService {
   int connectAttempts = 0;
@@ -165,5 +216,42 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('reminder-text-field')), findsNothing);
     expect(mockService.lastCommand, isNull);
+  });
+
+  testWidgets('L3: 应用进入后台暂停轮询，回到前台恢复', (tester) async {
+    final service = _PollingService();
+    final controller = AppController(
+      configStore: InMemoryConfigStore(sampleConfig),
+      serviceFactory: (_) => service,
+    );
+    addTearDown(
+      () => tester.binding.handleAppLifecycleStateChanged(
+        AppLifecycleState.resumed,
+      ),
+    );
+    await pumpXiaoyaoApp(tester, controller: controller);
+    expect(controller.pollingPaused, isFalse);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    expect(controller.pollingPaused, isTrue);
+    expect(service.pauseCount, 1);
+    expect(service.resumeCount, 0);
+
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pump();
+    expect(controller.pollingPaused, isFalse);
+    expect(service.resumeCount, 1);
+  });
+
+  testWidgets('令牌错误连接状态徽标显示「令牌错误」', (tester) async {
+    await tester.pumpWidget(
+      const MaterialApp(
+        home: Scaffold(
+          body: ConnectionStatusBadge(status: ConnectionStatus.unauthorized),
+        ),
+      ),
+    );
+    expect(find.text('令牌错误'), findsOneWidget);
   });
 }

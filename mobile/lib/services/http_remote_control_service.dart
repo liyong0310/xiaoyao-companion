@@ -22,8 +22,9 @@ import 'remote_control_service.dart';
 /// - 一期无摄像头模式：`connectCamera` 收到 503 抛出 `code == 'unavailable'` 的
 ///   [RemoteServiceException]（页面据此展示「摄像头不可用」）；
 /// - 状态流由轮询驱动：约每 [pollInterval]（默认 5 秒）拉取一次 `/api/v1/status`，
-///   [dispose]（含切换配置时 `AppController` 释放旧服务）会停止轮询并关闭 HTTP 客户端。
-class HttpRemoteControlService implements RemoteControlService {
+///   [dispose]（含切换配置时 `AppController` 释放旧服务）会停止轮询并关闭 HTTP 客户端；
+///   支持 [PollingControl] 暂停/恢复轮询（应用前后台切换时由 `AppController` 调用）。
+class HttpRemoteControlService implements RemoteControlService, PollingControl {
   HttpRemoteControlService({
     required this.config,
     this.healthTimeout = defaultHealthTimeout,
@@ -33,9 +34,7 @@ class HttpRemoteControlService implements RemoteControlService {
     this.pollInterval = defaultPollInterval,
     HttpClient? httpClient,
   }) : _client = httpClient ?? HttpClient() {
-    _pollTimer = Timer.periodic(pollInterval, (_) {
-      unawaited(_pollOnce());
-    });
+    _startPollingTimer();
   }
 
   /// 契约 v1.0 默认超时与轮询间隔。
@@ -53,7 +52,10 @@ class HttpRemoteControlService implements RemoteControlService {
   static const String defaultCameraStreamPath = '$apiBasePath/camera/stream';
 
   static const String _unavailableCameraCode = 'unavailable';
+  static const String _unauthorizedCode = 'unauthorized';
+  static const String _invalidRequestCode = 'invalid_request';
   static const int _maxResponseBytes = 256 * 1024;
+  static const int _maxErrorMessageRunes = 200;
 
   static const String _timeoutMessage = '请求超时，请检查设备连接';
   static const String _networkMessage = '无法连接设备，请检查网络与设备状态';
@@ -78,6 +80,7 @@ class HttpRemoteControlService implements RemoteControlService {
 
   Timer? _pollTimer;
   bool _pollInFlight = false;
+  bool _pollingPaused = false;
   bool _disposed = false;
 
   String get _trimmedToken => (config.authToken ?? '').trim();
@@ -141,9 +144,10 @@ class HttpRemoteControlService implements RemoteControlService {
     final body = await _readBody(exchange);
     if (!_isSuccess(statusCode)) {
       final parsed = _parseErrorBody(body);
+      final code = _resolveErrorCode(statusCode, parsed.code);
       throw RemoteServiceException(
-        parsed.message ?? _defaultErrorMessage(statusCode, parsed.code),
-        code: parsed.code,
+        parsed.message ?? _defaultErrorMessage(statusCode, code),
+        code: code,
       );
     }
     final decoded = _decodeJsonObject(body);
@@ -166,9 +170,10 @@ class HttpRemoteControlService implements RemoteControlService {
     final body = await _readBody(exchange);
     if (!_isSuccess(statusCode)) {
       final parsed = _parseErrorBody(body);
+      final code = _resolveErrorCode(statusCode, parsed.code);
       throw RemoteServiceException(
-        parsed.message ?? _defaultErrorMessage(statusCode, parsed.code),
-        code: parsed.code,
+        parsed.message ?? _defaultErrorMessage(statusCode, code),
+        code: code,
       );
     }
     final decoded = _decodeJsonObject(body);
@@ -216,9 +221,10 @@ class HttpRemoteControlService implements RemoteControlService {
         code: _unavailableCameraCode,
       );
     }
+    final code = _resolveErrorCode(statusCode, parsed.code);
     throw RemoteServiceException(
-      parsed.message ?? _defaultErrorMessage(statusCode, parsed.code),
-      code: parsed.code,
+      parsed.message ?? _defaultErrorMessage(statusCode, code),
+      code: code,
     );
   }
 
@@ -235,9 +241,32 @@ class HttpRemoteControlService implements RemoteControlService {
   Stream<DeviceStatus> get deviceStatusStream => _deviceController.stream;
 
   @override
+  void pausePolling() {
+    if (_disposed) return;
+    _pollingPaused = true;
+    _pollTimer?.cancel();
+    _pollTimer = null;
+  }
+
+  @override
+  void resumePolling() {
+    if (_disposed) return;
+    _pollingPaused = false;
+    _startPollingTimer();
+  }
+
+  void _startPollingTimer() {
+    if (_disposed || _pollTimer != null) return;
+    _pollTimer = Timer.periodic(pollInterval, (_) {
+      unawaited(_pollOnce());
+    });
+  }
+
+  @override
   void dispose() {
     if (_disposed) return;
     _disposed = true;
+    _pollingPaused = true;
     _pollTimer?.cancel();
     _pollTimer = null;
     if (!_connectionController.isClosed) {
@@ -250,14 +279,21 @@ class HttpRemoteControlService implements RemoteControlService {
   }
 
   Future<void> _pollOnce() async {
-    if (_disposed || _pollInFlight) return;
+    if (_disposed || _pollingPaused || _pollInFlight) return;
     _pollInFlight = true;
     try {
       final status = await fetchDeviceStatus();
-      if (_disposed) return;
+      if (_disposed || _pollingPaused) return;
       _emitDeviceStatus(status);
+    } on RemoteServiceException catch (error) {
+      if (_disposed || _pollingPaused) return;
+      _emitConnectionStatus(
+        error.code == _unauthorizedCode
+            ? ConnectionStatus.unauthorized
+            : ConnectionStatus.offline,
+      );
     } catch (_) {
-      if (_disposed) return;
+      if (_disposed || _pollingPaused) return;
       _emitConnectionStatus(ConnectionStatus.offline);
     } finally {
       _pollInFlight = false;
@@ -293,20 +329,32 @@ class HttpRemoteControlService implements RemoteControlService {
         final rawText = params?['text'];
         final text = rawText is String ? rawText.trim() : '';
         if (text.isEmpty) {
-          throw const RemoteServiceException('提醒内容不能为空');
+          throw const RemoteServiceException(
+            '提醒内容不能为空',
+            code: _invalidRequestCode,
+          );
         }
         if (text.runes.length > 200) {
-          throw const RemoteServiceException('提醒内容不能超过 200 个字符');
+          throw const RemoteServiceException(
+            '提醒内容不能超过 200 个字符',
+            code: _invalidRequestCode,
+          );
         }
         final outParams = <String, Object?>{'text': text};
         final rawReminderId = params?['reminderId'];
         if (rawReminderId != null) {
           if (rawReminderId is! String) {
-            throw const RemoteServiceException('提醒 ID 格式不正确');
+            throw const RemoteServiceException(
+              '提醒 ID 格式不正确',
+              code: _invalidRequestCode,
+            );
           }
           final reminderId = rawReminderId.trim();
           if (reminderId.runes.length > 64) {
-            throw const RemoteServiceException('提醒 ID 不能超过 64 个字符');
+            throw const RemoteServiceException(
+              '提醒 ID 不能超过 64 个字符',
+              code: _invalidRequestCode,
+            );
           }
           if (reminderId.isNotEmpty) {
             outParams['reminderId'] = reminderId;
@@ -412,7 +460,11 @@ class HttpRemoteControlService implements RemoteControlService {
         request.add(bytes);
       }
       final response = await request.close().timeout(_remaining(deadline));
-      return _HttpExchange(response: response, deadline: deadline);
+      return _HttpExchange(
+        response: response,
+        request: request,
+        deadline: deadline,
+      );
     } on TimeoutException {
       _safeAbort(request);
       throw const RemoteServiceException(_timeoutMessage);
@@ -428,25 +480,64 @@ class HttpRemoteControlService implements RemoteControlService {
   }
 
   Future<String> _readBody(_HttpExchange exchange) async {
-    try {
-      final builder = BytesBuilder(copy: false);
-      await for (final chunk in exchange.response.timeout(
-        _remaining(exchange.deadline),
-      )) {
+    final builder = BytesBuilder(copy: false);
+    final completer = Completer<String>();
+    StreamSubscription<List<int>>? subscription;
+
+    void completeError(Object error, [StackTrace? stackTrace]) {
+      if (!completer.isCompleted) {
+        completer.completeError(error, stackTrace);
+      }
+    }
+
+    subscription = exchange.response.listen(
+      (chunk) {
+        if (completer.isCompleted) return;
         builder.add(chunk);
         if (builder.length > _maxResponseBytes) {
-          throw const RemoteServiceException(_tooLargeMessage);
+          completeError(const RemoteServiceException(_tooLargeMessage));
         }
-      }
-      return utf8.decode(builder.takeBytes(), allowMalformed: true);
+      },
+      onDone: () {
+        if (completer.isCompleted) return;
+        completer.complete(
+          utf8.decode(builder.takeBytes(), allowMalformed: true),
+        );
+      },
+      onError: completeError,
+      cancelOnError: true,
+    );
+
+    try {
+      // 对整个响应体读取施加总截止时间（而非 Stream.timeout 的事件间隔超时）；
+      // 超时/异常时取消订阅并中止底层请求，避免连接悬挂泄漏。
+      return await completer.future.timeout(_remaining(exchange.deadline));
     } on TimeoutException {
+      await _cancelSubscription(subscription);
+      _safeAbort(exchange.request);
       throw const RemoteServiceException(_timeoutMessage);
     } on RemoteServiceException {
+      await _cancelSubscription(subscription);
+      _safeAbort(exchange.request);
       rethrow;
     } on IOException {
+      await _cancelSubscription(subscription);
+      _safeAbort(exchange.request);
       throw const RemoteServiceException(_networkMessage);
     } catch (_) {
+      await _cancelSubscription(subscription);
+      _safeAbort(exchange.request);
       throw const RemoteServiceException(_genericMessage);
+    }
+  }
+
+  Future<void> _cancelSubscription(
+    StreamSubscription<List<int>>? subscription,
+  ) async {
+    try {
+      await subscription?.cancel();
+    } catch (_) {
+      // 订阅已结束或已取消，忽略。
     }
   }
 
@@ -502,13 +593,13 @@ class HttpRemoteControlService implements RemoteControlService {
           }
           final rawMessage = error['message'];
           if (rawMessage is String && rawMessage.trim().isNotEmpty) {
-            message = rawMessage.trim();
+            message = _truncateMessage(rawMessage.trim());
           }
         }
         if (message == null) {
           final rawTopMessage = decoded['message'];
           if (rawTopMessage is String && rawTopMessage.trim().isNotEmpty) {
-            message = rawTopMessage.trim();
+            message = _truncateMessage(rawTopMessage.trim());
           }
         }
         return (message: message, code: code);
@@ -517,6 +608,29 @@ class HttpRemoteControlService implements RemoteControlService {
       // 非 JSON 错误体：使用通用脱敏提示。
     }
     return (message: null, code: null);
+  }
+
+  /// 限制服务端错误文案长度，避免超长内容撑爆界面（含省略号总计不超过 200 字符）。
+  String _truncateMessage(String message) {
+    final runes = message.runes;
+    if (runes.length <= _maxErrorMessageRunes) return message;
+    return '${String.fromCharCodes(runes.take(_maxErrorMessageRunes - 1))}…';
+  }
+
+  /// 将 HTTP 状态码映射为契约错误码（响应体未提供 `error.code` 时的兜底）。
+  String? _resolveErrorCode(int statusCode, String? parsedCode) {
+    if (parsedCode != null && parsedCode.isNotEmpty) return parsedCode;
+    return switch (statusCode) {
+      HttpStatus.unauthorized => _unauthorizedCode,
+      HttpStatus.badRequest => _invalidRequestCode,
+      HttpStatus.notFound => 'not_found',
+      HttpStatus.methodNotAllowed => 'method_not_allowed',
+      HttpStatus.conflict => 'busy',
+      HttpStatus.requestEntityTooLarge => 'payload_too_large',
+      HttpStatus.serviceUnavailable => _unavailableCameraCode,
+      HttpStatus.internalServerError => 'internal',
+      _ => null,
+    };
   }
 
   String _defaultErrorMessage(int statusCode, String? code) {
@@ -547,8 +661,13 @@ class HttpRemoteControlService implements RemoteControlService {
 }
 
 class _HttpExchange {
-  const _HttpExchange({required this.response, required this.deadline});
+  const _HttpExchange({
+    required this.response,
+    required this.request,
+    required this.deadline,
+  });
 
   final HttpClientResponse response;
+  final HttpClientRequest request;
   final DateTime deadline;
 }

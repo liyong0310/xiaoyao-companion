@@ -42,9 +42,12 @@ class AppController extends ChangeNotifier {
   String? _lastError;
   bool _initialized = false;
   bool _disposed = false;
+  bool _pollingPaused = false;
   int _configGeneration = 0;
   int? _activeTestId;
   int _testSequence = 0;
+
+  static const String _unauthorizedMessage = '访问令牌错误，请检查访问令牌配置';
 
   JetsonConfig? get config => _config;
   ConnectionStatus get connectionStatus => _connectionStatus;
@@ -52,6 +55,7 @@ class AppController extends ChangeNotifier {
   RemoteCommand? get runningCommand => _runningCommand;
   bool get refreshingStatus => _refreshingStatus;
   bool get savingConfig => _savingConfig;
+  bool get pollingPaused => _pollingPaused;
   String? get lastError => _lastError;
   bool get hasConfig => _config != null;
   bool get isMockSimulationAvailable => simulationControls != null;
@@ -69,15 +73,57 @@ class AppController extends ChangeNotifier {
     return error is RemoteServiceException ? error.message : fallback;
   }
 
+  /// 判断异常是否需要降级为离线并清空设备状态。
+  ///
+  /// - 无 `code` 的异常（网络失败、超时、格式异常、Mock 无响应等）与未知异常：降级离线；
+  /// - `code == 'unauthorized'`（401 令牌错误）：降级离线/错误态；
+  /// - 其他带业务错误码（`busy`、`invalid_request`、`unavailable`、`internal` 等）的异常：
+  ///   说明已收到设备应答，保持原连接状态与现有设备状态，仅展示错误消息。
+  bool _shouldDegradeToOffline(Object error) {
+    if (error is! RemoteServiceException) return true;
+    final code = error.code;
+    if (code == null) return true;
+    return code == 'unauthorized';
+  }
+
+  /// 应用进入后台/回到前台时暂停或恢复后台轮询（仅对实现 [PollingControl] 的服务生效）。
+  void setPollingPaused(bool paused) {
+    if (_disposed || _pollingPaused == paused) return;
+    _pollingPaused = paused;
+    final service = _service;
+    if (service is PollingControl) {
+      final polling = service as PollingControl;
+      if (paused) {
+        polling.pausePolling();
+      } else {
+        polling.resumePolling();
+      }
+    }
+  }
+
+  void _applyPollingState(RemoteControlService service) {
+    if (!_pollingPaused) return;
+    if (service is PollingControl) {
+      (service as PollingControl).pausePolling();
+    }
+  }
+
   void _bindService(RemoteControlService service) {
     _unbindService();
     final generation = _configGeneration;
     _connectionSub = service.connectionStatusStream.listen(
       (status) {
         if (!_isCurrent(generation)) return;
+        final previous = _connectionStatus;
         _connectionStatus = status;
-        if (status == ConnectionStatus.offline) {
+        if (status == ConnectionStatus.unauthorized) {
           _deviceStatus = null;
+          _lastError = _unauthorizedMessage;
+        } else if (status == ConnectionStatus.offline) {
+          _deviceStatus = null;
+        } else if (status == ConnectionStatus.online &&
+            previous == ConnectionStatus.unauthorized) {
+          _lastError = null;
         }
         _notify();
       },
@@ -118,6 +164,7 @@ class AppController extends ChangeNotifier {
         _service = service;
         _config = loaded;
         _bindService(service);
+        _applyPollingState(service);
       }
     } catch (_) {
       // 本地配置不可读时按未配置处理。
@@ -168,6 +215,7 @@ class AppController extends ChangeNotifier {
       _refreshingStatus = false;
       _activeTestId = null;
       _bindService(service);
+      _applyPollingState(service);
     }
     _notify();
     return true;
@@ -241,7 +289,11 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  /// 执行远程控制指令。执行成功后刷新设备状态并标记在线；失败则降级为离线并清空设备状态。
+  /// 执行远程控制指令。执行成功后刷新设备状态并标记在线。
+  ///
+  /// 失败处理：通信级异常（网络/超时/格式/401/未知异常）降级离线并清空设备状态；
+  /// 带业务错误码的异常（如 409 `busy`、本地校验 `invalid_request`、`unavailable` 等）
+  /// 说明已收到设备应答或未发出请求，保持原连接状态与现有设备状态，仅展示错误消息。
   Future<CommandResult> executeCommand(
     RemoteCommand command, {
     Map<String, Object?>? params,
@@ -289,8 +341,10 @@ class AppController extends ChangeNotifier {
     } catch (error) {
       if (!_isCurrent(generation)) return staleResult;
       final message = _userMessage(error, '指令执行异常，请稍后重试');
-      _connectionStatus = ConnectionStatus.offline;
-      _deviceStatus = null;
+      if (_shouldDegradeToOffline(error)) {
+        _connectionStatus = ConnectionStatus.offline;
+        _deviceStatus = null;
+      }
       _lastError = message;
       return CommandResult(success: false, message: message);
     } finally {
@@ -301,7 +355,10 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  /// 刷新设备状态；失败返回 null 并降级为离线，错误信息见 [lastError]。
+  /// 刷新设备状态；失败返回 null，错误信息见 [lastError]。
+  ///
+  /// 通信级异常与 401 `unauthorized` 降级离线并清空设备状态；带业务错误码的异常
+  /// 保持原连接状态与现有设备状态（例如服务端暂时 503/忙碌时不清空已有快照）。
   Future<DeviceStatus?> refreshDeviceStatus() async {
     if (_disposed) return null;
     if (_refreshingStatus) return _deviceStatus;
@@ -323,8 +380,10 @@ class AppController extends ChangeNotifier {
       return status;
     } catch (error) {
       if (!_isCurrent(generation)) return null;
-      _connectionStatus = ConnectionStatus.offline;
-      _deviceStatus = null;
+      if (_shouldDegradeToOffline(error)) {
+        _connectionStatus = ConnectionStatus.offline;
+        _deviceStatus = null;
+      }
       _lastError = _userMessage(error, '刷新设备状态失败，请检查设备连接');
       return null;
     } finally {
@@ -335,7 +394,10 @@ class AppController extends ChangeNotifier {
     }
   }
 
-  /// 连接摄像头视频流（当前为 Mock 占位信息）；失败时降级为离线并抛出脱敏后的异常。
+  /// 连接摄像头视频流（当前为 Mock 占位信息）；失败时抛出脱敏后的异常。
+  ///
+  /// 通信级异常与 401 降级离线并清空设备状态；一期 `code == 'unavailable'`（摄像头未接入）
+  /// 属于正常业务态，不把设备判离线，保持原连接状态与设备状态。
   Future<CameraStreamInfo> connectCamera() async {
     final service = _service;
     if (service == null) {
@@ -350,7 +412,7 @@ class AppController extends ChangeNotifier {
       }
       return info;
     } catch (error) {
-      if (_isCurrent(generation)) {
+      if (_isCurrent(generation) && _shouldDegradeToOffline(error)) {
         _connectionStatus = ConnectionStatus.offline;
         _deviceStatus = null;
         _notify();

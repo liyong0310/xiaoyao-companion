@@ -2,7 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../domain/connection_status.dart';
 
-/// 连接状态徽标：在线 / 连接中 / 离线。
+/// 连接状态徽标：在线 / 连接中 / 离线 / 令牌错误。
 class ConnectionStatusBadge extends StatelessWidget {
   const ConnectionStatusBadge({super.key, required this.status});
 
@@ -14,6 +14,7 @@ class ConnectionStatusBadge extends StatelessWidget {
     final (color, icon) = switch (status) {
       ConnectionStatus.online => (Colors.green.shade700, Icons.wifi),
       ConnectionStatus.connecting => (scheme.primary, Icons.sync),
+      ConnectionStatus.unauthorized => (scheme.error, Icons.lock_outline),
       ConnectionStatus.offline => (scheme.error, Icons.wifi_off),
     };
     return Container(

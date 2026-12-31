@@ -262,7 +262,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
                   const SizedBox(height: 12),
                   Text(
                     '非敏感配置保存在应用支持目录，访问令牌写入系统安全存储（Android Keystore / iOS Keychain），不会上传。'
-                    '默认按接口契约 v1.0 通过局域网 HTTP 明文连接，仅限可信网络使用；Jetson 端支持 TLS 后建议开启 HTTPS/TLS。',
+                    '默认按接口契约 v1.0 通过局域网 HTTP 连接（Android 仅 debug 构建放行明文，release 需开启 HTTPS/TLS），仅限可信网络使用。',
                     style: theme.textTheme.bodySmall,
                   ),
                 ],

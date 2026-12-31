@@ -35,10 +35,35 @@ Future<void> main() async {
 }
 
 /// 陪伴机器人「小遥」手机端应用。
-class XiaoyaoApp extends StatelessWidget {
+///
+/// 通过 [WidgetsBindingObserver] 监听前后台切换：应用进入后台/非活跃状态时暂停
+/// [PollingControl] 后台轮询，回到前台恢复，避免后台持续请求。
+class XiaoyaoApp extends StatefulWidget {
   const XiaoyaoApp({super.key, required this.controller});
 
   final AppController controller;
+
+  @override
+  State<XiaoyaoApp> createState() => _XiaoyaoAppState();
+}
+
+class _XiaoyaoAppState extends State<XiaoyaoApp> with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    widget.controller.setPollingPaused(state != AppLifecycleState.resumed);
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -46,7 +71,7 @@ class XiaoyaoApp extends StatelessWidget {
       title: '小遥',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.light,
-      home: HomePage(controller: controller),
+      home: HomePage(controller: widget.controller),
     );
   }
 }
