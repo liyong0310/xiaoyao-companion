@@ -4,6 +4,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xiaoyao_mobile/config/config_store.dart';
 import 'package:xiaoyao_mobile/config/token_store.dart';
+import 'package:xiaoyao_mobile/domain/camera_stream_info.dart';
 import 'package:xiaoyao_mobile/domain/jetson_config.dart';
 
 class _ThrowingSecretStore implements SecretStore {
@@ -18,6 +19,25 @@ class _ThrowingSecretStore implements SecretStore {
   Future<void> delete(String key) async => throw StateError('unavailable');
 }
 
+class _ThrowingWriteSecretStore implements SecretStore {
+  _ThrowingWriteSecretStore([Map<String, String>? initialValues])
+    : _values = <String, String>{...?initialValues};
+
+  final Map<String, String> _values;
+
+  @override
+  Future<String?> read(String key) async => _values[key];
+
+  @override
+  Future<void> write(String key, String value) async =>
+      throw StateError('write failed');
+
+  @override
+  Future<void> delete(String key) async {
+    _values.remove(key);
+  }
+}
+
 void main() {
   group('JetsonConfig', () {
     test('toJson/fromJson 往返保持字段一致', () {
@@ -27,9 +47,28 @@ void main() {
         streamPath: '/video',
         authToken: 'token-123',
       );
-      final restored = JetsonConfig.fromJson(config.toJson());
+      final restored = JetsonConfig.fromJson(
+        config.toJson(includeAuthToken: true),
+      );
       expect(restored, config);
       expect(restored!.hasAuthToken, isTrue);
+    });
+
+    test('toJson 默认不输出 authToken，显式 includeAuthToken 才包含', () {
+      const config = JetsonConfig(
+        host: 'jetson.local',
+        port: 8080,
+        streamPath: '/stream',
+        authToken: 'secret-token',
+      );
+      final publicJson = config.toJson();
+      expect(publicJson.containsKey('authToken'), isFalse);
+      expect(jsonEncode(publicJson), isNot(contains('secret-token')));
+      expect(JetsonConfig.fromJson(publicJson)?.authToken, isNull);
+
+      final fullJson = config.toJson(includeAuthToken: true);
+      expect(fullJson['authToken'], 'secret-token');
+      expect(JetsonConfig.fromJson(fullJson), config);
     });
 
     test('streamPath 允许留空，不会回填 /stream', () {
@@ -105,6 +144,7 @@ void main() {
         host: 'jetson.local',
         port: 9443,
         streamPath: '/stream',
+        authToken: 'secret-token',
         useTls: true,
       );
       expect(config.scheme, 'https');
@@ -113,7 +153,9 @@ void main() {
         config.streamEndpoint.toString(),
         'https://jetson.local:9443/stream',
       );
-      final restored = JetsonConfig.fromJson(config.toJson());
+      final restored = JetsonConfig.fromJson(
+        config.toJson(includeAuthToken: true),
+      );
       expect(restored, config);
       expect(restored!.useTls, isTrue);
       final legacy = JetsonConfig.fromJson(<String, dynamic>{
@@ -122,7 +164,29 @@ void main() {
       });
       expect(legacy!.useTls, isFalse);
       expect(config.copyWith(useTls: false).useTls, isFalse);
-      expect(config.toString(), isNot(contains('secret')));
+      expect(config.toString(), isNot(contains('secret-token')));
+      expect(config.toString(), contains('hasAuthToken: true'));
+    });
+  });
+
+  group('CameraStreamInfo', () {
+    test('toString 对 authToken 脱敏，仅输出 hasAuthToken', () {
+      final info = CameraStreamInfo(
+        endpoint: Uri.parse('http://jetson.local:8080/stream'),
+        protocol: 'MJPEG',
+        authToken: 'secret-token',
+      );
+      final text = info.toString();
+      expect(text, isNot(contains('secret-token')));
+      expect(text, contains('hasAuthToken: true'));
+      expect(text, contains('http://jetson.local:8080/stream'));
+      expect(text, contains('MJPEG'));
+
+      final noToken = CameraStreamInfo(
+        endpoint: Uri.parse('http://jetson.local:8080/stream'),
+        protocol: 'MJPEG',
+      );
+      expect(noToken.toString(), contains('hasAuthToken: false'));
     });
   });
 
@@ -246,6 +310,92 @@ void main() {
       await file.writeAsString('{not-valid-json');
       final store = buildStore(fileName: 'broken.json');
       expect(await store.load(), isNull);
+    });
+
+    test('load 会剥离磁盘 JSON 中残留的明文 authToken', () async {
+      final file = File('${tempDir.path}${Platform.pathSeparator}config.json');
+      await file.writeAsString(
+        jsonEncode(<String, dynamic>{
+          'host': 'jetson.local',
+          'port': 8080,
+          'streamPath': '/stream',
+          'authToken': 'legacy-plaintext-token',
+        }),
+      );
+      final store = buildStore(secretStore: InMemorySecretStore());
+      final loaded = await store.load();
+      expect(loaded, isNotNull);
+      expect(loaded!.host, 'jetson.local');
+      expect(loaded.authToken, isNull);
+      expect(loaded.hasAuthToken, isFalse);
+      expect(loaded.toString(), isNot(contains('legacy-plaintext-token')));
+    });
+
+    test('load 叠加安全存储令牌，安全存储优先于磁盘残留令牌', () async {
+      final file = File('${tempDir.path}${Platform.pathSeparator}config.json');
+      await file.writeAsString(
+        jsonEncode(<String, dynamic>{
+          'host': 'jetson.local',
+          'port': 8080,
+          'authToken': 'legacy-plaintext-token',
+        }),
+      );
+      final store = buildStore(
+        secretStore: InMemorySecretStore(<String, String>{
+          FileConfigStore.authTokenKey: 'secure-token',
+        }),
+      );
+      final loaded = await store.load();
+      expect(loaded, isNotNull);
+      expect(loaded!.authToken, 'secure-token');
+    });
+
+    test('安全存储写入失败时不覆盖已有配置文件，且不残留临时文件', () async {
+      final secretStore = InMemorySecretStore();
+      final store = buildStore(secretStore: secretStore);
+      await store.save(const JetsonConfig(host: 'old.local', port: 8080));
+
+      final failing = buildStore(
+        secretStore: _ThrowingWriteSecretStore(secretStore.snapshot()),
+      );
+      await expectLater(
+        failing.save(
+          const JetsonConfig(
+            host: 'new.local',
+            port: 9000,
+            authToken: 'new-token',
+          ),
+        ),
+        throwsA(isA<StateError>()),
+      );
+
+      final file = File('${tempDir.path}${Platform.pathSeparator}config.json');
+      final decoded =
+          jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+      expect(decoded['host'], 'old.local');
+      expect(decoded['port'], 8080);
+      expect(secretStore.snapshot(), isEmpty);
+      expect(
+        tempDir.listSync().where((e) => e.path.endsWith('.tmp')),
+        isEmpty,
+      );
+    });
+
+    test('保存后不残留临时/备份文件，多次保存结果正确', () async {
+      final store = buildStore(secretStore: InMemorySecretStore());
+      await store.save(const JetsonConfig(host: 'a.local', port: 8080));
+      await store.save(const JetsonConfig(host: 'b.local', port: 8081));
+
+      final names = tempDir
+          .listSync()
+          .map((e) => e.uri.pathSegments.last)
+          .toList();
+      expect(names, <String>['config.json']);
+      final file = File('${tempDir.path}${Platform.pathSeparator}config.json');
+      final decoded =
+          jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+      expect(decoded['host'], 'b.local');
+      expect(decoded['port'], 8081);
     });
 
     test('clear 会同时清理文件与令牌', () async {

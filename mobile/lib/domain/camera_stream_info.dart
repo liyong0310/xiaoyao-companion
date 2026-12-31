@@ -29,4 +29,10 @@ class CameraStreamInfo {
   final String? authToken;
 
   bool get hasAuthToken => (authToken ?? '').trim().isNotEmpty;
+
+  @override
+  String toString() {
+    return 'CameraStreamInfo(endpoint: $endpoint, protocol: $protocol, '
+        'hasAuthToken: $hasAuthToken)';
+  }
 }

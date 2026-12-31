@@ -1,5 +1,8 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- 关闭 Auto Backup：避免仅备份 flutter_secure_storage 密文而丢失 Keystore 密钥，
+         导致跨设备恢复/重装后令牌无法解密。 -->
     <application
+        android:allowBackup="false"
         android:label="xiaoyao_mobile"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">

@@ -238,6 +238,38 @@ void main() {
       expect(await store.load(), isNull);
     });
 
+    test('测试未保存候选配置不触发连接中状态闪烁且不修改全局状态', () async {
+      final settings = MockSettings(
+        latency: const Duration(milliseconds: 20),
+        failureRate: 0,
+      );
+      final controller = buildController(
+        mockSettings: settings,
+        initialConfig: sampleConfig,
+      );
+      addTearDown(controller.dispose);
+      await controller.initialize();
+      expect(await controller.refreshDeviceStatus(), isNotNull);
+      expect(controller.connectionStatus, ConnectionStatus.online);
+      final savedStatus = controller.deviceStatus;
+      expect(savedStatus, isNotNull);
+
+      final statuses = <ConnectionStatus>[];
+      controller.addListener(() => statuses.add(controller.connectionStatus));
+
+      const candidateB = JetsonConfig(host: '10.0.0.8', port: 9000);
+      final result = await controller.testConnection(candidateB);
+      expect(result.success, isTrue);
+      expect(statuses, isNot(contains(ConnectionStatus.connecting)));
+      expect(
+        statuses.every((s) => s == ConnectionStatus.online),
+        isTrue,
+      );
+      expect(controller.connectionStatus, ConnectionStatus.online);
+      expect(controller.deviceStatus, savedStatus);
+      expect(controller.lastError, isNull);
+    });
+
     test('testConnection 失败时置为离线并记录错误', () async {
       final settings = MockSettings(latency: Duration.zero, failureRate: 0);
       final controller = buildController(
@@ -434,7 +466,10 @@ void main() {
         latency: const Duration(milliseconds: 200),
         failureRate: 0,
       );
-      final controller = buildController(mockSettings: settings);
+      final controller = buildController(
+        mockSettings: settings,
+        initialConfig: sampleConfig,
+      );
       addTearDown(controller.dispose);
       await controller.initialize();
 
@@ -442,8 +477,9 @@ void main() {
       expect(controller.connectionStatus, ConnectionStatus.connecting);
       await Future<void>.delayed(const Duration(milliseconds: 20));
 
-      await controller.saveConfig(sampleConfig);
-      expect(controller.config, sampleConfig);
+      const next = JetsonConfig(host: '10.0.0.9', port: 9000);
+      await controller.saveConfig(next);
+      expect(controller.config, next);
       expect(controller.connectionStatus, ConnectionStatus.offline);
 
       final result = await testFuture;
