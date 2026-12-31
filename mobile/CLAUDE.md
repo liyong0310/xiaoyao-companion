@@ -8,7 +8,7 @@
 
 Flutter 3.50.4 / Dart 3.14.4（`sdk: ^3.14.4`），由 `flutter create --project-name xiaoyao_mobile --org com.xiaoyao mobile` 生成：
 
-> 注意：根目录 `.gitignore` 含 `models/`（用于忽略根目录本地 AI 权重），因此**手机端领域模型目录使用 `lib/domain/`**，不要改名为 `lib/models/`，否则会被静默忽略导致漏提交。
+> 注意：根目录 `.gitignore` 含 `models/`、`*secret*` 等规则（用于忽略本地 AI 权重与密钥文件），因此**手机端领域模型目录使用 `lib/domain/`**（不要改名为 `lib/models/`），令牌存储文件命名为 `lib/config/token_store.dart`（避免 `*secret*` 命中）；新增文件后请用 `git check-ignore -v <path>` 确认未被忽略。
 
 ```text
 mobile/
@@ -29,7 +29,7 @@ mobile/
 │   │   └── camera_stream_info.dart # 摄像头状态枚举与视频流信息占位（endpoint/protocol/authToken）
 │   ├── config/
 │   │   ├── config_validator.dart # 输入校验：host（IPv4/主机名）、端口 1-65535、视频流路径、令牌
-│   │   ├── secret_store.dart     # 敏感信息存储抽象 SecretStore + InMemorySecretStore + SecureSecretStore（flutter_secure_storage）
+│   │   ├── token_store.dart     # 敏感信息存储抽象 SecretStore + InMemorySecretStore + SecureSecretStore（flutter_secure_storage）
 │   │   └── config_store.dart     # 配置存储抽象 ConfigStore + InMemoryConfigStore + FileConfigStore
 │   ├── services/
 │   │   ├── remote_control_service.dart      # RemoteControlService 抽象（含状态流/参数/释放接口）、工厂类型与 RemoteServiceException
@@ -131,7 +131,7 @@ flutter build apk         # 构建 Android APK（release 需签名配置）
 
 ### 2. 配置存储位置（`ConfigStore` / `SecretStore`）
 
-- 抽象接口：`lib/config/config_store.dart`、`lib/config/secret_store.dart`。
+- 抽象接口：`lib/config/config_store.dart`、`lib/config/token_store.dart`。
 - 当前实现：
   - 非敏感配置（host、port、streamPath、useTls）由 `FileConfigStore` 写入 `getApplicationSupportDirectory()` 下的 `config.json`，采用「临时文件 + rename」原子替换；JSON 中**不包含** `authToken`（保存前通过 `copyWith(clearAuthToken: true)` 剥离）。
   - 访问令牌由 `SecureSecretStore`（`flutter_secure_storage`，Android Keystore / iOS Keychain）单独保存，key 为 `FileConfigStore.authTokenKey`；不写普通文件、不写 `Directory.systemTemp`。

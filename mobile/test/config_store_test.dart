@@ -3,7 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:xiaoyao_mobile/config/config_store.dart';
-import 'package:xiaoyao_mobile/config/secret_store.dart';
+import 'package:xiaoyao_mobile/config/token_store.dart';
 import 'package:xiaoyao_mobile/domain/jetson_config.dart';
 
 class _ThrowingSecretStore implements SecretStore {

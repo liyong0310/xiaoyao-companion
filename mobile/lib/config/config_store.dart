@@ -2,7 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../domain/jetson_config.dart';
-import 'secret_store.dart';
+import 'token_store.dart';
 
 /// 连接配置的本地存储抽象，便于测试与后续替换实现。
 abstract class ConfigStore {
