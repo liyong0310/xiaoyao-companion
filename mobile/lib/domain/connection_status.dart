@@ -2,7 +2,8 @@
 enum ConnectionStatus {
   offline('离线'),
   connecting('连接中'),
-  online('在线');
+  online('在线'),
+  unauthorized('令牌错误');
 
   const ConnectionStatus(this.label);
 
@@ -10,6 +11,7 @@ enum ConnectionStatus {
 
   bool get isOnline => this == ConnectionStatus.online;
   bool get isConnecting => this == ConnectionStatus.connecting;
+  bool get isUnauthorized => this == ConnectionStatus.unauthorized;
 }
 
 /// 测试连接结果。

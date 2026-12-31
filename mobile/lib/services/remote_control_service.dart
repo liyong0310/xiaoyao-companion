@@ -40,13 +40,26 @@ abstract class RemoteControlService {
 typedef RemoteControlServiceFactory =
     RemoteControlService Function(JetsonConfig config);
 
+/// 可选能力：支持暂停/恢复后台轮询的服务实现（如 [HttpRemoteControlService]）。
+///
+/// 应用进入后台时可暂停轮询以节省电量与流量；Mock 等非轮询实现无需实现本接口。
+abstract interface class PollingControl {
+  /// 暂停后台轮询（取消定时器，忽略在途结果）。
+  void pausePolling();
+
+  /// 恢复后台轮询（重新启动定时器；重复调用幂等）。
+  void resumePolling();
+}
+
 /// 服务层异常（带用户可读消息）。
 ///
 /// 只有本异常的 [message] 可以展示到 UI；其他底层异常由调用方映射为通用脱敏提示。
+/// [code] 为可选的契约错误码（如 `unavailable` 表示摄像头未接入），供界面区分子状态。
 class RemoteServiceException implements Exception {
-  const RemoteServiceException(this.message);
+  const RemoteServiceException(this.message, {this.code});
 
   final String message;
+  final String? code;
 
   @override
   String toString() => message;
