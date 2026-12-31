@@ -6,6 +6,7 @@ import os
 import re
 import time
 
+from . import remote
 from .asr import SpeechRecognizer
 from .chat import ChatBrain
 from .tts import Speaker
@@ -17,6 +18,7 @@ GOODBYE_KEYWORDS = ["再见", "拜拜", "下次聊", "下次再聊"]
 IDLE_GREET_SEC = 5 * 60   # 聊天中 5 分钟没互动就主动招呼
 CHAT_TIMEOUT_SEC = 8 * 60  # 8 分钟没互动就自动回待机（防止卡在聊天循环）
 MAX_HISTORY = 10
+TEST_ANNOUNCEMENT_TEXT = "这是一条测试播报，如果你听到这段话，说明小药的语音播报功能正常。"
 
 _PUNCT_RE = re.compile(r"[\s，。！？、；：,.!?;:~～\"'「」『』（）()]+")
 
@@ -53,10 +55,17 @@ def _append_history(history: list, user_text: str, reply_text: str) -> None:
         del history[:-MAX_HISTORY]
 
 
-def _speak(speaker, text: str) -> None:
-    print(f"小药：{text}")
+def _speaker_speak(speaker, text: str, stop_event=None) -> None:
     if speaker is not None and speaker.available():
-        speaker.speak(text)
+        if stop_event is None:
+            speaker.speak(text)
+        else:
+            speaker.speak(text, stop_event=stop_event)
+
+
+def _speak(speaker, text: str, stop_event=None) -> None:
+    print(f"小药：{text}")
+    _speaker_speak(speaker, text, stop_event)
 
 
 def _cleanup_wav(path: str | None) -> None:
@@ -68,24 +77,33 @@ def _cleanup_wav(path: str | None) -> None:
 
 
 def _chat_loop(brain, speaker, recognizer, history,
-               wake_mode: bool = True) -> str:
-    """聊天状态：连续对话。返回 standby（说再见/超时）或 quit（退出）。"""
+               wake_mode: bool = True, stop_event=None) -> str:
+    """聊天状态：连续对话。返回 standby（说再见/超时）、quit（退出）或
+    stopped（远程 stop_conversation 静默退出）。"""
     last_active = time.monotonic()
     greeted = False
     while True:
-        wav = recognizer.listen(max_wait_sec=10)
+        if stop_event is not None and stop_event.is_set():
+            return "stopped"
+        if stop_event is None:
+            wav = recognizer.listen(max_wait_sec=10)
+        else:
+            wav = recognizer.listen(max_wait_sec=10, stop_event=stop_event)
+        if stop_event is not None and stop_event.is_set():
+            _cleanup_wav(wav)
+            return "stopped"
         if wav is None:
             idle = time.monotonic() - last_active
             if idle > CHAT_TIMEOUT_SEC:
                 if wake_mode:
-                    _speak(speaker, "你好像没在说话了，我先待机啦，想我了就说「小药小药」")
+                    _speak(speaker, "你好像没在说话了，我先待机啦，想我了就说「小药小药」", stop_event)
                     return "standby"
                 # --mic 模式无硬件唤醒，超时重置继续监听，避免误导文案或意外退出
                 last_active = time.monotonic()
                 greeted = False
                 continue
             if idle > IDLE_GREET_SEC and not greeted:
-                _speak(speaker, "在吗？我们聊聊天吧，我在这儿呢")
+                _speak(speaker, "在吗？我们聊聊天吧，我在这儿呢", stop_event)
                 greeted = True
             continue
 
@@ -93,6 +111,8 @@ def _chat_loop(brain, speaker, recognizer, history,
             text = recognizer.transcribe(wav)
         finally:
             _cleanup_wav(wav)
+        if stop_event is not None and stop_event.is_set():
+            return "stopped"
 
         if not text:
             continue
@@ -101,13 +121,13 @@ def _chat_loop(brain, speaker, recognizer, history,
         greeted = False
 
         if _is_quit(text):
-            _speak(speaker, "再见～")
+            _speak(speaker, "再见～", stop_event)
             return "quit"
         if _is_goodbye(text):
             if wake_mode:
-                _speak(speaker, "好，我先待机啦，想我了就说「小药小药」")
+                _speak(speaker, "好，我先待机啦，想我了就说「小药小药」", stop_event)
                 return "standby"
-            _speak(speaker, "好，那我们下次再聊，再见～")
+            _speak(speaker, "好，那我们下次再聊，再见～", stop_event)
             return "quit"
 
         try:
@@ -116,9 +136,10 @@ def _chat_loop(brain, speaker, recognizer, history,
             logger.error("对话引擎调用异常: %s", exc)
             reply, backend = "不好意思，我刚才有点走神，你再说一遍好吗？", "error"
 
+        if stop_event is not None and stop_event.is_set():
+            return "stopped"
         print(f"小药({backend})：{reply}")
-        if speaker is not None and speaker.available():
-            speaker.speak(reply)
+        _speaker_speak(speaker, reply, stop_event)
         if backend != "error":
             _append_history(history, text, reply)
 
@@ -157,6 +178,92 @@ def _check_voice_prereqs(recognizer: SpeechRecognizer) -> bool:
     return True
 
 
+def _build_remote_controller(recognizer, speaker,
+                             initial_mode: str) -> remote.RemoteController:
+    def microphone_ready() -> bool:
+        if recognizer is None or not recognizer.available():
+            return False
+        model_ready = getattr(recognizer, "model_ready", None)
+        return bool(model_ready()) if callable(model_ready) else True
+
+    def speaker_ready() -> bool:
+        return speaker is not None and speaker.available()
+
+    return remote.RemoteController(
+        initial_mode=initial_mode,
+        microphone_ready=microphone_ready,
+        speaker_ready=speaker_ready,
+    )
+
+
+def _remote_wake_chat(brain, speaker, recognizer, history, controller) -> str:
+    """远程/硬件唤醒后进入对话：清取消标志、丢弃残留 idle 命令，结束回 idle。"""
+    stop_event = controller.begin_activity("chatting", discard_pending=True)
+    try:
+        _speak(speaker, "我在呢，想聊点什么？", stop_event)
+        if stop_event.is_set():
+            return "stopped"
+        return _chat_loop(
+            brain, speaker, recognizer, history,
+            wake_mode=True, stop_event=stop_event,
+        )
+    finally:
+        controller.end_activity("idle")
+
+
+def _wake_conversation_with_waker(brain, speaker, recognizer, history,
+                                  waker, controller) -> str:
+    """唤醒事件与对话的显式清理：wait_for_wake 使用 clear_first=False，
+    因此进入前（远程唤醒时可能挂起硬件唤醒）与退出后（对话期间到来的唤醒）
+    都必须 clear_wake()，避免丢失轮询间的唤醒或退出后立刻二次唤醒。"""
+    waker.clear_wake()
+    try:
+        return _remote_wake_chat(
+            brain, speaker, recognizer, history, controller
+        )
+    finally:
+        waker.clear_wake()
+
+
+def _play_remote_announcement(item: dict, speaker, controller) -> None:
+    """执行 play_reminder / test_announcement：播报期间 mode=reminder，结束后回落。"""
+    command = item.get("command")
+    params = item.get("params") or {}
+    if command == remote.COMMAND_PLAY_REMINDER:
+        text = params.get("text", "")
+        reminder_id = params.get("reminderId")
+    else:
+        text = TEST_ANNOUNCEMENT_TEXT
+        reminder_id = None
+    if not isinstance(text, str) or not text:
+        logger.warning("忽略空播报内容 (command=%s)", command)
+        return
+    previous_mode = controller.mode
+    stop_event = controller.begin_activity("reminder", discard_pending=True)
+    try:
+        logger.info(
+            "远程播报开始 (command=%s, reminderId=%s)",
+            command,
+            reminder_id if reminder_id is not None else "-",
+        )
+        _speak(speaker, text, stop_event)
+    finally:
+        controller.end_activity(previous_mode)
+
+
+def _shutdown_remote(service) -> None:
+    if service is None:
+        return
+    try:
+        service.shutdown()
+    except Exception:
+        logger.exception("关闭远程控制服务失败")
+    try:
+        service.server_close()
+    except Exception:
+        logger.exception("关闭远程控制服务监听套接字失败")
+
+
 def run(voice: bool = True, mic: bool = False, wake: bool = False) -> None:
     brain = ChatBrain()
     speaker = Speaker() if voice else None
@@ -169,36 +276,72 @@ def run(voice: bool = True, mic: bool = False, wake: bool = False) -> None:
             return
         print("=== 小药已上线（硬件唤醒模式）===")
         print("待机中，说「小药小药」唤醒我；聊天中说「再见」返回待机")
+        controller = _build_remote_controller(recognizer, speaker, "idle")
         waker.open()
+        remote_service = None
         try:
+            remote_service = remote.start_remote_service(controller)
             while True:
                 try:
-                    waker.wait_for_wake()  # 阻塞等待硬件唤醒
-                    print("🔔 已唤醒！")
-                    _speak(speaker, "我在呢，想聊点什么？")
-                    result = _chat_loop(brain, speaker, recognizer, history, wake_mode=True)
-                    if result == "quit":
-                        break
-                    # result == "standby" → 回到待机
+                    # 0.2s 超时轮询：兼顾硬件唤醒事件与远程命令队列。
+                    # clear_first=False 保留两次轮询之间到来的硬件唤醒事件，
+                    # 由 _wake_conversation_with_waker 在进入/退出对话时显式清理。
+                    if waker.wait_for_wake(timeout=0.2, clear_first=False) is not None:
+                        print("🔔 已唤醒！")
+                        result = _wake_conversation_with_waker(
+                            brain, speaker, recognizer, history, waker, controller
+                        )
+                        if result == "quit":
+                            break
+                        continue
+                    item = controller.poll_command()
+                    if item is None:
+                        continue
+                    command = item.get("command")
+                    if command == remote.COMMAND_WAKE:
+                        # 进入前显式 clear_wake()，避免挂起的硬件唤醒/退出后立刻再唤醒
+                        print("🔔 已唤醒（远程指令）！")
+                        result = _wake_conversation_with_waker(
+                            brain, speaker, recognizer, history, waker, controller
+                        )
+                        if result == "quit":
+                            break
+                    elif command in (
+                        remote.COMMAND_PLAY_REMINDER,
+                        remote.COMMAND_TEST_ANNOUNCEMENT,
+                    ):
+                        _play_remote_announcement(item, speaker, controller)
+                    else:
+                        logger.warning("忽略未知远程指令: %r", command)
                 except KeyboardInterrupt:
                     raise
                 except Exception as exc:
                     logger.exception("硬件唤醒主循环发生异常，返回待机继续运行: %s", exc)
+                    if controller.mode != "idle":
+                        controller.end_activity("idle")
                     time.sleep(1.0)
         except KeyboardInterrupt:
             print("\n小药已安全退出。")
         finally:
-            waker.close()
+            try:
+                _shutdown_remote(remote_service)
+            finally:
+                waker.close()
         return
 
     if mic and recognizer is not None:
         if not _check_voice_prereqs(recognizer):
             return
         print("=== 小药已上线（语音对话模式）===")
+        controller = _build_remote_controller(recognizer, speaker, "listening")
+        remote_service = None
         try:
+            remote_service = remote.start_remote_service(controller)
             _chat_loop(brain, speaker, recognizer, history, wake_mode=False)
         except KeyboardInterrupt:
             print("\n小药已安全退出。")
+        finally:
+            _shutdown_remote(remote_service)
         return
 
     print("=== 小药已上线（文字模式）===")

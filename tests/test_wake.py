@@ -188,6 +188,24 @@ def test_listener_reconnects_on_serial_error_and_heartbeat_timeout(monkeypatch):
         listener.close()
 
 
+def test_wait_for_wake_clear_first_false_preserves_event_between_polls():
+    listener = wake.WakeListener(port="/dev/ttyFAKE")
+    listener._wake_info = {"keyword": "xiao3 yao4"}
+
+    # 第一次轮询超时，不应清空随后到来的唤醒事件
+    assert listener.wait_for_wake(timeout=0.01, clear_first=False) is None
+    listener._wake_event.set()
+    info = listener.wait_for_wake(timeout=0.05, clear_first=False)
+    assert info == {"keyword": "xiao3 yao4"}
+    # 消费后事件被清空
+    assert listener.wait_for_wake(timeout=0.01, clear_first=False) is None
+    # 两次轮询之间到来的事件不会丢失
+    listener._wake_event.set()
+    assert listener.wait_for_wake(timeout=0.05, clear_first=False) == {
+        "keyword": "xiao3 yao4"
+    }
+
+
 def test_close_stops_reconnecting_promptly(monkeypatch):
     def always_fail(*a, **kw):
         raise FakeSerialException("device missing")

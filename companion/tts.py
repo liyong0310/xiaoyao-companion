@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -81,16 +82,22 @@ class Speaker:
     def available(self) -> bool:
         return self._engine is not None and self._has_player()
 
-    def speak(self, text: str) -> bool:
+    def speak(self, text: str, stop_event: threading.Event | None = None) -> bool:
         if self._engine is None or not text:
             return False
         cleaned = _clean_text(text)
         if not cleaned:
             return False
+        if stop_event is not None and stop_event.is_set():
+            return False
         with self._lock:
+            if stop_event is not None and stop_event.is_set():
+                return False
             tmp_wav: str | None = None
             try:
                 audio = self._engine.generate(cleaned, sid=self._sid, speed=1.0)
+                if stop_event is not None and stop_event.is_set():
+                    return False
                 if not getattr(audio, "samples", None) or len(audio.samples) == 0:
                     logger.warning("TTS 合成结果为空音频，跳过播报")
                     return False
@@ -105,7 +112,12 @@ class Speaker:
                 tmp.close()
 
                 self._sf.write(tmp_wav, audio.samples, sample_rate)
-                return self._play(tmp_wav, timeout=timeout, audio_device=self.audio_device)
+                return self._play(
+                    tmp_wav,
+                    timeout=timeout,
+                    audio_device=self.audio_device,
+                    stop_event=stop_event,
+                )
             except Exception as exc:
                 logger.error("TTS 合成或播报失败: %s", exc)
                 return False
@@ -117,8 +129,32 @@ class Speaker:
                         pass
 
     @staticmethod
+    def _stop_process(proc: subprocess.Popen) -> None:
+        """安全终止播放子进程，超时则强杀，避免僵尸进程或残留播报。"""
+        if proc.poll() is not None:
+            return
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=0.5)
+            return
+        except Exception:
+            pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=0.5)
+        except Exception:
+            pass
+
+    @staticmethod
     def _play(wav: str, timeout: float = 30.0,
-              audio_device: str | None = None) -> bool:
+              audio_device: str | None = None,
+              stop_event: threading.Event | None = None) -> bool:
         if audio_device:
             cmds = [
                 ["aplay", "-q", "-D", audio_device, wav],
@@ -131,19 +167,46 @@ class Speaker:
             ]
 
         for cmd in cmds:
+            if stop_event is not None and stop_event.is_set():
+                logger.info("播报已被取消，跳过播放 (cmd=%s)", cmd[0])
+                return False
             try:
-                subprocess.run(cmd, check=True, timeout=timeout)
-                return True
+                proc = subprocess.Popen(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                )
             except FileNotFoundError:
                 logger.debug("未找到音频播放器 %s，尝试回退", cmd[0])
                 continue
-            except subprocess.TimeoutExpired:
-                logger.warning("音频播放超时 (%.1fs, cmd=%s)，停止播报避免重复", timeout, cmd[0])
-                return False
-            except subprocess.CalledProcessError as exc:
-                logger.warning("音频播放失败 (cmd=%s, rc=%s)，尝试回退", cmd[0], exc.returncode)
+            except Exception as exc:
+                logger.warning("启动音频播放器失败 (cmd=%s): %s", cmd[0], exc)
+                continue
+
+            deadline = time.monotonic() + timeout
+            try:
+                while True:
+                    rc = proc.poll()
+                    if rc is not None:
+                        break
+                    if stop_event is not None and stop_event.is_set():
+                        Speaker._stop_process(proc)
+                        logger.info("音频播放已取消 (cmd=%s)", cmd[0])
+                        return False
+                    if time.monotonic() >= deadline:
+                        Speaker._stop_process(proc)
+                        logger.warning(
+                            "音频播放超时 (%.1fs, cmd=%s)，停止播报避免重复",
+                            timeout, cmd[0],
+                        )
+                        return False
+                    time.sleep(0.05)
+                if rc == 0:
+                    return True
+                logger.warning(
+                    "音频播放失败 (cmd=%s, rc=%s)，尝试回退", cmd[0], rc
+                )
                 continue
             except Exception as exc:
+                Speaker._stop_process(proc)
                 logger.warning("音频播放异常 (cmd=%s): %s", cmd[0], exc)
                 continue
         logger.error("所有音频播放器均不可用或播放失败")

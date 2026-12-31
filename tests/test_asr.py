@@ -138,6 +138,62 @@ def test_listen_reprobes_device_when_arecord_exits_immediately(monkeypatch):
     assert rec._consecutive_failures == 1
 
 
+class EventStream:
+    """读到第 trigger_after 次时置位 stop_event，模拟远程停止请求。"""
+
+    def __init__(self, stop_event, trigger_after: int = 2):
+        self._stop_event = stop_event
+        self._trigger_after = trigger_after
+        self._frame = _pcm_frame(0)
+        self.reads = 0
+        self.closed = False
+
+    def read(self, n: int) -> bytes:
+        self.reads += 1
+        if self.reads >= self._trigger_after:
+            self._stop_event.set()
+        return self._frame[:n]
+
+    def fileno(self):
+        raise io.UnsupportedOperation("no fd")
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_listen_cancelled_by_stop_event_before_start(monkeypatch):
+    import threading
+
+    monkeypatch.setattr(asr.shutil, "which", lambda name: "/usr/bin/arecord")
+    rec = asr.SpeechRecognizer(device="plughw:3,0", error_backoff=0)
+    stop_event = threading.Event()
+    stop_event.set()
+    called = []
+    monkeypatch.setattr(asr.subprocess, "Popen", lambda *a, **kw: called.append(a))
+    assert rec.listen(stop_event=stop_event) is None
+    assert called == []
+
+
+def test_listen_cancelled_mid_wait_cleans_proc_without_device_failure(monkeypatch):
+    import threading
+
+    monkeypatch.setattr(asr.shutil, "which", lambda name: "/usr/bin/arecord")
+    rec = asr.SpeechRecognizer(device="plughw:3,0", error_backoff=0)
+    stop_event = threading.Event()
+    stream = EventStream(stop_event, trigger_after=2)
+    fake_proc = FakeProc(b"")
+    fake_proc.stdout = stream
+
+    monkeypatch.setattr(asr.subprocess, "Popen", lambda *a, **kw: fake_proc)
+
+    assert rec.listen(max_wait_sec=10.0, stop_event=stop_event) is None
+    assert stream.closed
+    assert fake_proc.terminated
+    assert fake_proc.stdout.closed
+    assert rec._consecutive_failures == 0
+    assert rec.device == "plughw:3,0"
+
+
 def test_missing_arecord_and_start_stop_lifecycle(monkeypatch):
     monkeypatch.setattr(asr.shutil, "which", lambda name: None)
     rec = asr.SpeechRecognizer()
