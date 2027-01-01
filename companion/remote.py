@@ -1,14 +1,18 @@
 """局域网远程控制 HTTP 服务（标准库，随主程序常驻，不经云端）。
 
-契约要点（接口契约 v1.0 + v1.1 澄清 + v1.2 二期摄像头 MJPEG）：
+契约要点（接口契约 v1.0 + v1.1 澄清 + v1.2 二期摄像头 MJPEG + v1.3 远程关机）：
 - 仅监听局域网，明文 HTTP，固定 Bearer token；token 来自 XIAOYAO_REMOTE_TOKEN。
 - HTTP 线程只做鉴权/校验/入队 + 状态读取；主循环是唯一命令消费者。
 - 本模块不 import wake.py/asr.py/tts.py，只依赖注入的 RemoteController 接口。
 - 环境变量：XIAOYAO_REMOTE_TOKEN（必填，空则不启动）、XIAOYAO_REMOTE_HOST
-  （默认 0.0.0.0）、XIAOYAO_REMOTE_PORT（默认 8080）；二期摄像头环境变量见
-  companion/camera.py（未配置 XIAOYAO_CAMERA_DEVICE 时保持一期无摄像头模式）。
+  （默认 0.0.0.0）、XIAOYAO_REMOTE_PORT（默认 8080）、
+  XIAOYAO_ALLOW_REMOTE_SHUTDOWN（仅值为 1 时启用 shutdown_device，默认关闭）；
+  二期摄像头环境变量见 companion/camera.py（未配置 XIAOYAO_CAMERA_DEVICE 时保持
+  一期无摄像头模式）。
 - 摄像头采集在独立子进程中进行，仅已有鉴权客户端连接时才启动；cameraReady
   为纯能力探测（不启动子进程、不打开设备节点）。
+- 远程关机：受理后先写并 flush 200，再由 daemon 定时线程延迟固定 2 秒执行；
+  关机中窗口内任何命令返回 409 busy「设备正在关机」；执行失败恢复可服务状态。
 """
 from __future__ import annotations
 
@@ -27,6 +31,7 @@ from typing import Callable
 from urllib.parse import urlsplit
 
 from . import camera as camera_module
+from . import shutdown as shutdown_module
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +44,7 @@ TOKEN_ENV = "XIAOYAO_REMOTE_TOKEN"
 HOST_ENV = "XIAOYAO_REMOTE_HOST"
 PORT_ENV = "XIAOYAO_REMOTE_PORT"
 CAMERA_DEVICE_ENV = "XIAOYAO_CAMERA_DEVICE"
+ALLOW_REMOTE_SHUTDOWN_ENV = "XIAOYAO_ALLOW_REMOTE_SHUTDOWN"
 MIN_TOKEN_LEN = 16
 
 MAX_BODY_BYTES = 16 * 1024
@@ -63,10 +69,23 @@ COMMAND_WAKE = "wake_conversation"
 COMMAND_STOP = "stop_conversation"
 COMMAND_PLAY_REMINDER = "play_reminder"
 COMMAND_TEST_ANNOUNCEMENT = "test_announcement"
+COMMAND_SHUTDOWN = "shutdown_device"
 SUPPORTED_COMMANDS = frozenset(
-    {COMMAND_WAKE, COMMAND_STOP, COMMAND_PLAY_REMINDER, COMMAND_TEST_ANNOUNCEMENT}
+    {
+        COMMAND_WAKE,
+        COMMAND_STOP,
+        COMMAND_PLAY_REMINDER,
+        COMMAND_TEST_ANNOUNCEMENT,
+        COMMAND_SHUTDOWN,
+    }
 )
 VALID_MODES = frozenset({"idle", "listening", "chatting", "reminder"})
+
+# 远程关机：延迟固定为 2 秒（实现常量，非环境变量）
+SHUTDOWN_DELAY_SEC = 2.0
+SHUTDOWN_ACCEPTED_MESSAGE = "设备将在 2 秒后关机"
+SHUTDOWN_DISABLED_MESSAGE = "远程关机未启用"
+SHUTDOWN_BUSY_MESSAGE = "设备正在关机"
 
 _ALLOWED_METHODS = {
     f"{API_PREFIX}/health": "GET",
@@ -78,6 +97,7 @@ _ALLOWED_METHODS = {
 _ERROR_TEXTS = {
     400: ("invalid_request", "请求无效"),
     401: ("unauthorized", "未授权"),
+    403: ("forbidden", "禁止操作"),
     404: ("not_found", "接口不存在"),
     405: ("method_not_allowed", "请求方法不允许"),
     409: ("busy", "设备正忙"),
@@ -115,6 +135,7 @@ class RemoteConfig:
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
     camera_device: str | None = None
+    allow_remote_shutdown: bool = False
 
 
 def load_remote_config(environ=None) -> RemoteConfig | None:
@@ -155,9 +176,30 @@ def load_remote_config(environ=None) -> RemoteConfig | None:
         if isinstance(camera_raw, str) and camera_raw.strip()
         else None
     )
+
+    shutdown_raw = env.get(ALLOW_REMOTE_SHUTDOWN_ENV)
+    shutdown_text = shutdown_raw.strip() if isinstance(shutdown_raw, str) else ""
+    allow_remote_shutdown = shutdown_text == "1"
+    if shutdown_text and not allow_remote_shutdown:
+        logger.warning(
+            "%s 配置值无效（仅值为 1 时启用），远程关机保持关闭",
+            ALLOW_REMOTE_SHUTDOWN_ENV,
+        )
     return RemoteConfig(
-        host=host, port=port, token=token, camera_device=camera_device
+        host=host,
+        port=port,
+        token=token,
+        camera_device=camera_device,
+        allow_remote_shutdown=allow_remote_shutdown,
     )
+
+
+def _schedule_shutdown_timer(delay_sec: float, callback: Callable[[], None]) -> None:
+    """默认调度器：启动 daemon 定时线程延迟执行关机回调，不阻塞 HTTP 线程。"""
+    timer = threading.Timer(delay_sec, callback)
+    timer.daemon = True
+    timer.name = "xiaoyao-remote-shutdown"
+    timer.start()
 
 
 class RemoteController:
@@ -165,7 +207,9 @@ class RemoteController:
 
     - 主循环通过 set_mode/begin_activity/end_activity 维护 mode 与取消事件；
     - HTTP 线程通过 dispatch_command 校验并入队/置取消事件；stop 走独立
-      stop_event 旁路，不占命令队列，因此不受 maxsize=1 限制。
+      stop_event 旁路，不占命令队列，因此不受 maxsize=1 限制；
+    - shutdown_device 受理后置关机中标记（锁内原子抢占），由可注入调度器延迟
+      固定 2 秒调用可注入执行器；窗口内所有命令 409 busy「设备正在关机」。
     """
 
     def __init__(
@@ -175,6 +219,9 @@ class RemoteController:
         microphone_ready: Callable[[], bool] | None = None,
         speaker_ready: Callable[[], bool] | None = None,
         clock: Callable[[], float] | None = None,
+        allow_remote_shutdown: bool = False,
+        shutdown_executor: Callable[[], bool] | None = None,
+        shutdown_scheduler: Callable[[float, Callable[[], None]], None] | None = None,
     ):
         if initial_mode not in VALID_MODES:
             raise ValueError(f"无效 mode: {initial_mode}")
@@ -186,6 +233,29 @@ class RemoteController:
         self._speaker_ready = speaker_ready or (lambda: False)
         self._clock = clock or time.monotonic
         self._started_monotonic = self._clock()
+        self._allow_remote_shutdown = bool(allow_remote_shutdown)
+        if shutdown_executor is not None:
+            self._shutdown_executor: Callable[[], bool] | None = shutdown_executor
+        elif self._allow_remote_shutdown:
+            self._shutdown_executor = shutdown_module.make_shutdown_executor()
+        else:
+            self._shutdown_executor = None
+        self._shutdown_scheduler = shutdown_scheduler or _schedule_shutdown_timer
+        self._shutting_down = False
+
+    def configure_remote_shutdown(self, allow: bool, *, environ=None) -> None:
+        """按启动配置启用/关闭远程关机；已注入的执行器优先，否则按环境构建默认执行器。"""
+        with self._lock:
+            needs_executor = bool(allow) and self._shutdown_executor is None
+        executor = (
+            shutdown_module.make_shutdown_executor(environ)
+            if needs_executor
+            else None
+        )
+        with self._lock:
+            self._allow_remote_shutdown = bool(allow)
+            if executor is not None:
+                self._shutdown_executor = executor
 
     @property
     def started_monotonic(self) -> float:
@@ -292,7 +362,11 @@ class RemoteController:
         }
 
     def dispatch_command(self, command: str, params: dict) -> str:
-        """校验并受理命令；返回 200 message，失败抛 RemoteApiError。"""
+        """校验并受理命令；返回 200 message，失败抛 RemoteApiError。
+
+        校验顺序（契约 v1.3）：400（未知命令/参数非法）→ 403（关机未启用）
+        → 409（关机中窗口）→ 各命令正常忙碌矩阵。
+        """
         if command not in SUPPORTED_COMMANDS:
             raise RemoteApiError(400, "invalid_request", "未知命令")
 
@@ -314,9 +388,26 @@ class RemoteController:
                         400, "invalid_request", "reminderId 须为不超过 64 字符的字符串"
                     )
                 payload["reminderId"] = reminder_id
+        elif command == COMMAND_SHUTDOWN:
+            if params:
+                raise RemoteApiError(
+                    400, "invalid_request", "shutdown_device 不接受参数"
+                )
+            if not self._allow_remote_shutdown:
+                raise RemoteApiError(403, "forbidden", SHUTDOWN_DISABLED_MESSAGE)
+
+        if command == COMMAND_SHUTDOWN:
+            return self._accept_shutdown()
+
+        # 关机中窗口：任何其他命令一律 409 busy「设备正在关机」
+        with self._lock:
+            if self._shutting_down:
+                raise RemoteApiError(409, "busy", SHUTDOWN_BUSY_MESSAGE)
 
         if command == COMMAND_WAKE:
             with self._lock:
+                if self._shutting_down:
+                    raise RemoteApiError(409, "busy", SHUTDOWN_BUSY_MESSAGE)
                 if self._mode == "listening":
                     return "已在监听"
                 if self._mode == "chatting":
@@ -329,24 +420,88 @@ class RemoteController:
         if command == COMMAND_STOP:
             # stop 走独立 cancel_event 旁路，不占命令队列，队列满时也返回 200
             with self._lock:
+                if self._shutting_down:
+                    raise RemoteApiError(409, "busy", SHUTDOWN_BUSY_MESSAGE)
                 if self._mode in ("chatting", "reminder"):
                     self._cancel_event.set()
                     return "已请求停止"
                 return "当前无进行中的对话"
 
         # play_reminder / test_announcement：仅 idle 可入队（一期 --mic 不支持）
-        # 优先级：409（mode 非 idle）→ 503（无可用 speaker）；外部回调在锁外调用。
+        # 优先级：409（关机中/mode 非 idle）→ 503（无可用 speaker）；外部回调在锁外调用。
         with self._lock:
+            if self._shutting_down:
+                raise RemoteApiError(409, "busy", SHUTDOWN_BUSY_MESSAGE)
             if self._mode != "idle":
                 raise RemoteApiError(409, "busy", "设备正忙，请稍后再试")
         speaker_ready = self._speaker_ready()
         with self._lock:
+            if self._shutting_down:
+                raise RemoteApiError(409, "busy", SHUTDOWN_BUSY_MESSAGE)
             if self._mode != "idle":
                 raise RemoteApiError(409, "busy", "设备正忙，请稍后再试")
             if not speaker_ready:
                 raise RemoteApiError(503, "unavailable", "语音播报不可用")
             self._enqueue_locked(command, payload)
             return "已开始"
+
+    def _accept_shutdown(self) -> str:
+        """原子抢占关机中标记，停止当前活动并调度延迟关机。
+
+        锁内完成「检查 + 置位」：并发到达的另一 shutdown/命令看到已置位即 409。
+        """
+        discarded: list[str | None] = []
+        with self._lock:
+            if self._shutting_down:
+                raise RemoteApiError(409, "busy", SHUTDOWN_BUSY_MESSAGE)
+            mode = self._mode
+            if mode in ("chatting", "reminder"):
+                # 等价 stop 旁路：取消监听/说话/播报
+                self._cancel_event.set()
+            # 丢弃尚未消费的在途命令，避免关机延迟窗口内启动新活动
+            while True:
+                try:
+                    item = self._queue.get_nowait()
+                except queue.Empty:
+                    break
+                discarded.append(item.get("command"))
+            self._shutting_down = True
+        for discarded_command in discarded:
+            logger.info("受理远程关机前丢弃在途远程命令: %s", discarded_command)
+        try:
+            self._shutdown_scheduler(
+                SHUTDOWN_DELAY_SEC, self._run_scheduled_shutdown
+            )
+        except Exception:
+            logger.exception("调度远程关机任务失败，恢复可服务状态")
+            with self._lock:
+                self._shutting_down = False
+                self._cancel_event.clear()
+            raise RemoteApiError(503, "unavailable", "关机任务调度失败") from None
+        logger.info(
+            "已受理远程关机请求（当前 mode=%s），将在 %.0f 秒后执行",
+            mode,
+            SHUTDOWN_DELAY_SEC,
+        )
+        return SHUTDOWN_ACCEPTED_MESSAGE
+
+    def _run_scheduled_shutdown(self) -> None:
+        """延迟到期后的回调：成功保持关机中等待系统退出；失败恢复可服务状态。"""
+        executor = self._shutdown_executor
+        try:
+            if executor is None:
+                raise RuntimeError("未配置关机执行器")
+            success = bool(executor())
+        except Exception:
+            logger.exception("执行远程关机命令异常，设备保持运行并恢复可服务状态")
+            success = False
+        if success:
+            logger.info("远程关机命令已执行，等待系统关闭")
+            return
+        logger.error("远程关机命令执行失败，设备保持运行并恢复可服务状态")
+        with self._lock:
+            self._shutting_down = False
+            self._cancel_event.clear()
 
     def _enqueue_locked(self, command: str, params: dict) -> None:
         try:
@@ -613,6 +768,7 @@ class _RemoteRequestHandler(BaseHTTPRequestHandler):
             self.end_headers()
             if getattr(self, "command", None) != "HEAD":
                 self.wfile.write(body)
+                self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
         except TimeoutError:
@@ -1007,6 +1163,9 @@ def start_remote_service(
     config = load_remote_config(environ)
     if config is None:
         return None
+    controller.configure_remote_shutdown(
+        config.allow_remote_shutdown, environ=environ
+    )
     camera_manager = camera_module.CameraManager(
         camera_module.load_camera_settings(environ)
     )
@@ -1044,5 +1203,11 @@ def start_remote_service(
         config.host,
         service.port,
         API_PREFIX,
+    )
+    logger.info(
+        "远程关机命令: %s",
+        "已启用"
+        if config.allow_remote_shutdown
+        else f"未启用（默认关闭，需 {ALLOW_REMOTE_SHUTDOWN_ENV}=1）",
     )
     return service
