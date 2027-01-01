@@ -79,6 +79,14 @@ void main() {
       result = await service.executeCommand(RemoteCommand.stopConversation);
       expect(result.success, isTrue);
       expect(service.currentMode, DeviceMode.idle);
+
+      // 契约 v1.3：远程关机在 Mock 下模拟成功、不改设备模式，并返回约定提示。
+      result = await service.executeCommand(RemoteCommand.shutdownDevice);
+      expect(result.success, isTrue);
+      expect(result.message, '设备将在 2 秒后关机');
+      expect(service.currentMode, DeviceMode.idle);
+      expect(service.lastCommand, RemoteCommand.shutdownDevice);
+      expect(service.lastParams, isNull);
     });
 
     test('执行指令失败时不改变设备模式', () async {

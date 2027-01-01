@@ -12,13 +12,14 @@ import '../domain/remote_command.dart';
 import 'mjpeg_stream_parser.dart';
 import 'remote_control_service.dart';
 
-/// [RemoteControlService] 的真实 HTTP 实现（接口契约 v1.0，基路径 `/api/v1`）。
+/// [RemoteControlService] 的真实 HTTP 实现（接口契约 v1.0 + v1.1 + v1.2 + v1.3，基路径 `/api/v1`）。
 ///
 /// 约定：
 /// - 使用 [JetsonConfig] 的 `useTls` / `host` / `port` / `authToken` / `streamPath` 构造请求；
 /// - 访问令牌仅通过 `Authorization: Bearer <token>` 请求头发送（保存/发送前 trim），
 ///   不进入 URL、查询参数、日志或错误消息；
-/// - 4xx/5xx 优先使用服务端 `error.message`；连接失败、超时与格式异常统一映射为通用脱敏提示；
+/// - 4xx/5xx 优先使用服务端 `error.message`（v1.3 新增 403 `forbidden`，如「远程关机未启用」）；
+///   连接失败、超时与格式异常统一映射为通用脱敏提示；
 /// - 单条指令与状态查询默认 5 秒超时，健康检查默认 3 秒超时；不自动重试；
 /// - 摄像头（契约 v1.2）：`connectCamera` 用 `dart:io` 发起 `GET /api/v1/camera/stream`
 ///   （Bearer 仅请求头），在 [cameraTimeout] 内等待 200 响应与首帧 JPEG（等待期间不套整条流
@@ -607,6 +608,9 @@ class HttpRemoteControlService implements RemoteControlService, PollingControl {
       case RemoteCommand.testAnnouncement:
         // 契约：忽略未知参数，不传无意义 params。
         return const <String, Object?>{'command': 'test_announcement'};
+      case RemoteCommand.shutdownDevice:
+        // 契约 v1.3：无参数、不传 params（传非空 params 服务端返回 400）。
+        return const <String, Object?>{'command': 'shutdown_device'};
       case RemoteCommand.playReminder:
         final rawText = params?['text'];
         final text = rawText is String ? rawText.trim() : '';
@@ -905,6 +909,7 @@ class HttpRemoteControlService implements RemoteControlService, PollingControl {
     if (parsedCode != null && parsedCode.isNotEmpty) return parsedCode;
     return switch (statusCode) {
       HttpStatus.unauthorized => _unauthorizedCode,
+      HttpStatus.forbidden => 'forbidden',
       HttpStatus.badRequest => _invalidRequestCode,
       HttpStatus.notFound => 'not_found',
       HttpStatus.methodNotAllowed => 'method_not_allowed',
@@ -919,6 +924,7 @@ class HttpRemoteControlService implements RemoteControlService, PollingControl {
   String _defaultErrorMessage(int statusCode, String? code) {
     final byCode = switch (code) {
       'unauthorized' => '访问令牌错误，请检查访问令牌配置',
+      'forbidden' => '没有权限执行该指令',
       'invalid_request' => '请求参数不正确',
       'not_found' => '请求的接口不存在',
       'method_not_allowed' => '请求方式不被支持',
@@ -931,6 +937,7 @@ class HttpRemoteControlService implements RemoteControlService, PollingControl {
     if (byCode != null) return byCode;
     return switch (statusCode) {
       HttpStatus.unauthorized => '访问令牌错误，请检查访问令牌配置',
+      HttpStatus.forbidden => '没有权限执行该指令',
       HttpStatus.badRequest => '请求参数不正确',
       HttpStatus.notFound => '请求的接口不存在',
       HttpStatus.methodNotAllowed => '请求方式不被支持',

@@ -90,10 +90,13 @@ class MockRemoteControlService implements RemoteControlService {
       RemoteCommand.stopConversation => DeviceMode.idle,
       RemoteCommand.playReminder => DeviceMode.reminder,
       RemoteCommand.testAnnouncement => _mode,
+      RemoteCommand.shutdownDevice => _mode,
     };
     return CommandResult(
       success: true,
-      message: '「${command.label}」执行成功（Mock 模拟）',
+      message: command == RemoteCommand.shutdownDevice
+          ? '设备将在 2 秒后关机'
+          : '「${command.label}」执行成功（Mock 模拟）',
     );
   }
 

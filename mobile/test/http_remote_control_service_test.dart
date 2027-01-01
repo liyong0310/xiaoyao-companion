@@ -749,6 +749,228 @@ void main() {
       expect((sentNoId['params'] as Map).containsKey('reminderId'), isFalse);
     });
 
+    test('shutdown_device 请求体仅含 command，不发送 params（契约 v1.3）', () async {
+      final server = await _FakeJetsonServer.start((request, body) async {
+        await _sendJson(request, 200, <String, Object?>{
+          'success': true,
+          'message': '设备将在 2 秒后关机',
+        });
+      });
+      addTearDown(server.close);
+      final service = _buildService(server);
+
+      final result = await service.executeCommand(RemoteCommand.shutdownDevice);
+      expect(result.success, isTrue);
+      expect(result.message, '设备将在 2 秒后关机');
+      expect(server.requests.single.method, 'POST');
+      expect(server.requests.single.uri.path, '/api/v1/commands');
+      expect(server.requests.single.jsonBody, <String, Object?>{
+        'command': 'shutdown_device',
+      });
+      expect(server.requests.single.jsonBody.containsKey('params'), isFalse);
+      expect(
+        server.requests.single.header(HttpHeaders.authorizationHeader),
+        'Bearer test-token',
+      );
+
+      // 即使调用方误传 params 也不发送多余字段（非空 params 服务端会返回 400）。
+      await service.executeCommand(
+        RemoteCommand.shutdownDevice,
+        params: const <String, Object?>{'ignored': 1},
+      );
+      expect(server.requests.last.jsonBody, <String, Object?>{
+        'command': 'shutdown_device',
+      });
+      expect(server.requests.last.jsonBody.containsKey('params'), isFalse);
+    });
+
+    test('shutdown_device 403/409/401/503 错误映射（服务端 error.message / code）', () async {
+      Future<_FakeJetsonServer> startError(
+        int statusCode,
+        String code,
+        String message,
+      ) async {
+        final server = await _FakeJetsonServer.start((request, body) async {
+          await _sendJson(request, statusCode, _errorPayload(code, message));
+        });
+        addTearDown(server.close);
+        return server;
+      }
+
+      final forbidden = await startError(403, 'forbidden', '远程关机未启用');
+      final forbiddenService = _buildService(forbidden);
+      await expectLater(
+        forbiddenService.executeCommand(RemoteCommand.shutdownDevice),
+        throwsA(
+          isA<RemoteServiceException>()
+              .having((e) => e.message, 'message', '远程关机未启用')
+              .having((e) => e.code, 'code', 'forbidden'),
+        ),
+      );
+      expect(forbidden.requestCount, 1, reason: '失败不自动重试');
+
+      final busy = await startError(409, 'busy', '设备正在关机');
+      final busyService = _buildService(busy);
+      await expectLater(
+        busyService.executeCommand(RemoteCommand.shutdownDevice),
+        throwsA(
+          isA<RemoteServiceException>()
+              .having((e) => e.message, 'message', '设备正在关机')
+              .having((e) => e.code, 'code', 'busy'),
+        ),
+      );
+      expect(busy.requestCount, 1);
+
+      final unauthorized = await startError(401, 'unauthorized', '令牌无效');
+      final unauthorizedService = _buildService(unauthorized);
+      await expectLater(
+        unauthorizedService.executeCommand(RemoteCommand.shutdownDevice),
+        throwsA(
+          isA<RemoteServiceException>()
+              .having((e) => e.message, 'message', '令牌无效')
+              .having((e) => e.code, 'code', 'unauthorized'),
+        ),
+      );
+      expect(unauthorized.requestCount, 1);
+
+      final unavailable = await startError(503, 'unavailable', '设备维护中');
+      final unavailableService = _buildService(unavailable);
+      await expectLater(
+        unavailableService.executeCommand(RemoteCommand.shutdownDevice),
+        throwsA(
+          isA<RemoteServiceException>()
+              .having((e) => e.message, 'message', '设备维护中')
+              .having((e) => e.code, 'code', 'unavailable'),
+        ),
+      );
+      expect(unavailable.requestCount, 1);
+    });
+
+    test('shutdown_device 403 非 JSON 响应体回退默认脱敏提示并保留 forbidden 码', () async {
+      final server = await _FakeJetsonServer.start((request, body) async {
+        await _sendRaw(request, 403, '<html>secret-token 127.0.0.1</html>');
+      });
+      addTearDown(server.close);
+      final service = _buildService(server, token: 'secret-token');
+
+      await expectLater(
+        service.executeCommand(RemoteCommand.shutdownDevice),
+        throwsA(
+          isA<RemoteServiceException>()
+              .having((e) => e.message, 'message', '没有权限执行该指令')
+              .having((e) => e.code, 'code', 'forbidden')
+              .having(
+                (e) => e.message,
+                'message',
+                isNot(anyOf(contains('secret-token'), contains('127.0.0.1'))),
+              ),
+        ),
+      );
+    });
+
+    test('shutdown_device 超时与网络错误使用通用脱敏提示且不自动重试', () async {
+      late _FakeJetsonServer hangServer;
+      hangServer = await _FakeJetsonServer.start((request, body) async {
+        await hangServer.hang;
+      });
+      addTearDown(hangServer.close);
+      final timeoutService = _buildService(
+        hangServer,
+        token: 'secret-token',
+        commandTimeout: const Duration(milliseconds: 150),
+      );
+      await expectLater(
+        timeoutService.executeCommand(RemoteCommand.shutdownDevice),
+        throwsA(
+          isA<RemoteServiceException>()
+              .having((e) => e.message, 'message', '请求超时，请检查设备连接')
+              .having((e) => e.code, 'code', isNull),
+        ),
+      );
+      expect(hangServer.requestCount, 1);
+      await Future<void>.delayed(const Duration(milliseconds: 250));
+      expect(hangServer.requestCount, 1, reason: '超时后不自动重试');
+
+      final networkServer = await _FakeJetsonServer.start((request, body) async {
+        final socket = await request.response.detachSocket(
+          writeHeaders: false,
+        );
+        socket.destroy();
+      });
+      addTearDown(networkServer.close);
+      final offlineService = _buildService(networkServer, token: 'secret-token');
+      await expectLater(
+        offlineService.executeCommand(RemoteCommand.shutdownDevice),
+        throwsA(
+          isA<RemoteServiceException>()
+              .having((e) => e.message, 'message', '无法连接设备，请检查网络与设备状态')
+              .having(
+                (e) => e.message,
+                'message',
+                isNot(contains('secret-token')),
+              ),
+        ),
+      );
+      expect(networkServer.requestCount, 1);
+    });
+
+    test('AppController 展示 shutdown_device 403/409 的服务端 message 并保持在线', () async {
+      var statusCode = 403;
+      var code = 'forbidden';
+      var message = '远程关机未启用';
+      final server = await _FakeJetsonServer.start((request, body) async {
+        if (request.uri.path == '/api/v1/status') {
+          await _sendJson(request, 200, _statusPayload(mode: 'idle'));
+          return;
+        }
+        if (request.uri.path == '/api/v1/commands') {
+          await _sendJson(request, statusCode, _errorPayload(code, message));
+          return;
+        }
+        await _sendJson(request, 404, _errorPayload('not_found', '不存在'));
+      });
+      addTearDown(server.close);
+      final controller = AppController(
+        configStore: InMemoryConfigStore(
+          JetsonConfig(
+            host: '127.0.0.1',
+            port: server.port,
+            authToken: 'demo-token',
+          ),
+        ),
+        serviceFactory: (config) => HttpRemoteControlService(
+          config: config,
+          pollInterval: const Duration(hours: 1),
+          commandTimeout: const Duration(seconds: 1),
+          statusTimeout: const Duration(seconds: 1),
+        ),
+      );
+      addTearDown(controller.dispose);
+      await controller.initialize();
+      expect(await controller.refreshDeviceStatus(), isNotNull);
+      expect(controller.connectionStatus, ConnectionStatus.online);
+
+      final forbidden = await controller.executeCommand(
+        RemoteCommand.shutdownDevice,
+      );
+      expect(forbidden.success, isFalse);
+      expect(forbidden.message, '远程关机未启用');
+      expect(controller.lastError, '远程关机未启用');
+      // 403 forbidden 属于业务错误：设备仍在线，保持原连接状态与设备状态。
+      expect(controller.connectionStatus, ConnectionStatus.online);
+      expect(controller.deviceStatus, isNotNull);
+
+      statusCode = 409;
+      code = 'busy';
+      message = '设备正在关机';
+      final busy = await controller.executeCommand(
+        RemoteCommand.shutdownDevice,
+      );
+      expect(busy.success, isFalse);
+      expect(busy.message, '设备正在关机');
+      expect(controller.connectionStatus, ConnectionStatus.online);
+    });
+
     test('409 busy 使用服务端 error.message（对话中 / 监听中）', () async {
       var message = '设备正在对话中';
       final server = await _FakeJetsonServer.start((request, body) async {
