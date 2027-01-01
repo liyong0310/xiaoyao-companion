@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import logging
 import os
@@ -55,6 +56,8 @@ MULTIPART_BOUNDARY = "frame"
 MULTIPART_CONTENT_TYPE = f"multipart/x-mixed-replace; boundary={MULTIPART_BOUNDARY}"
 
 MAX_FRAME_BYTES = 4 * 1024 * 1024
+# 待发送帧缓冲上限：仅保留最新 N 帧（drop-oldest），避免慢客户端/网络抖动积压内存
+MAX_QUEUED_FRAMES = 3
 DEFAULT_FIRST_FRAME_TIMEOUT = 8.0
 STOP_GRACE_SEC = 1.5
 KILL_WAIT_SEC = 0.5
@@ -267,6 +270,8 @@ def build_v4l2ctl_cmd(
         "v4l2-ctl",
         f"--device={device}",
         f"--set-fmt-video=width={width},height={height},pixelformat=MJPG",
+        # v4l2-ctl 的 --set-parm 接受整数 fps；不传则可能按摄像头默认帧率输出
+        f"--set-parm={fps}",
         "--stream-mmap",
         "--stream-to=-",
     ]
@@ -339,6 +344,10 @@ def read_jpeg_frames(
     - 支持跨块拼接、单块多帧、SOI/EOI 标记跨块；
     - SOI 前垃圾字节丢弃；未到 EOI 又出现新 SOI 的残帧丢弃并重同步；
     - 单帧超过 max_frame_bytes 抛 FrameTooLargeError（视为采集异常终止）。
+
+    按契约 v1.2 采用简化的裸 SOI/EOI 状态机：若个别 USB 摄像头输出带
+    EXIF 缩略图（内嵌 FF D8…FF D9）的 MJPEG，可能误判外层帧边界；板端实测
+    若出现花屏/丢帧，再改为按 JPEG 段长度跳过 APP/EXIF 段。
     """
     if max_frame_bytes <= 0:
         raise ValueError("max_frame_bytes 必须 > 0")
@@ -411,6 +420,70 @@ def _default_spawn(command: list[str]):
     )
 
 
+class _FrameBuffer:
+    """有界帧缓冲：仅保留最新 max_frames 帧（drop-oldest），终态永不丢弃。
+
+    帧与终态分离存放：终态（eof/error）不会被队列满阻塞或丢弃，且对消费者
+    粘滞（重复 get 仍返回同一终态），保证 stop()/eof/error 都能唤醒阻塞中的
+    消费者。生产端只做非阻塞操作，消费端按 FIFO 取最新保留的帧。
+    """
+
+    def __init__(self, max_frames: int = MAX_QUEUED_FRAMES):
+        if max_frames < 1:
+            raise ValueError("max_frames 必须 >= 1")
+        self._max_frames = max_frames
+        self._frames: deque[bytes] = deque()
+        self._terminal: tuple[str, object] | None = None
+        self._dropped = 0
+        self._cond = threading.Condition()
+
+    @property
+    def dropped(self) -> int:
+        with self._cond:
+            return self._dropped
+
+    @property
+    def is_terminal(self) -> bool:
+        with self._cond:
+            return self._terminal is not None
+
+    @property
+    def pending(self) -> int:
+        with self._cond:
+            return len(self._frames)
+
+    def put_frame(self, frame: bytes) -> None:
+        with self._cond:
+            if self._terminal is not None:
+                return
+            while len(self._frames) >= self._max_frames:
+                self._frames.popleft()
+                self._dropped += 1
+            self._frames.append(frame)
+            self._cond.notify()
+
+    def put_terminal(self, kind: str, payload=None) -> None:
+        with self._cond:
+            if self._terminal is None:
+                self._terminal = (kind, payload)
+            self._cond.notify_all()
+
+    def get(self, timeout: float | None = None):
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._cond:
+            while not self._frames and self._terminal is None:
+                if deadline is None:
+                    self._cond.wait()
+                else:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise queue.Empty
+                    self._cond.wait(remaining)
+            if self._frames:
+                return ("frame", self._frames.popleft())
+            return self._terminal
+
+
 class CameraCapture:
     """封装一次单客户端采集：独立子进程 + 帧读取线程 + stderr 尾部缓冲。
 
@@ -425,22 +498,26 @@ class CameraCapture:
         spawn: Callable[[list[str]], object] | None = None,
         clock: Callable[[], float] | None = None,
         max_frame_bytes: int = MAX_FRAME_BYTES,
+        max_queued_frames: int = MAX_QUEUED_FRAMES,
         stop_grace_sec: float = STOP_GRACE_SEC,
         stderr_limit: int = STDERR_TAIL_BYTES,
     ):
         command_list = [list(cmd) for cmd in commands]
         if not command_list:
             raise ValueError("至少需要一个采集命令")
+        if max_queued_frames < 1:
+            raise ValueError("max_queued_frames 必须 >= 1")
         self._commands = command_list
         self._spawn = spawn or _default_spawn
         self._clock = clock or time.monotonic
         self._max_frame_bytes = max_frame_bytes
+        self._max_queued_frames = max_queued_frames
         self._stop_grace_sec = stop_grace_sec
         self._stderr_limit = stderr_limit
 
         self._first_frame: bytes | None = None
         self._proc = None
-        self._queue: queue.Queue = queue.Queue()
+        self._buffer = _FrameBuffer(max_queued_frames)
         self._reader_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
         self._stderr_buf = bytearray()
@@ -457,6 +534,11 @@ class CameraCapture:
     @property
     def stopped(self) -> bool:
         return self._stopped
+
+    @property
+    def dropped_frames(self) -> int:
+        """因缓冲已满（慢消费者/高帧率）被丢弃的旧帧数量。"""
+        return self._buffer.dropped
 
     def start_first_frame(self, timeout: float = DEFAULT_FIRST_FRAME_TIMEOUT) -> bytes:
         """启动采集并等待首帧；超时或进程提前退出抛 CameraUnavailableError。"""
@@ -510,7 +592,7 @@ class CameraCapture:
     def frames(self) -> Iterator[bytes]:
         """产出首帧之后的后继帧；进程退出/异常/停止时结束迭代。"""
         while True:
-            kind, payload = self._queue.get()
+            kind, payload = self._buffer.get()
             if self._stopped:
                 return
             if kind == "frame":
@@ -537,14 +619,14 @@ class CameraCapture:
             self._stopped = True
             proc = self._proc
             self._proc = None
-            self._queue.put(("eof", None))
+            self._buffer.put_terminal("eof", None)
             self._terminate_process(proc)
             self._join_threads(timeout=0.5)
 
     # ---- 内部实现 ----
     def _begin_attempt(self, command: list[str]) -> None:
-        q: queue.Queue = queue.Queue()
-        self._queue = q
+        buf = _FrameBuffer(self._max_queued_frames)
+        self._buffer = buf
         with self._stderr_lock:
             self._stderr_buf.clear()
         self._stderr_thread = None
@@ -565,26 +647,26 @@ class CameraCapture:
 
         reader_thread = threading.Thread(
             target=self._reader_loop,
-            args=(proc, q),
+            args=(proc, buf),
             name="xiaoyao-camera-reader",
             daemon=True,
         )
         reader_thread.start()
         self._reader_thread = reader_thread
 
-    def _reader_loop(self, proc, out_queue: queue.Queue) -> None:
+    def _reader_loop(self, proc, out_buffer: _FrameBuffer) -> None:
         try:
             stream = proc.stdout
             for frame in read_jpeg_frames(stream, self._max_frame_bytes):
                 if self._stopped:
                     return
-                out_queue.put(("frame", frame))
+                out_buffer.put_frame(frame)
         except Exception as exc:
             if not self._stopped:
-                out_queue.put(("error", exc))
+                out_buffer.put_terminal("error", exc)
             return
         if not self._stopped:
-            out_queue.put(("eof", None))
+            out_buffer.put_terminal("eof", None)
 
     def _stderr_loop(self, stream) -> None:
         try:
@@ -601,7 +683,7 @@ class CameraCapture:
 
     def _wait_outcome(self, timeout: float):
         try:
-            return self._queue.get(timeout=timeout)
+            return self._buffer.get(timeout=timeout)
         except queue.Empty:
             return ("timeout", None)
 
@@ -611,32 +693,40 @@ class CameraCapture:
         self._terminate_process(proc)
         self._join_threads(timeout=0.5)
 
+    @staticmethod
+    def _safe_close(stream) -> None:
+        if stream is None:
+            return
+        try:
+            stream.close()
+        except Exception:
+            pass
+
     def _terminate_process(self, proc) -> None:
         if proc is None:
             return
-        stdout = getattr(proc, "stdout", None)
-        if stdout is not None:
-            try:
-                stdout.close()
-            except Exception:
-                pass
+        self._safe_close(getattr(proc, "stdout", None))
         try:
             proc.terminate()
         except Exception:
             pass
+        exited = False
         try:
             proc.wait(timeout=self._stop_grace_sec)
-            return
+            exited = True
         except Exception:
             pass
-        try:
-            proc.kill()
-        except Exception:
-            pass
-        try:
-            proc.wait(timeout=KILL_WAIT_SEC)
-        except Exception:
-            pass
+        if not exited:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=KILL_WAIT_SEC)
+            except Exception:
+                pass
+        # 孙进程若继承 stderr FD，terminate/kill 后仍可能占着管道；安全关闭
+        self._safe_close(getattr(proc, "stderr", None))
 
     def _join_threads(self, timeout: float) -> None:
         current = threading.current_thread()
@@ -682,9 +772,12 @@ class CameraManager:
         access: Callable[[str, int], bool] | None = None,
         first_frame_timeout: float = DEFAULT_FIRST_FRAME_TIMEOUT,
         max_frame_bytes: int = MAX_FRAME_BYTES,
+        max_queued_frames: int = MAX_QUEUED_FRAMES,
         stop_grace_sec: float = STOP_GRACE_SEC,
         capture_factory: Callable[[list[list[str]]], CameraCapture] | None = None,
     ):
+        if max_queued_frames < 1:
+            raise ValueError("max_queued_frames 必须 >= 1")
         self.settings = settings
         self._spawn = spawn
         self._which = which or shutil.which
@@ -693,6 +786,7 @@ class CameraManager:
         self._access = access or os.access
         self._first_frame_timeout = first_frame_timeout
         self._max_frame_bytes = max_frame_bytes
+        self._max_queued_frames = max_queued_frames
         self._stop_grace_sec = stop_grace_sec
         self._capture_factory = capture_factory
         self._lock = threading.Lock()
@@ -803,6 +897,7 @@ class CameraManager:
         kwargs = {
             "clock": self._clock,
             "max_frame_bytes": self._max_frame_bytes,
+            "max_queued_frames": self._max_queued_frames,
             "stop_grace_sec": self._stop_grace_sec,
         }
         if self._spawn is not None:

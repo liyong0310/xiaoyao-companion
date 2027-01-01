@@ -841,11 +841,16 @@ class _RemoteRequestHandler(BaseHTTPRequestHandler):
                 camera.release(capture)
             finally:
                 elapsed = time.monotonic() - started
+                try:
+                    dropped = int(getattr(capture, "dropped_frames", 0))
+                except Exception:
+                    dropped = 0
                 logger.info(
-                    "摄像头流结束（客户端 %s，持续 %.1fs，帧数 %d）",
+                    "摄像头流结束（客户端 %s，持续 %.1fs，帧数 %d，丢帧 %d）",
                     client_ip,
                     elapsed,
                     frame_count,
+                    dropped,
                 )
 
     def _write_multipart_frame(self, jpeg: bytes) -> None:

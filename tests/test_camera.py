@@ -493,6 +493,7 @@ def test_build_commands_three_backends():
     assert v4l2 == [[
         "v4l2-ctl", "--device=/dev/video0",
         "--set-fmt-video=width=320,height=240,pixelformat=MJPG",
+        "--set-parm=5",
         "--stream-mmap", "--stream-to=-",
     ]]
     ffmpeg = camera.build_capture_commands("ffmpeg", settings)
@@ -506,6 +507,23 @@ def test_build_commands_three_backends():
         camera.build_capture_commands("bogus", settings)
     with pytest.raises(ValueError):
         camera.build_capture_commands("ffmpeg", camera.CameraSettings(device=None))
+
+
+def test_build_v4l2ctl_cmd_includes_configured_fps():
+    assert "--set-parm=10" in camera.build_v4l2ctl_cmd("/dev/video0")
+    cmd = camera.build_v4l2ctl_cmd("/dev/video0", 800, 600, 7)
+    assert "--set-parm=7" in cmd
+    assert cmd.index("--set-parm=7") < cmd.index("--stream-mmap")
+    settings = camera.CameraSettings(
+        device="/dev/video0", width=800, height=600, fps=12, backend="v4l2ctl"
+    )
+    commands = camera.build_capture_commands("v4l2ctl", settings)
+    assert commands == [[
+        "v4l2-ctl", "--device=/dev/video0",
+        "--set-fmt-video=width=800,height=600,pixelformat=MJPG",
+        "--set-parm=12",
+        "--stream-mmap", "--stream-to=-",
+    ]]
 
 
 # ---------------------------------------------------------------------------
@@ -745,6 +763,168 @@ def test_capture_handles_spawn_failure_and_tries_fallback(caplog):
 
 
 # ---------------------------------------------------------------------------
+# M1：有界帧缓冲（丢旧帧）与终态传播
+# ---------------------------------------------------------------------------
+def test_frame_buffer_bounded_drops_oldest_and_keeps_terminal():
+    buf = camera._FrameBuffer(max_frames=2)
+    for i in range(4):
+        buf.put_frame(f"f{i}".encode())
+    assert buf.dropped == 2
+    assert buf.pending == 2
+    # 队列已满时写入终态不阻塞、不被丢弃；后续终态不覆盖、终态后帧被忽略
+    buf.put_terminal("error", RuntimeError("boom"))
+    buf.put_terminal("eof", None)
+    buf.put_frame(b"late")
+    assert buf.is_terminal is True
+    assert buf.get(timeout=0.2) == ("frame", b"f2")
+    assert buf.get(timeout=0.2) == ("frame", b"f3")
+    kind, payload = buf.get(timeout=0.2)
+    assert kind == "error" and str(payload) == "boom"
+    # 终态粘滞：重复读取立即返回，不阻塞
+    assert buf.get(timeout=0.2)[0] == "error"
+    assert buf.get(timeout=0.2)[0] == "error"
+
+    # 空缓冲超时抛出 queue.Empty
+    empty = camera._FrameBuffer(max_frames=2)
+    with pytest.raises(queue.Empty):
+        empty.get(timeout=0.01)
+
+    # 阻塞中的消费者可被终态唤醒（stop/eof/error 不被丢）
+    blocked = camera._FrameBuffer(max_frames=2)
+    result: dict = {}
+
+    def consume():
+        result["item"] = blocked.get()
+
+    consumer = threading.Thread(target=consume, daemon=True)
+    consumer.start()
+    time.sleep(0.02)
+    blocked.put_terminal("eof", None)
+    consumer.join(timeout=1.0)
+    assert not consumer.is_alive()
+    assert result["item"] == ("eof", None)
+
+
+def test_capture_slow_consumer_drops_oldest_and_keeps_latest_frames():
+    frames = [make_jpeg(f"f{i}".encode()) for i in range(1, 6)]
+    stdout = FakeStdout([], eof=False)
+    proc = FakeProcess(stdout=stdout)
+    capture = camera.CameraCapture(
+        [["fake"]],
+        spawn=lambda command: proc,
+        max_queued_frames=2,
+    )
+    stdout.feed(frames[0])
+    try:
+        assert capture.start_first_frame(1.0) == frames[0]
+        # 消费者不读取期间持续来帧：仅保留最新 2 帧，旧帧被丢弃
+        for frame in frames[1:]:
+            stdout.feed(frame)
+        stdout.feed_eof()
+        assert wait_until(lambda: capture.dropped_frames == 2, timeout=2.0)
+        assert wait_until(lambda: capture._buffer.is_terminal, timeout=2.0)
+        assert capture._buffer.pending == 2
+        assert list(capture.frames()) == frames[3:]  # 最新两帧 f4、f5
+        assert capture.dropped_frames == 2
+        # eof 终态正确传播且粘滞
+        assert capture._buffer.get(timeout=0.1) == ("eof", None)
+    finally:
+        capture.stop()
+        try:
+            proc.stdout.close()
+        except Exception:
+            pass
+
+
+def test_frame_buffer_rejects_invalid_capacity():
+    with pytest.raises(ValueError):
+        camera._FrameBuffer(max_frames=0)
+    with pytest.raises(ValueError):
+        camera.CameraCapture([["fake"]], max_queued_frames=0)
+
+
+# ---------------------------------------------------------------------------
+# L-2：terminate/kill 后安全关闭 stderr
+# ---------------------------------------------------------------------------
+class RecordingCloseStream:
+    def __init__(self, events, name, data=b"", *, close_error=False):
+        self._events = events
+        self._name = name
+        self._data = data
+        self._close_error = close_error
+        self.closed = False
+
+    def read(self, n=-1):
+        if not self._data:
+            return b""
+        if n and n > 0:
+            chunk, self._data = self._data[:n], self._data[n:]
+            return chunk
+        chunk, self._data = self._data, b""
+        return chunk
+
+    def close(self):
+        self.closed = True
+        self._events.append(f"close_{self._name}")
+        if self._close_error:
+            raise OSError("close failed")
+
+
+class TerminateProcess:
+    def __init__(self, events, *, exit_on_terminate=True, stderr_close_error=False):
+        self.stdout = RecordingCloseStream(events, "stdout")
+        self.stderr = RecordingCloseStream(
+            events, "stderr", b"err", close_error=stderr_close_error
+        )
+        self._events = events
+        self._exit = exit_on_terminate
+        self._killed = False
+
+    def terminate(self):
+        self._events.append("terminate")
+
+    def wait(self, timeout=None):
+        self._events.append(("wait", timeout))
+        if not self._exit and not self._killed:
+            raise subprocess.TimeoutExpired("term-fake", timeout)
+        return 0
+
+    def kill(self):
+        self._killed = True
+        self._events.append("kill")
+
+
+def test_terminate_process_closes_stderr_after_exit_and_kill_paths():
+    capture = camera.CameraCapture([["fake"]], spawn=lambda command: None)
+
+    events: list = []
+    proc = TerminateProcess(events)
+    capture._terminate_process(proc)
+    assert events == [
+        "close_stdout", "terminate", ("wait", camera.STOP_GRACE_SEC),
+        "close_stderr",
+    ]
+    assert proc.stderr.closed is True
+
+    events.clear()
+    proc2 = TerminateProcess(events, exit_on_terminate=False)
+    capture._terminate_process(proc2)
+    assert events == [
+        "close_stdout", "terminate", ("wait", camera.STOP_GRACE_SEC),
+        "kill", ("wait", camera.KILL_WAIT_SEC), "close_stderr",
+    ]
+    assert proc2.stdout.closed is True
+    assert proc2.stderr.closed is True
+
+    # stderr.close 抛异常时静默忽略，不影响终止流程
+    events.clear()
+    proc3 = TerminateProcess(events, stderr_close_error=True)
+    capture._terminate_process(proc3)
+    assert proc3.stderr.closed is True
+    assert events[-1] == "close_stderr"
+
+
+# ---------------------------------------------------------------------------
 # HTTP 摄像头流集成（无真实摄像头）
 # ---------------------------------------------------------------------------
 def test_camera_stream_serves_contract_multipart_frames(
@@ -796,6 +976,7 @@ def test_camera_stream_serves_contract_multipart_frames(
     assert "摄像头流结束" in log_text
     assert "127.0.0.1" in log_text
     assert "帧数 3" in log_text
+    assert "丢帧 0" in log_text
     assert TOKEN not in log_text
     assert "frame-one" not in log_text
     assert controller.mode == "idle"
