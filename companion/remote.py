@@ -1,12 +1,14 @@
 """局域网远程控制 HTTP 服务（标准库，随主程序常驻，不经云端）。
 
-契约要点（接口契约 v1.0 + v1.1 澄清）：
+契约要点（接口契约 v1.0 + v1.1 澄清 + v1.2 二期摄像头 MJPEG）：
 - 仅监听局域网，明文 HTTP，固定 Bearer token；token 来自 XIAOYAO_REMOTE_TOKEN。
 - HTTP 线程只做鉴权/校验/入队 + 状态读取；主循环是唯一命令消费者。
 - 本模块不 import wake.py/asr.py/tts.py，只依赖注入的 RemoteController 接口。
 - 环境变量：XIAOYAO_REMOTE_TOKEN（必填，空则不启动）、XIAOYAO_REMOTE_HOST
-  （默认 0.0.0.0）、XIAOYAO_REMOTE_PORT（默认 8080）、XIAOYAO_CAMERA_DEVICE
-  （二期预留，一期不启用摄像头）。
+  （默认 0.0.0.0）、XIAOYAO_REMOTE_PORT（默认 8080）；二期摄像头环境变量见
+  companion/camera.py（未配置 XIAOYAO_CAMERA_DEVICE 时保持一期无摄像头模式）。
+- 摄像头采集在独立子进程中进行，仅已有鉴权客户端连接时才启动；cameraReady
+  为纯能力探测（不启动子进程、不打开设备节点）。
 """
 from __future__ import annotations
 
@@ -23,6 +25,8 @@ import threading
 import time
 from typing import Callable
 from urllib.parse import urlsplit
+
+from . import camera as camera_module
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +47,8 @@ MAX_REMINDER_ID = 64
 
 # 单连接读写超时（秒）：防止慢速/半开连接永久占用线程
 DEFAULT_REQUEST_TIMEOUT_SEC = 10.0
+# MJPEG 流每帧写超时（秒）：用于检测死连接，流连接不适用整体 10s 超时
+STREAM_WRITE_TIMEOUT_SEC = 5.0
 # 并发连接上限：超限直接 503 JSON
 DEFAULT_MAX_CONNECTIONS = 32
 # 在途命令有效期（秒）：主循环取出时超过该时长视为过期并丢弃
@@ -358,10 +364,13 @@ class RemoteHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, server_address, controller: RemoteController, token: str,
-                 max_connections: int = DEFAULT_MAX_CONNECTIONS):
+                 max_connections: int = DEFAULT_MAX_CONNECTIONS,
+                 camera=None):
         if max_connections < 1:
             raise ValueError("max_connections 必须 >= 1")
         self.controller = controller
+        # 默认禁用摄像头：直接构造 RemoteService 时保持一期无摄像头行为
+        self.camera = camera if camera is not None else camera_module.DisabledCamera()
         self.token_bytes = token.encode("utf-8")
         self.started_monotonic = controller.started_monotonic
         self._clock = time.monotonic
@@ -735,7 +744,7 @@ class _RemoteRequestHandler(BaseHTTPRequestHandler):
             elif method == "GET" and path == f"{API_PREFIX}/status":
                 self._handle_status()
             elif method == "GET" and path == f"{API_PREFIX}/camera/stream":
-                self._send_error(503, "unavailable", "摄像头未接入")
+                self._handle_camera_stream()
             elif method == "POST" and path == f"{API_PREFIX}/commands":
                 self._handle_commands()
             else:  # pragma: no cover - 路由表已穷尽
@@ -771,7 +780,77 @@ class _RemoteRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _handle_status(self) -> None:
-        self._send_json(200, self.server.controller.status_snapshot())
+        snapshot = self.server.controller.status_snapshot()
+        try:
+            camera_ready = bool(self.server.camera.ready())
+        except Exception:
+            logger.exception("读取 cameraReady 状态失败")
+            camera_ready = False
+        snapshot["cameraReady"] = camera_ready
+        self._send_json(200, snapshot)
+
+    # ---- MJPEG 摄像头流 ----
+    def _handle_camera_stream(self) -> None:
+        camera = self.server.camera
+        try:
+            capture = camera.acquire()
+        except camera_module.CameraBusyError as exc:
+            self._send_error(409, "busy", exc.message)
+            return
+        except camera_module.CameraUnavailableError as exc:
+            self._send_error(503, "unavailable", exc.message)
+            return
+        except Exception:
+            logger.exception("启动摄像头采集失败")
+            self._send_error(503, "unavailable", "摄像头采集失败")
+            return
+
+        client_ip = self.client_address[0] if self.client_address else "-"
+        started = time.monotonic()
+        frame_count = 0
+        logger.info("摄像头流开始（客户端 %s）", client_ip)
+        self._response_status = 200
+        self._response_sent = True
+        self.close_connection = True
+        try:
+            self.send_response(200)
+            self.send_header(
+                "Content-Type", camera_module.MULTIPART_CONTENT_TYPE
+            )
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            # 流连接不适用 handler 整体 10s 超时，仅用写超时检测死连接
+            self.connection.settimeout(STREAM_WRITE_TIMEOUT_SEC)
+            self._write_multipart_frame(capture.first_frame)
+            frame_count = 1
+            for frame in capture.frames():
+                self._write_multipart_frame(frame)
+                frame_count += 1
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError) as exc:
+            logger.info(
+                "摄像头流中断（客户端 %s，%s）",
+                client_ip,
+                exc.__class__.__name__,
+            )
+        except Exception:
+            logger.exception("摄像头流传输异常（客户端 %s）", client_ip)
+        finally:
+            self.close_connection = True
+            try:
+                camera.release(capture)
+            finally:
+                elapsed = time.monotonic() - started
+                logger.info(
+                    "摄像头流结束（客户端 %s，持续 %.1fs，帧数 %d）",
+                    client_ip,
+                    elapsed,
+                    frame_count,
+                )
+
+    def _write_multipart_frame(self, jpeg: bytes) -> None:
+        self.wfile.write(camera_module.format_multipart_frame(jpeg))
+        self.wfile.flush()
 
     def _handle_commands(self) -> None:
         headers = getattr(self, "headers", None)
@@ -840,6 +919,7 @@ class RemoteService:
         host: str = DEFAULT_HOST,
         port: int = DEFAULT_PORT,
         max_connections: int = DEFAULT_MAX_CONNECTIONS,
+        camera=None,
     ):
         token_trimmed = token.strip() if isinstance(token, str) else ""
         if not token_trimmed:
@@ -849,10 +929,12 @@ class RemoteService:
             controller=controller,
             token=token_trimmed,
             max_connections=max_connections,
+            camera=camera,
         )
         self._thread: threading.Thread | None = None
         self._shutdown_done = False
         self._closed = False
+        self._camera_shutdown_done = False
 
     @property
     def server(self) -> RemoteHTTPServer:
@@ -879,11 +961,21 @@ class RemoteService:
         )
         self._thread.start()
 
+    def _shutdown_camera(self) -> None:
+        if self._camera_shutdown_done:
+            return
+        self._camera_shutdown_done = True
+        try:
+            self._server.camera.shutdown()
+        except Exception:
+            logger.exception("关闭摄像头采集失败")
+
     def shutdown(self) -> None:
-        """停止 serve_forever 并等待 HTTP 线程退出（可重复调用）。"""
+        """先终止摄像头采集，再停止 serve_forever 并等待 HTTP 线程退出。"""
         if self._shutdown_done:
             return
         self._shutdown_done = True
+        self._shutdown_camera()
         if self._thread is not None:
             self._server.shutdown()
             thread = self._thread
@@ -891,10 +983,11 @@ class RemoteService:
                 thread.join(timeout=2.0)
 
     def server_close(self) -> None:
-        """关闭监听套接字（可重复调用）。"""
+        """关闭监听套接字（可重复调用）；兜底确保摄像头采集已终止。"""
         if self._closed:
             return
         self._closed = True
+        self._shutdown_camera()
         self._server.server_close()
 
     def stop(self) -> None:
@@ -909,6 +1002,9 @@ def start_remote_service(
     config = load_remote_config(environ)
     if config is None:
         return None
+    camera_manager = camera_module.CameraManager(
+        camera_module.load_camera_settings(environ)
+    )
     service: RemoteService | None = None
     try:
         service = RemoteService(
@@ -916,6 +1012,7 @@ def start_remote_service(
             token=config.token,
             host=config.host,
             port=config.port,
+            camera=camera_manager,
         )
         service.start()
     except OSError as exc:
@@ -927,6 +1024,7 @@ def start_remote_service(
         )
         if service is not None:
             service.server_close()
+        camera_manager.shutdown()
         return None
     except Exception as exc:
         logger.error(
@@ -934,6 +1032,7 @@ def start_remote_service(
         )
         if service is not None:
             service.server_close()
+        camera_manager.shutdown()
         return None
     logger.info(
         "远程控制服务已启动: http://%s:%d%s（明文 HTTP，仅限可信局域网）",
