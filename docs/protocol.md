@@ -14,7 +14,7 @@
 - **启动约束**：端口绑定失败或 token 未配置时，远程服务不启动，机器人主程序照常运行（记录清晰日志，不打印 token）。
 - **状态推送**：一期采用轮询方式，客户端在线时约每 5 秒请求一次 `GET /api/v1/status`。响应带 `Cache-Control: no-store`。
 - **状态快照**：`/status` 必须为纯内存快照，每次请求不得启动子进程（例如不得执行 `arecord -l` 等探测命令）。
-- **命令消费**：命令由 HTTP 层鉴权/校验后交给主程序消费；命令队列容量为 1（`maxsize=1`），`stop_conversation` 走独立停止信号旁路（详见 4.3 节）。
+- **命令消费**：命令由 HTTP 层鉴权/校验后交给主程序消费；命令队列容量为 1（`maxsize=1`），`stop_conversation` 走独立停止信号旁路，`shutdown_device` 走独立关机状态位 + 定时调度旁路（两者均不进入命令队列，详见 4.3 节）。
 - **编码与时间**：响应 `Content-Type: application/json; charset=utf-8`；时间一律使用 ISO-8601 UTC 格式（如 `2026-12-31T09:00:00Z`）；响应显式设置 `Content-Length`。
 - **版本说明**：API 版本为 `/api/v1`；`version` 为服务版本号；一期 `firmwareVersion` 与 `/health` 返回的 `version` 同源。
 - **后续规划**：WebSocket / MQTT 等推送方式留待二期评估与实现。
@@ -174,7 +174,7 @@
 | `chatting` | 200 幂等（不重置会话） | 请求停止，200 | 409 `busy` | 409 `busy` | 先停止对话，延迟关机，200 |
 | `reminder`（播报中） | 409 `busy`（先 stop 再唤醒） | 停止当前播报，200 | 409 `busy` | 409 `busy` | 先停止播报，延迟关机，200 |
 
-- **关机中窗口规则**：`shutdown_device` 受理后，从 200 响应发出到 2 秒延迟结束（或执行返回失败）为止，处于关机中窗口；窗口内到达的**任何**命令（含再次 `shutdown_device`、`stop_conversation` 等）一律返回 `409 busy`，`error.message` 为「设备正在关机」。执行失败后窗口结束，服务恢复可服务状态。详见 4.3.1 节。
+- **关机中窗口规则**：`shutdown_device` 受理后，从「关机中」标记置位（受理并写出 200 响应）到 2 秒延迟结束（或执行返回失败）为止，处于关机中窗口；窗口内到达的**任何**命令（含再次 `shutdown_device`、`stop_conversation` 等）一律返回 `409 busy`，`error.message` 为「设备正在关机」。执行失败后窗口结束，服务恢复可服务状态。详见 4.3.1 节。
 
 #### 命令队列与 `stop_conversation` 旁路
 
@@ -204,8 +204,8 @@
 **语义**
 
 - 关闭 Jetson 主机（poweroff）；任何 mode（`idle` / `listening` / `chatting` / `reminder`）均允许，返回 `200`。
-- 受理流程：先走 `stop_conversation` 旁路停止当前对话/播报（如有），设置关机中标记 → **先写出并 flush 200 响应** `{"success":true,"message":"设备将在 2 秒后关机"}` → 延迟固定 **2 秒**（实现常量，非环境变量）后执行关机命令。
-- **关机中窗口**：从 200 响应发出到 2 秒延迟结束（或执行返回失败）期间，到达的任何命令（含再次 `shutdown_device`、`stop_conversation`、`wake_conversation`、`play_reminder`、`test_announcement`）一律返回 `409 busy`，`error.message` 为「设备正在关机」。
+- 受理流程（原子性）：先在锁内**原子检查并置位「关机中」标记**（抢占成功），再走 `stop_conversation` 旁路停止当前对话/播报（如有）→ **先写出并 flush 200 响应** `{"success":true,"message":"设备将在 2 秒后关机"}` → 延迟固定 **2 秒**（实现常量，非环境变量）后执行关机命令。并发到达的另一 `shutdown_device` 或其他命令在锁内看到该标记已置位即返回 `409 busy`，避免竞态（不会重复调度或重复执行关机）。
+- **关机中窗口**：从「关机中」标记置位（受理并写出 200 响应）到 2 秒延迟结束（或执行返回失败）期间，到达的任何命令（含再次 `shutdown_device`、`stop_conversation`、`wake_conversation`、`play_reminder`、`test_announcement`）一律返回 `409 busy`，`error.message` 为「设备正在关机」。
 - 不自动重试；`/status` 不新增字段（字段与 v1.2 一致）；关机流程中服务不进入 `503 unavailable` 状态。
 - **200 语义**：表示已受理并已调度关机，**不代表已执行完成**。
   - 执行失败（命令非 0 退出 / 命令不存在 / 超时）：服务端记录日志（含退出码/stderr 摘要，不含 token），清除关机中标记并恢复可服务状态，设备保持在线（App 轮询会看到仍在线）。
@@ -217,11 +217,12 @@
 
 | 取值 | 执行命令 | 说明 |
 |---|---|---|
-| `polkit` | `systemctl --user --no-ask-password poweroff` | 用户级 systemd / logind 途径（免 sudo 配置）；仅当进程属本地活动会话且 polkit 允许时有效 |
+| `polkit` | `systemctl --no-ask-password poweroff` | 非 root 经系统级 systemd/logind D-Bus 发起 PowerOff（**不带 `--user`**），受 polkit 策略约束。仅当机器人进程属于本地、当前活动且唯一的 logind 登录会话且 `org.freedesktop.login1.power-off` 的 `allow_active=yes` 时可能免密成功；SSH 会话、systemd 系统/用户服务、无登录会话或多会话下通常需要认证而失败（无 TTY 子进程中不会弹出认证框，超时/报错后按执行失败处理）。**须主人在板端实测确认**；不可用时按批准策略改用 sudoers 单条 NOPASSWD 的 `sudo_systemctl` 方式 |
 | `sudo_systemctl` | `sudo -n /usr/bin/systemctl poweroff` | 需要 sudoers drop-in `/etc/sudoers.d/99-xiaoyao-poweroff` 中单条 NOPASSWD 规则（如 `liyong ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff`）；绝对路径以板端 `readlink -f "$(command -v systemctl)"` 为准；最小权限 |
 | `sudo_shutdown` | `sudo -n /usr/sbin/shutdown -h now` | 备选 sudoers 方案，仅放行单条 `shutdown -h now` 命令；路径以板端 `readlink -f` 为准 |
-| `auto`（默认） | 自动选择 | 检测到用户级 systemd 会话可用（`XDG_SESSION_ID` 非空且 `/run/user/<uid>/bus` 存在）时优先 `polkit`，否则使用 `sudo_systemctl`；日志打印所选方法 |
+| `auto`（默认） | 自动选择 | 检测到用户级 systemd 会话可用（`XDG_SESSION_ID` 非空且 `/run/user/<uid>/bus` 存在）时优先 `polkit`，否则使用 `sudo_systemctl`；日志打印所选方法。`auto` 仅按会话环境选择方法，不保证 polkit 授权成功，所选方法执行失败时按执行失败处理（记录日志并恢复可服务状态），不自动重试 |
 
+- `polkit` 方式依赖本地活动登录会话与板端 polkit 策略，无法在代码侧可靠预判，**须主人在板端实测确认**；若不可用，按批准策略配置 sudoers 单条 NOPASSWD 规则（`/etc/sudoers.d/99-xiaoyao-poweroff`，如 `liyong ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff`）并改用 `sudo_systemctl`（可显式设置 `XIAOYAO_SHUTDOWN_METHOD=sudo_systemctl`）。
 - 非法 `XIAOYAO_SHUTDOWN_METHOD` 值告警并回落 `auto`。
 - 执行使用绝对路径参数列表，不进行 shell 拼接，不硬编码密码，并设置超时（失败时按上述规则记录日志并恢复服务）。
 
@@ -370,7 +371,7 @@ Content-Length: N\r\n
 | `XIAOYAO_CAMERA_FPS` | 否 | `10` | 采集帧率，范围 1~15；非法值告警并回落默认值 |
 | `XIAOYAO_CAMERA_BACKEND` | 否 | `auto` | 采集后端：`auto` / `gstreamer` / `v4l2ctl` / `ffmpeg`；`auto` 按 `gstreamer` → `v4l2ctl` → `ffmpeg` 顺序自动探测，也可显式指定用于排障；非法值告警并回落 `auto` |
 | `XIAOYAO_ALLOW_REMOTE_SHUTDOWN` | 否 | 空（关闭） | 仅值为 `1` 时启用远程关机命令 `shutdown_device`；未启用时该命令返回 403 `forbidden`「远程关机未启用」 |
-| `XIAOYAO_SHUTDOWN_METHOD` | 否 | `auto` | 远程关机执行方式：`auto` / `polkit` / `sudo_systemctl` / `sudo_shutdown`，见 4.3.1 节；非法值告警并回落 `auto` |
+| `XIAOYAO_SHUTDOWN_METHOD` | 否 | `auto` | 远程关机执行方式：`auto` / `polkit` / `sudo_systemctl` / `sudo_shutdown`，见 4.3.1 节；`polkit` 方式须板端实测确认，不可用时改用 sudoers 单条 NOPASSWD 的 `sudo_systemctl`；非法值告警并回落 `auto` |
 
 ## 6. 安全提示
 
