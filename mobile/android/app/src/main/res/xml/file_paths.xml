@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 仅暴露应用缓存目录下的 update_apks 子目录给 FileProvider（用于把已下载并校验的
+     更新 APK 通过 content:// 授权给系统安装器读取），不暴露其他目录。 -->
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path name="update_apks" path="update_apks/" />
+</paths>

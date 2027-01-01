@@ -1,0 +1,7 @@
+# 复制本文件为 mobile/android/key.properties 并填写真实值（key.properties 已被 .gitignore 忽略，严禁提交）。
+# 相对路径的 storeFile 以 mobile/android/ 为基准解析（例如 upload-keystore.jks 或 app/upload-keystore.jks）。
+# 正式发布必须提供 key.properties；缺失时 release 构建会回退 debug 签名并打印警告，严禁发布该 APK。
+storeFile=CHANGE_ME_keystore_path.jks
+storePassword=CHANGE_ME_STORE_PASSWORD
+keyAlias=CHANGE_ME_KEY_ALIAS
+keyPassword=CHANGE_ME_KEY_PASSWORD

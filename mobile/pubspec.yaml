@@ -37,6 +37,8 @@ dependencies:
   cupertino_icons: ^1.0.8
   path_provider: ^2.1.7
   flutter_secure_storage: ^11.2.0
+  # 更新包 SHA-256 校验（纯 Dart 官方实现，已作为传递依赖存在于 lock 文件中）
+  crypto: ^3.0.8
 
 dev_dependencies:
   flutter_test:
