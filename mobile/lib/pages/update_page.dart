@@ -20,6 +20,7 @@ class UpdatePage extends StatefulWidget {
 
 class _UpdatePageState extends State<UpdatePage> {
   late final TextEditingController _urlController;
+  bool _urlEdited = false;
 
   @override
   void initState() {
@@ -27,7 +28,18 @@ class _UpdatePageState extends State<UpdatePage> {
     _urlController = TextEditingController(
       text: widget.controller.settings.manifestUrl,
     );
-    unawaited(widget.controller.initialize());
+    unawaited(_initializeAndSyncUrl());
+  }
+
+  /// 若页面在 controller.initialize() 完成前打开，加载完成后在用户未编辑的前提下
+  /// 回填本地已保存的更新源地址。
+  Future<void> _initializeAndSyncUrl() async {
+    await widget.controller.initialize();
+    if (!mounted || _urlEdited) return;
+    final saved = widget.controller.settings.manifestUrl;
+    if (_urlController.text != saved) {
+      _urlController.text = saved;
+    }
   }
 
   @override
@@ -54,6 +66,7 @@ class _UpdatePageState extends State<UpdatePage> {
       showResultSnackBar(context, error, success: false);
       return;
     }
+    _urlEdited = false;
     _urlController.text = widget.controller.settings.manifestUrl;
     showResultSnackBar(context, '更新源地址已保存', success: true);
   }
@@ -61,6 +74,7 @@ class _UpdatePageState extends State<UpdatePage> {
   Future<void> _resetManifestUrl() async {
     await widget.controller.resetManifestUrl();
     if (!mounted) return;
+    _urlEdited = false;
     _urlController.text = widget.controller.settings.manifestUrl;
     showResultSnackBar(context, '已恢复默认更新源地址', success: true);
   }
@@ -166,6 +180,7 @@ class _UpdatePageState extends State<UpdatePage> {
                   controller: _urlController,
                   keyboardType: TextInputType.url,
                   autocorrect: false,
+                  onChanged: (_) => _urlEdited = true,
                   decoration: const InputDecoration(
                     labelText: 'latest.json 地址',
                     hintText: defaultUpdateManifestUrl,

@@ -43,6 +43,7 @@ Future<AppController> pumpXiaoyaoApp(
   MockSettings? mockSettings,
   Size size = const Size(420, 1400),
   AppUpdateController? updateController,
+  bool initializeUpdateController = true,
 }) async {
   tester.view.devicePixelRatio = 1.0;
   tester.view.physicalSize = size;
@@ -58,7 +59,9 @@ Future<AppController> pumpXiaoyaoApp(
   final effectiveUpdateController =
       updateController ??
       buildUpdateController(platform: const UnsupportedUpdatePlatform());
-  await effectiveUpdateController.initialize();
+  if (initializeUpdateController) {
+    await effectiveUpdateController.initialize();
+  }
   addTearDown(effectiveUpdateController.dispose);
   await tester.pumpWidget(
     XiaoyaoApp(

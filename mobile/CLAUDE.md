@@ -208,7 +208,7 @@ flutter build apk         # 构建 Android APK（release 需签名配置）
 | `lib/update/update_exceptions.dart` | 更新流程统一异常（格式/网络/下载/校验/取消/平台） |
 | `lib/update/update_settings.dart` | 设置模型（自动检查、仅 Wi-Fi 下载、清单地址、lastCheckedAtMs）+ `InMemoryUpdateSettingsStore` / `FileUpdateSettingsStore`（应用支持目录 `update_settings.json`，原子写） |
 | `lib/update/update_http_client.dart` | 拉取清单：`dart:io HttpClient`，8 秒总超时，手动跟随重定向（每一跳校验 https，最多 5 次），响应体上限 512KB，结束强制关闭客户端 |
-| `lib/update/apk_downloader.dart` | 下载更新包：流式写 `.part` 并同步计算 SHA-256，校验一致后原子重命名；支持取消令牌（立即 `close(force: true)` 中止连接）；失败/取消/校验不一致都会删除临时文件；`cleanupOldApks` 清理旧包；`buildUniqueApkFileName` 生成含 versionCode 的唯一文件名 |
+| `lib/update/apk_downloader.dart` | 下载更新包：流式写 `.part` 并同步计算 SHA-256，校验一致后原子重命名；连接超时 15 秒 + 读取空闲超时 30 秒（响应头/重定向/响应流停顿即超时失败）；支持取消令牌（立即 `close(force: true)` 中止连接）；失败/取消/校验不一致/超时都会删除临时文件；`cleanupOldApks` 清理旧包；`buildUniqueApkFileName` 生成含 versionCode 的唯一文件名 |
 | `lib/update/update_platform.dart` | 平台能力抽象 `AppUpdatePlatform` 与 Android MethodChannel 实现（通道名 `com.xiaoyao.xiaoyao_mobile/app_update`）；`ApkInstallSpec` 构造 FileProvider content uri / MIME / flags |
 | `lib/update/app_update_controller.dart` | `AppUpdateController`（ChangeNotifier）：检查节流、下载状态机、校验失败处理、安装权限引导、待安装重试、启动清理旧包、设置持久化 |
 | `lib/widgets/update_prompt_host.dart` | 全局 `UpdatePromptHost`（监听提示与新版本弹窗）+ `UpdateDialog`（新版本信息/移动网络确认/下载进度/取消/失败重试）+ 安装权限引导弹窗 |
@@ -219,7 +219,7 @@ flutter build apk         # 构建 Android APK（release 需签名配置）
 | `android/app/src/main/res/xml/file_paths.xml` | 仅暴露 `<cache-path name="update_apks" path="update_apks/"/>` |
 | `android/app/build.gradle.kts` | 从 `android/key.properties` 读取 `signingConfigs.release`；文件缺失时回退 debug 签名并警告；文件存在但缺字段或 keystore 不存在则构建失败 |
 | `android/key.properties.example` | 占位符示例（不含真实值，不被 `.gitignore` 忽略） |
-| `scripts/build_release_apk.sh` | 本地发布构建脚本：`flutter build apk --release --build-name/--build-number` → 计算 sha256/size → 写 `dist/xiaoyao-mobile-v<v>.apk` 与 `dist/latest.json` → 打印 `gh release create` 命令；**不执行 git push / gh release / 任何上传** |
+| `scripts/build_release_apk.sh` | 本地发布构建脚本：先检查 `android/key.properties`，缺失时默认中止（不构建、不生成 latest.json/Release 命令）；`--allow-debug` 仅本地调试构建 debug 签名 APK 且不生成 latest.json/Release 命令；正式签名齐全时 `flutter build apk --release --build-name/--build-number` → 计算 sha256/size → 写 `dist/xiaoyao-mobile-v<v>.apk` 与 `dist/latest.json` → 以单引号安全转义打印 `gh release create` 命令；**不执行 git push / gh release / 任何上传** |
 | `test/update_*_test.dart` | 清单解析/设置存储/本地假更新源 HTTP 集成/控制器/UI 测试（使用本地 `HttpServer`、可注入平台与下载器） |
 
 - **当前版本读取方案**：使用 Android 原生 `MethodChannel` 读取 `PackageManager.getPackageInfo` 的 `versionName` 与 `longVersionCode`（API < 28 回退 `versionCode`）。理由：安装引导本就需要原生通道，复用同一通道无需新增 `package_info_plus` 依赖，且在测试中可直接注入假平台。
@@ -248,6 +248,7 @@ flutter build apk         # 构建 Android APK（release 需签名配置）
 - 比较逻辑：仅当清单 `versionCode` **严格大于**当前安装包 `versionCode` 时视为有新版本（相同/更旧提示已是最新，不弹更新框）。
 - 检查请求：8 秒总超时；手动跟随重定向且每一跳校验仅 https（测试环境通过注入策略放行 loopback http）；网络失败/解析失败/格式错误在自动检查时静默，手动检查返回并展示失败原因（如「检查更新失败：无法连接更新服务器」）。
 - 不自动重试任何失败，均由用户手动重试。
+- 检查失败/超时**不更新** `lastCheckedAtMs`，短暂断网后回到前台会继续按自动检查开关重试；仅成功拿到清单并完成版本比较才记录检查时间。
 
 ### 3. 检查时机与设置项
 
@@ -256,6 +257,7 @@ flutter build apk         # 构建 Android APK（release 需签名配置）
 - **手动检查**：首页 AppBar 更新图标进入「应用更新」页，点击「检查更新」。
 - 设置项（默认值）：`自动检查更新` 默认开；`仅 Wi-Fi 下载` 默认开；`更新源地址` 默认上述地址，仅接受 https，保存后写入应用支持目录 `update_settings.json`，「恢复默认」按钮重置。
 - 发现新版本弹窗展示：新版本号、大小、更新说明（截断至 300 字符，超出加 `…`，空说明显示「暂无更新说明」）、按钮「稍后」「下载更新」。
+- 设置页若在 `controller.initialize()` 完成前打开，会在加载完成后自动回填已保存的更新源地址（用户已手动编辑时不覆盖）。
 - 下载前若开启「仅 Wi-Fi 下载」且当前网络非 Wi-Fi：弹窗提示并允许「取消」或「继续下载」（继续使用移动网络）。
 - 下载过程：显示百分比与已下载/总字节、支持「取消」；下载/校验不阻塞 UI；完成后校验 SHA-256，一致才可安装；不一致删除文件并提示「更新包校验失败」，可手动重试；下载中断/网络错误提示失败并清理残留，可手动重试。
 - 下载目录：`getTemporaryDirectory()/update_apks/`（Android 对应 `cacheDir/update_apks`，与 `file_paths.xml` 一致）；APK 文件名含 versionCode、时间戳与序号：`xiaoyao-mobile-v<versionCode>-<versionName>-<timestampMs>-<seq>.apk`。
@@ -266,6 +268,7 @@ flutter build apk         # 构建 Android APK（release 需签名配置）
 1. 校验通过后调用 `installDownloaded()`：
    - 先 `canRequestPackageInstalls()`（Android 8.0+；更低版本返回 true）；未授权时返回 `needsPermission` 并弹「需要安装权限」引导弹窗，点「去设置」调用 `openInstallPermissionSettings()` 跳转 `Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES` + `package:<applicationId>`（失败回退应用详情页）。
    - 用户返回应用（`onAppResumed`）后自动重试：已授权则拉起安装器；仍未授权提示「尚未允许「安装未知应用」，请授权后再试」；权限弹窗点「取消」放弃待安装状态。
+   - 仅 `needsPermission`（未授权安装未知应用）会记录待安装路径以便回前台重试；其他原因导致 `launchInstaller` 失败不会保留待安装路径，后续回前台不会反复重试或重复弹失败提示。
 2. 拉起系统安装器：Dart 构造 `ApkInstallSpec`：
    - uri：`content://com.xiaoyao.xiaoyao_mobile.fileprovider/update_apks/<filename>`
    - authority：`com.xiaoyao.xiaoyao_mobile.fileprovider`（manifest `${applicationId}.fileprovider`）
@@ -313,9 +316,11 @@ git check-ignore -v mobile/android/key.properties mobile/android/upload-keystore
 ```bash
 cd mobile
 bash scripts/build_release_apk.sh 1.0.1 2 "修复若干问题，优化连接稳定性"
+# 仅本地调试（缺少 key.properties 时）：
+# bash scripts/build_release_apk.sh --allow-debug 1.0.1 2 "本地调试"
 ```
 
-   产物：`mobile/dist/xiaoyao-mobile-v1.0.1.apk` 与 `mobile/dist/latest.json`（`dist/` 已加入 `mobile/.gitignore`，不入库）；脚本会打印 SHA-256、大小以及下一步 `gh release create` 命令。
+   产物：`mobile/dist/xiaoyao-mobile-v1.0.1.apk` 与 `mobile/dist/latest.json`（`dist/` 已加入 `mobile/.gitignore`，不入库）；脚本会打印 SHA-256、大小以及下一步 `gh release create` 命令（`--notes` 用单引号安全转义 `$`、反引号、反斜杠与单引号；缺少 `key.properties` 时默认中止，不会生成 latest.json 或 Release 命令）。
 4. 主人确认后，在 `mobile/` 目录手动执行打印出的命令（示例）：
 
 ```bash
@@ -332,7 +337,7 @@ gh release create v1.0.1 dist/xiaoyao-mobile-v1.0.1.apk dist/latest.json \
 - 覆盖安装要求：同签名、同 applicationId、新 versionCode 严格更大；从 debug APK 迁移到正式签名需要卸载重装一次。
 - 首次安装/更新需用户在系统设置中允许「安装未知应用」（`REQUEST_INSTALL_PACKAGES` 权限与 `ACTION_MANAGE_UNKNOWN_APP_SOURCES` 授权引导）。
 - 仅 Android 支持应用内更新；iOS/Web/桌面端显示「当前平台不支持应用内更新」。
-- 不支持断点续传/后台下载/自动重试；下载失败需手动重试；下载期间需保持应用在前台。
+- 不支持断点续传/后台下载/自动重试；下载失败需手动重试；下载期间需保持应用在前台；下载器设有连接超时 15 秒与读取空闲超时 30 秒，服务端发一半数据后卡死会超时失败并清理 `.part`。
 - 更新源依赖 GitHub Releases 可达性；`releases/latest` 只指向非 prerelease 的最新 Release；清单/下载链接仅允许 https（GitHub Release 资产的 https 重定向可用）。
 - 不校验 APK 签名证书本身（由 Android 系统在安装时校验签名一致性与 versionCode）；`sha256` 来自 GitHub Release 的 `latest.json`，依赖仓库/Release 发布权限安全。
 - 原生 `MainActivity` 的安装器/权限跳转与 Android 真机 release 签名安装流程需在真机上验收；自动化测试覆盖 Dart 逻辑、Intent 参数构造与 UI 流程（原生 Kotlin 仅做静态/构建验证）。

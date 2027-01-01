@@ -114,12 +114,17 @@ class ApkDownloader implements UpdateApkDownloader {
     this.policy = UpdateUrlPolicy.strict,
     HttpClient Function()? httpClientFactory,
     this.connectTimeout = const Duration(seconds: 15),
+    this.readTimeout = const Duration(seconds: 30),
     this.maxRedirects = 5,
   }) : _httpClientFactory = httpClientFactory ?? HttpClient.new;
 
   final UpdateUrlPolicy policy;
   final HttpClient Function() _httpClientFactory;
   final Duration connectTimeout;
+
+  /// 读取空闲超时：等待响应头/重定向响应/响应流下一段数据的最大时间。
+  /// 建连成功但传输中途卡死时触发超时并清理 `.part` 临时文件。
+  final Duration readTimeout;
   final int maxRedirects;
 
   @override
@@ -170,7 +175,7 @@ class ApkDownloader implements UpdateApkDownloader {
         throw const UpdateCancelledException();
       }
       if (response.statusCode != HttpStatus.ok) {
-        await response.drain<void>();
+        await response.drain<void>().timeout(readTimeout);
         throw UpdateDownloadException('下载失败：服务器返回状态码 ${response.statusCode}');
       }
 
@@ -183,7 +188,9 @@ class ApkDownloader implements UpdateApkDownloader {
       sink = partFile.openWrite();
       var received = 0;
 
-      await for (final chunk in response) {
+      // 响应流空闲超时：服务端发送部分数据后卡住时，Stream.timeout 会抛出
+      // TimeoutException，由外层统一转换为 UpdateDownloadException 并清理临时文件。
+      await for (final chunk in response.timeout(readTimeout)) {
         if (cancelToken.isCancelled) {
           throw const UpdateCancelledException();
         }
@@ -280,11 +287,11 @@ class ApkDownloader implements UpdateApkDownloader {
         HttpHeaders.userAgentHeader,
         'xiaoyao-mobile-updater',
       );
-      final response = await request.close();
+      final response = await request.close().timeout(readTimeout);
       final status = response.statusCode;
       if (_isRedirect(status)) {
         final location = response.headers.value(HttpHeaders.locationHeader);
-        await response.drain<void>();
+        await response.drain<void>().timeout(readTimeout);
         if (location == null || location.trim().isEmpty) {
           throw const UpdateDownloadException('下载地址重定向缺少地址');
         }

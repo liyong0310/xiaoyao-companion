@@ -278,12 +278,17 @@ class AppUpdateController extends ChangeNotifier {
     _notify();
     try {
       final manifest = await httpClient.fetchManifest(_settings.manifestUrl);
-      await _recordCheckedAt();
       if (_disposed) return const UpdateCheckResult(UpdateCheckOutcome.skipped);
       if (manifest.isNewerThan(current.versionCode)) {
         _resetDownloadForNewPrompt();
         _availableUpdate = manifest;
         _promptManifest = manifest;
+        // 仅在成功拿到清单并完成版本比较后记录检查时间；失败/超时不记录，
+        // 避免短暂断网后 6 小时内回前台不再自动重试。
+        await _recordCheckedAt();
+        if (_disposed) {
+          return const UpdateCheckResult(UpdateCheckOutcome.skipped);
+        }
         _notify();
         return UpdateCheckResult(
           UpdateCheckOutcome.updateAvailable,
@@ -291,19 +296,20 @@ class AppUpdateController extends ChangeNotifier {
           message: manual ? '发现新版本 v${manifest.versionName}' : null,
         );
       }
+      await _recordCheckedAt();
+      if (_disposed) return const UpdateCheckResult(UpdateCheckOutcome.skipped);
       return UpdateCheckResult(
         UpdateCheckOutcome.upToDate,
         message: manual ? '已是最新版本（v${current.versionName}）' : null,
       );
     } on UpdateException catch (e) {
-      await _recordCheckedAt();
+      // 检查失败/超时不更新 lastCheckedAtMs，回到前台（或下次自动检查）会重试。
       if (_disposed) return const UpdateCheckResult(UpdateCheckOutcome.skipped);
       return UpdateCheckResult(
         UpdateCheckOutcome.failed,
         message: manual ? '检查更新失败：${e.message}' : null,
       );
     } catch (_) {
-      await _recordCheckedAt();
       if (_disposed) return const UpdateCheckResult(UpdateCheckOutcome.skipped);
       return UpdateCheckResult(
         UpdateCheckOutcome.failed,
@@ -538,6 +544,7 @@ class AppUpdateController extends ChangeNotifier {
     try {
       spec = buildApkInstallSpec(path);
     } on UpdatePlatformException {
+      _pendingInstallPath = null;
       return InstallOutcome.failed;
     }
     bool launched;
@@ -547,7 +554,9 @@ class AppUpdateController extends ChangeNotifier {
       launched = false;
     }
     if (!launched) {
-      _pendingInstallPath = path;
+      // 仅「未授权安装未知应用」才保留待安装路径以便回前台重试；
+      // 其他启动安装器失败不设置待安装路径，避免每次回前台反复重试/弹失败提示。
+      _pendingInstallPath = null;
       return InstallOutcome.failed;
     }
     _pendingInstallPath = null;

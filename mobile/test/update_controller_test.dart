@@ -197,6 +197,28 @@ void main() {
       await controller.onAppResumed();
       await _waitFor(() => fetcher.fetchCount == 2);
     });
+
+    test('检查失败/超时不更新 lastCheckedAtMs，回到前台会自动重试', () async {
+      final fetcher = FakeManifestFetcher(
+        error: const UpdateNetworkException('检查更新超时，请稍后重试'),
+      );
+      final controller = buildUpdateController(fetcher: fetcher);
+      addTearDown(controller.dispose);
+
+      await controller.onAppStarted();
+      await _waitFor(() => fetcher.fetchCount == 1 && !controller.isChecking);
+      expect(controller.settings.lastCheckedAtMs, isNull);
+
+      // 失败未记录检查时间，回前台应再次自动尝试（而不是等 6 小时）
+      await controller.onAppResumed();
+      await _waitFor(() => fetcher.fetchCount == 2 && !controller.isChecking);
+      expect(controller.settings.lastCheckedAtMs, isNull);
+
+      // 手动检查失败同样不更新
+      final manual = await controller.checkForUpdate(manual: true);
+      expect(manual.outcome, UpdateCheckOutcome.failed);
+      expect(controller.settings.lastCheckedAtMs, isNull);
+    });
   });
 
   group('设置持久化', () {
@@ -515,7 +537,7 @@ void main() {
       expect(controller.downloadedApkPath, isNull);
     });
 
-    test('拉起安装器失败：返回 failed 并保留待安装路径', () async {
+    test('拉起安装器非权限失败：返回 failed，不保留待安装路径且回前台不重试/不提示', () async {
       final platform = FakeAppUpdatePlatform(
         canInstall: true,
         launchResult: false,
@@ -523,7 +545,13 @@ void main() {
       final controller = await readyController(platform: platform);
       final outcome = await controller.installDownloaded();
       expect(outcome, InstallOutcome.failed);
-      expect(controller.pendingInstallPath, isNotNull);
+      expect(controller.pendingInstallPath, isNull);
+      expect(platform.launchAttempts, 1);
+      expect(controller.takeNotice(), isNull);
+
+      await controller.onAppResumed();
+      expect(platform.launchAttempts, 1);
+      expect(controller.takeNotice(), isNull);
     });
   });
 

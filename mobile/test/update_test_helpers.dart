@@ -60,6 +60,7 @@ class FakeAppUpdatePlatform implements AppUpdatePlatform {
 
   bool versionReadFails = false;
   int permissionSettingsOpenCount = 0;
+  int launchAttempts = 0;
   final List<ApkInstallSpec> launchedSpecs = <ApkInstallSpec>[];
 
   @override
@@ -87,6 +88,7 @@ class FakeAppUpdatePlatform implements AppUpdatePlatform {
 
   @override
   Future<bool> launchInstaller(ApkInstallSpec spec) async {
+    launchAttempts++;
     if (!launchResult) return false;
     launchedSpecs.add(spec);
     return true;
@@ -382,6 +384,10 @@ class FakeUpdateServer {
   Duration apkChunkDelay = Duration.zero;
   int apkChunkSize = 4096;
 
+  /// 发送到该字节数后挂起（不继续发送/不关闭响应），用于测试下载读取空闲超时。
+  int? apkHangAfterBytes;
+  Completer<void>? apkHangGate;
+
   int manifestRequestCount = 0;
   int apkRequestCount = 0;
   final List<String> requestedPaths = <String>[];
@@ -455,6 +461,12 @@ class FakeUpdateServer {
           await request.response.flush();
           if (apkChunkDelay > Duration.zero) {
             await Future<void>.delayed(apkChunkDelay);
+          }
+          final hangAfter = apkHangAfterBytes;
+          if (hangAfter != null && offset >= hangAfter) {
+            final gate = apkHangGate;
+            if (gate != null) await gate.future;
+            return;
           }
         }
         await request.response.close();

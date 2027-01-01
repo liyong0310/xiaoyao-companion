@@ -353,6 +353,42 @@ void main() {
       expect(baseDir.listSync(), isEmpty);
     });
 
+    test('响应流中途卡死触发读取空闲超时，失败并清理 .part 文件', () async {
+      final bytes = _sampleApkBytes(8192);
+      server.apkBytes = bytes;
+      server.apkChunkSize = 1024;
+      final gate = Completer<void>();
+      server.apkHangAfterBytes = 4096;
+      server.apkHangGate = gate;
+      addTearDown(() {
+        if (!gate.isCompleted) gate.complete();
+      });
+      final downloader = ApkDownloader(
+        policy: testLoopbackPolicy,
+        httpClientFactory: createRealHttpClient,
+        connectTimeout: const Duration(seconds: 3),
+        readTimeout: const Duration(milliseconds: 200),
+      );
+      await expectLater(
+        downloader.downloadAndVerify(
+          manifest: manifestFor(bytes),
+          directory: baseDir,
+          fileName: 'stalled.apk',
+          cancelToken: UpdateCancelToken(),
+          onProgress: (_, _) {},
+        ),
+        throwsA(
+          isA<UpdateDownloadException>().having(
+            (e) => e.message,
+            'message',
+            contains('超时'),
+          ),
+        ),
+      );
+      expect(baseDir.listSync(), isEmpty);
+      gate.complete();
+    });
+
     test('下载中取消会中止连接并清理残留文件', () async {
       final bytes = _sampleApkBytes(64 * 1024);
       server.apkBytes = bytes;

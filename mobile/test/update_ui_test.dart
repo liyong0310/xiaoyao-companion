@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -42,6 +43,19 @@ AppUpdateController _manualController({
     baseDirectoryProvider: () async => _uiBaseDirectory(),
     cleanupOnInitialize: false,
   );
+}
+
+class _DelayedUpdateSettingsStore implements UpdateSettingsStore {
+  final Completer<UpdateSettings?> completer = Completer<UpdateSettings?>();
+  int saveCount = 0;
+
+  @override
+  Future<UpdateSettings?> load() => completer.future;
+
+  @override
+  Future<void> save(UpdateSettings settings) async {
+    saveCount++;
+  }
 }
 
 Future<void> _openNewVersionDialog(WidgetTester tester) async {
@@ -454,5 +468,85 @@ void main() {
       find.byKey(const Key('manifest-url-field')),
     );
     expect(field.controller!.text, defaultUpdateManifestUrl);
+  });
+
+  testWidgets('页面在 initialize 完成前打开：完成后回填已保存的更新源地址', (tester) async {
+    final store = _DelayedUpdateSettingsStore();
+    final controller = buildUpdateController(
+      platform: FakeAppUpdatePlatform(),
+      fetcher: FakeManifestFetcher(),
+      downloader: FakeApkDownloader(chunks: 2, persistFiles: false),
+      settingsStore: store,
+      baseDirectoryProvider: () async => _uiBaseDirectory(),
+      cleanupOnInitialize: false,
+    );
+    await pumpXiaoyaoApp(
+      tester,
+      updateController: controller,
+      initializeUpdateController: false,
+    );
+    await _openUpdatePage(tester);
+
+    final fieldFinder = find.byKey(const Key('manifest-url-field'));
+    expect(
+      tester.widget<TextField>(fieldFinder).controller!.text,
+      defaultUpdateManifestUrl,
+    );
+
+    store.completer.complete(
+      const UpdateSettings(
+        autoCheck: false,
+        manifestUrl: 'https://saved.example.com/update/latest.json',
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(fieldFinder).controller!.text,
+      'https://saved.example.com/update/latest.json',
+    );
+    expect(
+      controller.settings.manifestUrl,
+      'https://saved.example.com/update/latest.json',
+    );
+  });
+
+  testWidgets('页面在 initialize 完成前用户已编辑地址：完成后不覆盖用户输入', (tester) async {
+    final store = _DelayedUpdateSettingsStore();
+    final controller = buildUpdateController(
+      platform: FakeAppUpdatePlatform(),
+      fetcher: FakeManifestFetcher(),
+      downloader: FakeApkDownloader(chunks: 2, persistFiles: false),
+      settingsStore: store,
+      baseDirectoryProvider: () async => _uiBaseDirectory(),
+      cleanupOnInitialize: false,
+    );
+    await pumpXiaoyaoApp(
+      tester,
+      updateController: controller,
+      initializeUpdateController: false,
+    );
+    await _openUpdatePage(tester);
+
+    const typedUrl = 'https://typed.example.com/latest.json';
+    await tester.enterText(
+      find.byKey(const Key('manifest-url-field')),
+      typedUrl,
+    );
+    await tester.pump();
+
+    store.completer.complete(
+      const UpdateSettings(
+        autoCheck: false,
+        manifestUrl: 'https://saved.example.com/update/latest.json',
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<TextField>(find.byKey(const Key('manifest-url-field')))
+          .controller!
+          .text,
+      typedUrl,
+    );
   });
 }
