@@ -12,6 +12,8 @@ import 'package:xiaoyao_mobile/services/http_remote_control_service.dart';
 import 'package:xiaoyao_mobile/services/remote_control_service.dart';
 import 'package:xiaoyao_mobile/state/app_controller.dart';
 
+import 'mjpeg_test_helpers.dart';
+
 typedef _FakeHandler = Future<void> Function(HttpRequest request, String body);
 
 class _RecordedRequest {
@@ -1021,15 +1023,10 @@ void main() {
       );
     });
 
-    test('2xx 时返回视频流信息并释放响应流（预留二期 MJPEG）', () async {
+    test('2xx MJPEG：收到首帧后返回视频流信息与帧流（契约 v1.2）', () async {
       final server = await _FakeJetsonServer.start((request, body) async {
-        request.response.statusCode = 200;
-        request.response.headers.contentType = ContentType(
-          'multipart',
-          'x-mixed-replace',
-          parameters: <String, String>{'boundary': 'frame'},
-        );
-        request.response.write('--frame\r\n');
+        setMjpegHeaders(request.response);
+        request.response.add(buildMjpegPart(testJpegRed));
         await request.response.flush();
       });
       addTearDown(server.close);
@@ -1040,6 +1037,13 @@ void main() {
       expect(info.protocol, 'MJPEG');
       expect(info.authToken, 'stream-token');
       expect(info.hasAuthToken, isTrue);
+      expect(info.frameStream, isNotNull);
+      final frames = <List<int>>[];
+      final done = Completer<void>();
+      info.frameStream!.listen(frames.add, onDone: done.complete);
+      await done.future.timeout(const Duration(seconds: 2));
+      expect(frames, hasLength(1));
+      expect(frames.single, testJpegRed);
     });
   });
 
