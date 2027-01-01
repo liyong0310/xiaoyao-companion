@@ -5,6 +5,9 @@ import '../state/app_controller.dart';
 import 'app_snackbar.dart';
 
 /// 远程控制面板：占位控制按钮，点击后显示加载/成功/失败反馈。
+///
+/// 「关闭 Jetson 终端」（契约 v1.3 远程关机指令 `shutdown_device`）作为独立危险操作
+/// 分组放在普通指令下方，点击后先弹出二次确认对话框，确认后才发送指令。
 class RemoteControlPanel extends StatelessWidget {
   const RemoteControlPanel({super.key, required this.controller});
 
@@ -15,7 +18,19 @@ class RemoteControlPanel extends StatelessWidget {
     RemoteCommand.stopConversation: Icons.stop_circle_outlined,
     RemoteCommand.playReminder: Icons.notifications_active_outlined,
     RemoteCommand.testAnnouncement: Icons.campaign_outlined,
+    RemoteCommand.shutdownDevice: Icons.power_settings_new_outlined,
   };
+
+  /// 普通控制指令（不含需要二次确认的危险操作）。
+  static const List<RemoteCommand> _normalCommands = [
+    RemoteCommand.wakeConversation,
+    RemoteCommand.stopConversation,
+    RemoteCommand.playReminder,
+    RemoteCommand.testAnnouncement,
+  ];
+
+  /// 关机成功后的统一提示（不暴露原始响应/URL/token）。
+  static const String shutdownSentMessage = '已发送关机指令，设备将在约 2 秒后离线';
 
   @override
   Widget build(BuildContext context) {
@@ -51,7 +66,7 @@ class RemoteControlPanel extends StatelessWidget {
               crossAxisSpacing: 8,
               childAspectRatio: 1.9,
               children: [
-                for (final command in RemoteCommand.values)
+                for (final command in _normalCommands)
                   _ControlButton(
                     command: command,
                     icon: _icons[command]!,
@@ -60,6 +75,35 @@ class RemoteControlPanel extends StatelessWidget {
                     onPressed: () => _run(context, command),
                   ),
               ],
+            ),
+            const SizedBox(height: 12),
+            Divider(height: 1, color: theme.colorScheme.outlineVariant),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Icon(
+                  Icons.warning_amber_rounded,
+                  size: 18,
+                  color: theme.colorScheme.error,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '危险操作：关闭设备主机后需人工重新上电，无法远程开机。',
+                    key: const Key('shutdown-warning-text'),
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: theme.colorScheme.error,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            _ShutdownButton(
+              isRunning: running == RemoteCommand.shutdownDevice,
+              enabled: running == null,
+              icon: _icons[RemoteCommand.shutdownDevice]!,
+              onPressed: () => _confirmShutdown(context),
             ),
             if (running != null) ...[
               const SizedBox(height: 12),
@@ -88,6 +132,7 @@ class RemoteControlPanel extends StatelessWidget {
   }
 
   Future<void> _run(BuildContext context, RemoteCommand command) async {
+    if (controller.runningCommand != null) return;
     Map<String, Object?>? params;
     if (command == RemoteCommand.playReminder) {
       final text = await _askReminderText(context);
@@ -103,6 +148,160 @@ class RemoteControlPanel extends StatelessWidget {
     return showDialog<String>(
       context: context,
       builder: (_) => const _ReminderTextDialog(),
+    );
+  }
+
+  /// 点击「关闭 Jetson 终端」：先弹二次确认；取消不做任何调用，确认才执行。
+  Future<void> _confirmShutdown(BuildContext context) async {
+    if (controller.runningCommand != null) return;
+    final result = await showDialog<CommandResult>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _ShutdownConfirmDialog(
+        onConfirm: () => controller.executeCommand(RemoteCommand.shutdownDevice),
+      ),
+    );
+    if (result == null || !context.mounted) return;
+    final message = result.success
+        ? shutdownSentMessage
+        : result.message;
+    showResultSnackBar(context, message, success: result.success);
+  }
+}
+
+/// 关闭 Jetson 终端的二次确认对话框。
+///
+/// 确认后立即进入发送中状态：确认按钮显示加载并禁用、取消按钮禁用、返回键被拦截，
+/// 防止连点重复发送；对话框在请求完成前被销毁时不会再操作 Navigator。
+class _ShutdownConfirmDialog extends StatefulWidget {
+  const _ShutdownConfirmDialog({required this.onConfirm});
+
+  final Future<CommandResult> Function() onConfirm;
+
+  @override
+  State<_ShutdownConfirmDialog> createState() => _ShutdownConfirmDialogState();
+}
+
+class _ShutdownConfirmDialogState extends State<_ShutdownConfirmDialog> {
+  bool _sending = false;
+
+  Future<void> _confirm() async {
+    if (_sending) return;
+    setState(() => _sending = true);
+    final result = await widget.onConfirm();
+    if (!mounted) return;
+    Navigator.of(context).pop(result);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
+    return PopScope(
+      canPop: !_sending,
+      child: AlertDialog(
+        key: const Key('shutdown-confirm-dialog'),
+        icon: Icon(Icons.power_settings_new, color: scheme.error),
+        title: const Text('确认关闭 Jetson 终端？'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text('将关闭 Jetson 机器人主机，关机后需人工重新上电，无法远程开机。确定关机？'),
+            const SizedBox(height: 8),
+            Text(
+              '确认后约 2 秒设备将离线，当前连接会断开。',
+              style: theme.textTheme.bodySmall,
+            ),
+          ],
+        ),
+        actions: [
+          TextButton(
+            key: const Key('shutdown-cancel'),
+            onPressed: _sending ? null : () => Navigator.of(context).pop(),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const Key('shutdown-confirm'),
+            style: FilledButton.styleFrom(
+              backgroundColor: scheme.error,
+              foregroundColor: scheme.onError,
+            ),
+            onPressed: _sending ? null : _confirm,
+            child: _sending
+                ? Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: scheme.onError,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      const Text('正在发送…'),
+                    ],
+                  )
+                : const Text('确认关机'),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _ShutdownButton extends StatelessWidget {
+  const _ShutdownButton({
+    required this.isRunning,
+    required this.enabled,
+    required this.icon,
+    required this.onPressed,
+  });
+
+  final bool isRunning;
+  final bool enabled;
+  final IconData icon;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return SizedBox(
+      width: double.infinity,
+      height: 48,
+      child: FilledButton(
+        key: const Key('command-shutdownDevice'),
+        onPressed: enabled && !isRunning ? onPressed : null,
+        style: FilledButton.styleFrom(
+          backgroundColor: scheme.error,
+          foregroundColor: scheme.onError,
+          disabledBackgroundColor: scheme.error.withValues(alpha: 0.38),
+          disabledForegroundColor: scheme.onError.withValues(alpha: 0.7),
+        ),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (isRunning)
+              SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: scheme.onError,
+                ),
+              )
+            else
+              Icon(icon, size: 20),
+            const SizedBox(width: 8),
+            Text(
+              isRunning ? '正在发送关机指令…' : RemoteCommand.shutdownDevice.label,
+              style: Theme.of(context).textTheme.labelLarge,
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

@@ -35,6 +35,7 @@ void main() {
       '停止对话',
       '播放提醒',
       '播报测试',
+      '关闭 Jetson 终端',
     ]) {
       expect(find.text(label), findsOneWidget);
     }
