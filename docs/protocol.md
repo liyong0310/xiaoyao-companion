@@ -1,8 +1,8 @@
-# 跨端通信协议 v1.2（Jetson ↔ 手机端）
+# 跨端通信协议 v1.3（Jetson ↔ 手机端）
 
 > 本文档定义陪伴机器人「小药」Jetson 端远程控制服务与手机端 App 之间的最小通信契约。
 > **契约先行，实现见 `companion/remote.py`**。
-> 当前文档版本：**v1.2**（新增二期摄像头 MJPEG 契约；v1.1 原有端点、字段、错误码、忙碌矩阵与鉴权保持不变）；API 基路径：`/api/v1`。
+> 当前文档版本：**v1.3**（新增 `shutdown_device` 远程关机命令与 `403 forbidden` 错误码；v1.2 及之前端点、字段、错误码、鉴权、忙碌矩阵与摄像头行为保持不变）；API 基路径：`/api/v1`。
 
 ## 1. 总体
 
@@ -55,6 +55,7 @@
 |---|---|---|
 | 401 | `unauthorized` | 缺少或错误的鉴权 token；响应带 `WWW-Authenticate: Bearer` |
 | 400 | `invalid_request` | 请求非法（`Content-Type` 非 `application/json`、缺少/非法 `Content-Length`、JSON 解析失败、`command` 缺失、`params` 非对象、参数校验失败等） |
+| 403 | `forbidden` | 能力未启用（如远程关机未开启 `XIAOYAO_ALLOW_REMOTE_SHUTDOWN`） |
 | 404 | `not_found` | 路径不存在 |
 | 405 | `method_not_allowed` | 请求方法不支持；响应带 `Allow` 头 |
 | 409 | `busy` | 当前状态不允许或队列已有在途命令 |
@@ -122,6 +123,7 @@
 | `uptimeSeconds` | number | 基于 monotonic 时钟的启动时长 |
 
 - 响应带 `Cache-Control: no-store`。
+- v1.3 不新增字段；`shutdown_device` 受理后的约 2 秒关机中窗口内，`/status` 仍可返回 `200` 且 `online` 为 `true`（属正常现象）；设备真正关机后轮询连接失败即视为离线。`/status` 仅做纯内存快照，不启动子进程。
 
 ### 4.3 `POST /api/v1/commands`
 
@@ -143,6 +145,7 @@
 | `stop_conversation` | 停止当前对话/播报并回到 `idle`：`chatting` 时取消监听/播放，目标延迟 ≤ 1 秒；静默退出不播报告别语；无对话/无播报时返回 200 幂等 |
 | `play_reminder` | `params.text` 必填，trim 后 1~200 字符（空白或超限返回 400）；`params.reminderId` 可选，字符串且 ≤ 64 字符（透传/日志）；`--no-voice` 或无可用 speaker 时返回 503 `unavailable` |
 | `test_announcement` | 播放固定测试话术，忽略未知参数；无可用 speaker 时返回 503 `unavailable` |
+| `shutdown_device` | 关闭 Jetson 主机（poweroff）。无参数（`params` 省略或 `{}`，非空 `params` 返回 400 `invalid_request`）；需服务端启用 `XIAOYAO_ALLOW_REMOTE_SHUTDOWN=1`，未启用返回 403 `forbidden`「远程关机未启用」；任何 mode 均允许（200）；先停止当前对话/播报，先响应 200 再延迟 2 秒执行关机。详见 4.3.1 节 |
 
 #### 200 响应语义
 
@@ -152,7 +155,7 @@
 {"success": true, "message": "已开始"}
 ```
 
-- **`200` 表示「已受理」**：即命令已被服务端接受（需要执行的命令已入队，`stop_conversation` 为已请求停止），**不代表播报/对话已经完成**。
+- **`200` 表示「已受理」**：即命令已被服务端接受（需要执行的命令已入队，`stop_conversation` 为已请求停止，`shutdown_device` 为已受理并已调度关机），**不代表播报/对话或关机已经完成**。
 - 设备状态以后续 `GET /api/v1/status` 为准；由于状态轮询间隔约 5 秒，指令后短时间内 `/status` 可能仍显示旧的 `mode`，属于正常现象。
 - 手机端单条指令超时 5 秒只约束 **HTTP 受理** 的等待时间，与播报/对话时长无关。
 - 失败：使用第 3 节统一错误体。
@@ -164,23 +167,63 @@
 
 #### 忙碌矩阵
 
-| 当前 mode | `wake_conversation` | `stop_conversation` | `play_reminder` | `test_announcement` |
-|---|---|---|---|---|
-| `idle`（`--wake` 待机） | 入队触发对话，200 | 200 幂等 | 入队播放，200 | 入队播放，200 |
-| `listening`（`--mic`） | 200 幂等（已在监听） | 200 幂等 | 409 `busy` | 409 `busy` |
-| `chatting` | 200 幂等（不重置会话） | 请求停止，200 | 409 `busy` | 409 `busy` |
-| `reminder`（播报中） | 409 `busy`（先 stop 再唤醒） | 停止当前播报，200 | 409 `busy` | 409 `busy` |
+| 当前 mode | `wake_conversation` | `stop_conversation` | `play_reminder` | `test_announcement` | `shutdown_device` |
+|---|---|---|---|---|---|
+| `idle`（`--wake` 待机） | 入队触发对话，200 | 200 幂等 | 入队播放，200 | 入队播放，200 | 延迟关机，200 |
+| `listening`（`--mic`） | 200 幂等（已在监听） | 200 幂等 | 409 `busy` | 409 `busy` | 延迟关机，200 |
+| `chatting` | 200 幂等（不重置会话） | 请求停止，200 | 409 `busy` | 409 `busy` | 先停止对话，延迟关机，200 |
+| `reminder`（播报中） | 409 `busy`（先 stop 再唤醒） | 停止当前播报，200 | 409 `busy` | 409 `busy` | 先停止播报，延迟关机，200 |
+
+- **关机中窗口规则**：`shutdown_device` 受理后，从 200 响应发出到 2 秒延迟结束（或执行返回失败）为止，处于关机中窗口；窗口内到达的**任何**命令（含再次 `shutdown_device`、`stop_conversation` 等）一律返回 `409 busy`，`error.message` 为「设备正在关机」。执行失败后窗口结束，服务恢复可服务状态。详见 4.3.1 节。
 
 #### 命令队列与 `stop_conversation` 旁路
 
 - 命令队列容量为 `maxsize=1`：当队列中存在尚未被消费的在途命令时，新的**入队类命令**（`wake_conversation`、`play_reminder`、`test_announcement`）返回 `409 busy`。
 - **`stop_conversation` 不走命令队列**：它通过独立的 `stop_event` 旁路直接通知主循环停止，不占用队列槽位，也不受 `maxsize=1` 限制。因此在 `chatting` / `reminder` 模式下即使队列已有在途命令，`stop_conversation` 仍按忙碌矩阵返回 200。
 - 上述矩阵同时决定各 mode 的允许/拒绝结果；即使队列空闲，`listening`、`chatting`、`reminder` 下的 `play_reminder` / `test_announcement` 等仍按矩阵返回 `409 busy`。
+- **`shutdown_device` 同样不走命令队列**：它通过独立的关机状态位 + 定时调度旁路执行，不占用队列槽位，也不受 `maxsize=1` 限制；任何 mode 下均允许（200）。关机中窗口内所有命令（含 `stop_conversation`）均优先返回 `409 busy`「设备正在关机」，覆盖上述矩阵与旁路规则；窗口结束（执行失败恢复服务）后各命令恢复按原矩阵/旁路规则处理。
 
 #### `--mic`（`listening`）模式限制
 
 - **一期 `--mic` 模式不支持提醒/测试播报**：`play_reminder` 与 `test_announcement` 在 `listening` 模式下一律返回 `409 busy`（见忙碌矩阵）。
 - 这是已确认的一期行为，不会在后续以修改矩阵的方式放开；后续是否支持（例如打断监听、播报后恢复监听）留待后续版本另行确定。
+
+#### 4.3.1 `shutdown_device` 远程关机
+
+**请求与开关**
+
+- 请求体：`{"command":"shutdown_device"}`，无参数；`params` 省略或 `{}` 均合法，传入非空 `params` 返回 `400 invalid_request`。
+- 开关：环境变量 `XIAOYAO_ALLOW_REMOTE_SHUTDOWN`，默认未设置或值不为 `1` 即关闭。关闭时返回 `403 forbidden`，统一错误体：
+
+```json
+{"success":false,"message":"远程关机未启用","error":{"code":"forbidden","message":"远程关机未启用"}}
+```
+
+- 能力开关判断优先于模式/忙碌判断：未启用时即使在对话/播报中也返回 `403`（而非 `200`/`409`）。
+
+**语义**
+
+- 关闭 Jetson 主机（poweroff）；任何 mode（`idle` / `listening` / `chatting` / `reminder`）均允许，返回 `200`。
+- 受理流程：先走 `stop_conversation` 旁路停止当前对话/播报（如有），设置关机中标记 → **先写出并 flush 200 响应** `{"success":true,"message":"设备将在 2 秒后关机"}` → 延迟固定 **2 秒**（实现常量，非环境变量）后执行关机命令。
+- **关机中窗口**：从 200 响应发出到 2 秒延迟结束（或执行返回失败）期间，到达的任何命令（含再次 `shutdown_device`、`stop_conversation`、`wake_conversation`、`play_reminder`、`test_announcement`）一律返回 `409 busy`，`error.message` 为「设备正在关机」。
+- 不自动重试；`/status` 不新增字段（字段与 v1.2 一致）；关机流程中服务不进入 `503 unavailable` 状态。
+- **200 语义**：表示已受理并已调度关机，**不代表已执行完成**。
+  - 执行失败（命令非 0 退出 / 命令不存在 / 超时）：服务端记录日志（含退出码/stderr 摘要，不含 token），清除关机中标记并恢复可服务状态，设备保持在线（App 轮询会看到仍在线）。
+  - 执行成功：主机随后关机、连接断开，设备离线属预期；**无远程开机**，需人工重新上电。
+
+**执行机制**
+
+环境变量 `XIAOYAO_SHUTDOWN_METHOD`（可选，默认 `auto`），取值：
+
+| 取值 | 执行命令 | 说明 |
+|---|---|---|
+| `polkit` | `systemctl --user --no-ask-password poweroff` | 用户级 systemd / logind 途径（免 sudo 配置）；仅当进程属本地活动会话且 polkit 允许时有效 |
+| `sudo_systemctl` | `sudo -n /usr/bin/systemctl poweroff` | 需要 sudoers drop-in `/etc/sudoers.d/99-xiaoyao-poweroff` 中单条 NOPASSWD 规则（如 `liyong ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff`）；绝对路径以板端 `readlink -f "$(command -v systemctl)"` 为准；最小权限 |
+| `sudo_shutdown` | `sudo -n /usr/sbin/shutdown -h now` | 备选 sudoers 方案，仅放行单条 `shutdown -h now` 命令；路径以板端 `readlink -f` 为准 |
+| `auto`（默认） | 自动选择 | 检测到用户级 systemd 会话可用（`XDG_SESSION_ID` 非空且 `/run/user/<uid>/bus` 存在）时优先 `polkit`，否则使用 `sudo_systemctl`；日志打印所选方法 |
+
+- 非法 `XIAOYAO_SHUTDOWN_METHOD` 值告警并回落 `auto`。
+- 执行使用绝对路径参数列表，不进行 shell 拼接，不硬编码密码，并设置超时（失败时按上述规则记录日志并恢复服务）。
 
 ### 4.4 摄像头（二期：MJPEG 流式查看）
 
@@ -326,8 +369,14 @@ Content-Length: N\r\n
 | `XIAOYAO_CAMERA_HEIGHT` | 否 | `480` | 采集高度，范围 120~1080 且为偶数；非法值告警并回落默认值 |
 | `XIAOYAO_CAMERA_FPS` | 否 | `10` | 采集帧率，范围 1~15；非法值告警并回落默认值 |
 | `XIAOYAO_CAMERA_BACKEND` | 否 | `auto` | 采集后端：`auto` / `gstreamer` / `v4l2ctl` / `ffmpeg`；`auto` 按 `gstreamer` → `v4l2ctl` → `ffmpeg` 顺序自动探测，也可显式指定用于排障；非法值告警并回落 `auto` |
+| `XIAOYAO_ALLOW_REMOTE_SHUTDOWN` | 否 | 空（关闭） | 仅值为 `1` 时启用远程关机命令 `shutdown_device`；未启用时该命令返回 403 `forbidden`「远程关机未启用」 |
+| `XIAOYAO_SHUTDOWN_METHOD` | 否 | `auto` | 远程关机执行方式：`auto` / `polkit` / `sudo_systemctl` / `sudo_shutdown`，见 4.3.1 节；非法值告警并回落 `auto` |
 
 ## 6. 安全提示
 
 - 本协议基于明文 HTTP，**仅限可信局域网内使用**；不要在公网暴露远程服务端口。
 - 请使用足够随机的长 token（建议 ≥ 16 字符），并避免在 URL、日志、错误消息中出现 token。
+- **远程关机风险**：token 泄露可被他人反复触发 `shutdown_device` 导致设备被关闭（拒绝服务）。远程关机默认关闭（仅 `XIAOYAO_ALLOW_REMOTE_SHUTDOWN=1` 时启用），请保持仅局域网访问并妥善保管 token。
+- **最小权限**：采用 sudoers 方案时，仅放行单条关机命令（`/etc/sudoers.d/99-xiaoyao-poweroff`，权限 `0440` root:root，如 `liyong ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff`），不要放行通配符、shell 或整个 `systemctl`。
+- **无远程开机**：远程关机成功后设备离线属预期，无法远程开机，需人工重新上电；上电后小药是否自动启动取决于部署配置。
+- **防误触与不重试**：手机端关机按钮须有二次确认（提示关机后需人工重新上电）；服务端与客户端均不自动重试关机命令，关机中窗口内重复请求返回 `409 busy`。
