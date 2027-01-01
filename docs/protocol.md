@@ -1,8 +1,8 @@
-# 跨端通信协议 v1.1（Jetson ↔ 手机端）
+# 跨端通信协议 v1.2（Jetson ↔ 手机端）
 
 > 本文档定义陪伴机器人「小药」Jetson 端远程控制服务与手机端 App 之间的最小通信契约。
 > **契约先行，实现见 `companion/remote.py`**。
-> 当前文档版本：**v1.1**（吸收 PR #5 审核意见的澄清修订，不改变已确认的忙碌矩阵）；API 基路径：`/api/v1`。
+> 当前文档版本：**v1.2**（新增二期摄像头 MJPEG 契约；v1.1 原有端点、字段、错误码、忙碌矩阵与鉴权保持不变）；API 基路径：`/api/v1`。
 
 ## 1. 总体
 
@@ -115,7 +115,7 @@
 | `online` | boolean | 服务进程存活且处于运行态即为 `true` |
 | `mode` | string | 当前模式，枚举：`idle`（`--wake` 待机）、`listening`（`--mic` 常驻监听）、`chatting`（对话中，含等待用户说话）、`reminder`（`play_reminder` / `test_announcement` 播报期间，播报结束后回落到播放前状态） |
 | `microphoneReady` | boolean | 麦克风识别能力是否可用 |
-| `cameraReady` | boolean | 一期固定为 `false` |
+| `cameraReady` | boolean | 摄像头能力是否就绪：已配置 `XIAOYAO_CAMERA_DEVICE`、设备节点存在且当前进程可读写、启动时已探测到可用采集后端；与当前是否有人观看流无关。未配置设备时固定为 `false`（一期行为）。详见 4.4.3 节 |
 | `speakerReady` | boolean | 语音播报能力是否可用 |
 | `firmwareVersion` | string | 固件/服务版本，一期与 `/health` 的 `version` 同源 |
 | `updatedAt` | string | 请求时刻的 UTC 时间（ISO-8601） |
@@ -182,12 +182,123 @@
 - **一期 `--mic` 模式不支持提醒/测试播报**：`play_reminder` 与 `test_announcement` 在 `listening` 模式下一律返回 `409 busy`（见忙碌矩阵）。
 - 这是已确认的一期行为，不会在后续以修改矩阵的方式放开；后续是否支持（例如打断监听、播报后恢复监听）留待后续版本另行确定。
 
-### 4.4 摄像头
+### 4.4 摄像头（二期：MJPEG 流式查看）
 
-#### 一期：无摄像头模式
+摄像头为**可选能力**：未配置 `XIAOYAO_CAMERA_DEVICE` 时保持一期无摄像头模式（见 4.4.6 节）；配置后通过 `GET /api/v1/camera/stream` 以 MJPEG 流实时查看。
 
-- `/status` 中 `cameraReady=false`。
-- `GET /api/v1/camera/stream`（需 Bearer）直接返回 `503` JSON，不挂空流：
+#### 4.4.1 开启条件与配置
+
+服务端按以下环境变量加载摄像头配置（详见第 5 节）：
+
+| 环境变量 | 默认值 | 取值与说明 |
+|---|---|---|
+| `XIAOYAO_CAMERA_DEVICE` | 空（不启用摄像头，保持一期行为） | 采集设备节点，建议 `/dev/video0`（以板端实际设备为准） |
+| `XIAOYAO_CAMERA_WIDTH` | `640` | 采集宽度，范围 160~1920 且须为偶数 |
+| `XIAOYAO_CAMERA_HEIGHT` | `480` | 采集高度，范围 120~1080 且须为偶数 |
+| `XIAOYAO_CAMERA_FPS` | `10` | 帧率，范围 1~15 |
+| `XIAOYAO_CAMERA_BACKEND` | `auto` | 采集后端：`auto` / `gstreamer` / `v4l2ctl` / `ffmpeg` |
+
+- 以上数值/枚举类配置遇到非法值时**告警并回落到默认值**，不阻止服务启动。
+- 后端探测顺序：`auto` 按 `gstreamer` → `v4l2ctl` → `ffmpeg` 依次自动探测系统可用工具；也可显式指定 `gstreamer` / `v4l2ctl` / `ffmpeg` 用于排障。三个后端均不可用时视为采集后端不可用（`cameraReady=false`，`/camera/stream` 返回 503）。
+- 开启摄像头需同时满足：已配置设备节点、节点存在且当前进程可读写、启动时探测到可用后端。
+
+#### 4.4.2 `GET /api/v1/camera/stream`（需 Bearer）
+
+**鉴权与路由**
+
+- 与其他接口一致：**先鉴权再路由**；token 仅从 `Authorization: Bearer <token>` 请求头读取，**禁止通过查询参数传递 token**；流式接口同样不记录 token。
+- 请求方法仅支持 `GET`，其余方法按 3.1 节返回 `405 method_not_allowed`。
+
+**单客户端策略**
+
+- 同一时刻只允许一个客户端观看：
+  - 已有客户端在观看时，第二个连接立即返回 `409 busy` JSON（`message` 例：「摄像头正被占用」）；
+  - 抢占失败时**不启动采集子进程**（服务器级锁原子抢占）。
+- 不共享、不复用、不做多客户端分发；如未来需要多人同时观看，另行在后续版本评估。
+
+**握手阶段（发送 200 响应头之前）**
+
+1. 抢占单客户端锁并启动采集，**先等待首帧完整 JPEG**（超时 **8 秒**，包含子进程启动与 UVC 启动流时间）后再发送 200 响应头。
+2. 若首帧失败，此时尚未发送 200，仍返回统一 JSON 错误体（见下方错误表），手机端可正确显示「摄像头不可用」而非收到空流。
+
+握手阶段错误（均为第 3 节统一 JSON 错误体）：
+
+| HTTP 状态码 | `error.code` | `message` 示例 | 触发场景 |
+|---|---|---|---|
+| 401 | `unauthorized` | — | 缺少或错误 token（沿用现有，响应带 `WWW-Authenticate: Bearer`） |
+| 409 | `busy` | 摄像头正被占用 | 已有客户端正在观看；不启动采集子进程 |
+| 503 | `unavailable` | 摄像头未接入 | 未配置 `XIAOYAO_CAMERA_DEVICE`（一期行为）、设备节点不存在或采集后端不可用 |
+| 503 | `unavailable` | 无权限访问摄像头 | 设备节点存在但当前进程不可读写 |
+| 503 | `unavailable` | 摄像头采集失败 | 等待首帧超时（8 秒）或采集进程提前退出 |
+
+**成功响应（握手成功后）**
+
+```http
+HTTP/1.0 200 OK
+Content-Type: multipart/x-mixed-replace; boundary=frame
+Cache-Control: no-store
+Connection: close
+```
+
+- 响应行固定为 `HTTP/1.0 200 OK`；**不设置 `Content-Length`、不使用 chunked**，以连接关闭结束流。
+- 响应体每帧严格为：
+
+```
+--frame\r\n
+Content-Type: image/jpeg\r\n
+Content-Length: N\r\n
+\r\n
+<N 字节 JPEG 数据>\r\n
+```
+
+  - 即每帧字节序列为 `--frame\r\nContent-Type: image/jpeg\r\nContent-Length: N\r\n\r\n<jpeg 字节>\r\n`（`\r\n` 为 CRLF）。
+  - 每帧为完整 JPEG（以 SOI `FF D8` 开头、EOI `FF D9` 结尾），`N` 为该 JPEG 字节数。
+  - 单帧大小上限 **4MB**，超限视为采集异常并终止采集。
+  - 帧间由下一个 `--frame` 分隔，最后一帧结束于 `\r\n`。
+
+**流开始后出错**
+
+- 200 响应头发出后无法再更改状态码：采集进程退出、设备拔出、写超时等错误 → **直接关闭连接**。
+- 手机端读到 EOF 视为「已断开」，可提示用户重连。
+
+**断连检测与资源释放**
+
+- 每帧 `write` + `flush`，写操作超时 **5 秒**。
+- 捕获 `BrokenPipeError` / `ConnectionResetError` / `TimeoutError` / `OSError` 即判定客户端断开，立即终止采集子进程（关闭 stdout → `terminate` → 1.5 秒后 `kill`）释放摄像头设备。
+- 释放逻辑在 `finally` 中保证可重复调用（幂等）。
+
+**服务关闭**
+
+- 关闭顺序：`camera.shutdown()`（终止活跃采集）→ `server.shutdown()` → `server_close()`；服务退出后不得残留采集子进程，设备节点须被释放。
+
+**手机端约定**
+
+- `streamPath` 默认值为 `/api/v1/camera/stream`（本地配置留空时使用该默认值）。
+- `connectCamera` 遇到 503 → 显示「摄像头不可用」（使用 `error.message`）；遇到 409 → 显示「摄像头正被占用」；401 → 令牌错误；读到 EOF/网络断开 → 已断开并可重试。
+- `connectCamera` 的超时只用于连接与首帧等待，不套用于整条流；退出页面/切换配置/释放时关闭连接。
+
+#### 4.4.3 `/status` 的 `cameraReady` 语义
+
+- `cameraReady` 表示**能力就绪**：已配置 `XIAOYAO_CAMERA_DEVICE`、设备节点存在且当前进程可读写、启动时已探测到可用采集后端。**与当前是否有人观看流无关**。
+- 判定只做 `os.path.exists` / `os.access` 检查，并使用启动时缓存的工具探测结果；**不启动子进程、不打开设备节点**（不触发 V4L2 探测、不占用设备），满足「`/status` 纯内存快照」约束。
+- 边界：未配置 `XIAOYAO_CAMERA_DEVICE` → `false`（与一期一致）；设备拔出或权限不足 → `false`；设备存在但被其他进程占用时仍可能为 `true`（仅状态指示，真正冲突在 `/camera/stream` 以 503/409 体现）。
+- 采集期间 `mode` 保持不变（`idle`/`listening`/`chatting`/`reminder` 照旧），采集不进入状态机，不影响忙碌矩阵。
+- `/status` 轮询及其他 JSON 接口**绝不触发采集**或启动子进程。
+
+#### 4.4.4 隐私
+
+- 仅在有已鉴权客户端连接观看时才启动采集；无客户端时**不采集、不预录**。
+- 不保存截图/录像，**不落盘**。
+- 日志不打印 token、不打印帧内容；记录开始/结束（客户端 IP、持续时长、帧数可选）。
+
+#### 4.4.5 对主循环与并发的影响
+
+- 采集在独立子进程 + 流连接处理线程中进行，不阻塞主循环（`--wake` 唤醒等待 / `--mic` 监听）与命令队列消费。
+- 流连接占用 1 个并发槽位（并发上限 32）；流为长连接，**不适用**整体 10 秒 handler 超时，但写操作超时（5 秒）用于检测死连接。
+
+#### 4.4.6 兼容一期
+
+- 未配置 `XIAOYAO_CAMERA_DEVICE`，或设备不存在/不可读写/采集后端不可用时：`/status` 中 `cameraReady=false`，`GET /api/v1/camera/stream` 返回 `503 unavailable`「摄像头未接入」，不挂空流——与一期行为完全一致：
 
 ```json
 {
@@ -200,13 +311,8 @@
 }
 ```
 
-- 手机端 `connectCamera` 遇到 503 → 显示「摄像头不可用」；`streamPath` 默认值为 `/api/v1/camera/stream`（本地配置留空时使用该默认值）。
-
-#### 二期：MJPEG 计划（待硬件实测后确定）
-
-- 预留环境变量 `XIAOYAO_CAMERA_DEVICE` 供二期使用。
-- 计划采用 MJPEG 流：`multipart/x-mixed-replace; boundary=frame`，单客户端，第二个连接返回 `409 busy`，分辨率 640×480，帧率 5~10fps。
-- 依赖（如 `v4l2-ctl` / `ffmpeg` / `opencv` 等）待硬件实测确认后再定，确认前不写入 `requirements.txt`。
+- 手机端 `connectCamera` 遇到 503 → 显示「摄像头不可用」；`streamPath` 默认值为 `/api/v1/camera/stream`。
+- API 基路径仍为 `/api/v1`，既有字段、错误码与既有接口行为不变。
 
 ## 5. 环境变量
 
@@ -215,7 +321,11 @@
 | `XIAOYAO_REMOTE_TOKEN` | 是 | 无 | 远程服务 Bearer token；未配置（为空或纯空白）时远程服务不启动；不写入仓库或文档 |
 | `XIAOYAO_REMOTE_PORT` | 否 | `8080` | 远程服务监听端口 |
 | `XIAOYAO_REMOTE_HOST` | 否 | `0.0.0.0` | 远程服务监听地址 |
-| `XIAOYAO_CAMERA_DEVICE` | 否 | 无 | 二期摄像头设备预留（一期不使用） |
+| `XIAOYAO_CAMERA_DEVICE` | 否 | 空（不启用摄像头，保持一期行为） | 摄像头设备节点，设置后开启二期 MJPEG 摄像头模式；建议 `/dev/video0`（以板端实际设备为准） |
+| `XIAOYAO_CAMERA_WIDTH` | 否 | `640` | 采集宽度，范围 160~1920 且为偶数；非法值告警并回落默认值 |
+| `XIAOYAO_CAMERA_HEIGHT` | 否 | `480` | 采集高度，范围 120~1080 且为偶数；非法值告警并回落默认值 |
+| `XIAOYAO_CAMERA_FPS` | 否 | `10` | 采集帧率，范围 1~15；非法值告警并回落默认值 |
+| `XIAOYAO_CAMERA_BACKEND` | 否 | `auto` | 采集后端：`auto` / `gstreamer` / `v4l2ctl` / `ffmpeg`；`auto` 按 `gstreamer` → `v4l2ctl` → `ffmpeg` 顺序自动探测，也可显式指定用于排障；非法值告警并回落 `auto` |
 
 ## 6. 安全提示
 
