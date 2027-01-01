@@ -27,10 +27,15 @@ abstract class RemoteControlService {
   /// 预留：真实服务的设备状态推送流（Mock 为空流）。
   Stream<DeviceStatus> get deviceStatusStream;
 
-  /// 建立摄像头视频流连接（返回地址与鉴权参数占位，不负责真正播放）。
+  /// 建立摄像头视频流连接。
+  ///
+  /// 真实 HTTP 服务（契约 v1.2）：在超时内等待 200 与首帧 JPEG 后返回
+  /// [CameraStreamInfo]，并通过其 `frameStream` 持续推送后续完整 JPEG 帧；
+  /// 握手失败抛出带 `code` 的 [RemoteServiceException]（`unavailable` / `busy` /
+  /// `unauthorized` 等）。Mock 服务返回占位信息（`frameStream == null`）。
   Future<CameraStreamInfo> connectCamera();
 
-  /// 释放摄像头视频流连接（Mock 为空操作）。
+  /// 释放摄像头视频流连接（关闭流请求与底层连接；Mock 为空操作）。
   Future<void> disconnectCamera();
 
   void dispose();

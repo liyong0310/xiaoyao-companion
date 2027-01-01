@@ -9,6 +9,7 @@ import '../domain/connection_status.dart';
 import '../domain/device_status.dart';
 import '../domain/jetson_config.dart';
 import '../domain/remote_command.dart';
+import 'mjpeg_stream_parser.dart';
 import 'remote_control_service.dart';
 
 /// [RemoteControlService] 的真实 HTTP 实现（接口契约 v1.0，基路径 `/api/v1`）。
@@ -19,8 +20,13 @@ import 'remote_control_service.dart';
 ///   不进入 URL、查询参数、日志或错误消息；
 /// - 4xx/5xx 优先使用服务端 `error.message`；连接失败、超时与格式异常统一映射为通用脱敏提示；
 /// - 单条指令与状态查询默认 5 秒超时，健康检查默认 3 秒超时；不自动重试；
-/// - 一期无摄像头模式：`connectCamera` 收到 503 抛出 `code == 'unavailable'` 的
-///   [RemoteServiceException]（页面据此展示「摄像头不可用」）；
+/// - 摄像头（契约 v1.2）：`connectCamera` 用 `dart:io` 发起 `GET /api/v1/camera/stream`
+///   （Bearer 仅请求头），在 [cameraTimeout] 内等待 200 响应与首帧 JPEG（等待期间不套整条流
+///   超时），返回带 `frameStream` 的 [CameraStreamInfo]；之后按 boundary 增量解析每帧完整 JPEG
+///   并推给页面。`disconnectCamera`/`dispose` 会关闭流请求与响应连接；
+///   - 503 → `code == 'unavailable'`（页面显示「摄像头不可用」）；
+///   - 409 → `code == 'busy'`（页面显示「摄像头正被占用」）；
+///   - 401 → `code == 'unauthorized'`（页面显示「令牌错误」）；
 /// - 状态流由轮询驱动：约每 [pollInterval]（默认 5 秒）拉取一次 `/api/v1/status`，
 ///   [dispose]（含切换配置时 `AppController` 释放旧服务）会停止轮询并关闭 HTTP 客户端；
 ///   支持 [PollingControl] 暂停/恢复轮询（应用前后台切换时由 `AppController` 调用）。
@@ -53,6 +59,8 @@ class HttpRemoteControlService implements RemoteControlService, PollingControl {
 
   static const String _unavailableCameraCode = 'unavailable';
   static const String _unauthorizedCode = 'unauthorized';
+  static const String _busyCode = 'busy';
+  static const String _cancelledCode = 'cancelled';
   static const String _invalidRequestCode = 'invalid_request';
   static const int _maxResponseBytes = 256 * 1024;
   static const int _maxErrorMessageRunes = 200;
@@ -63,6 +71,9 @@ class HttpRemoteControlService implements RemoteControlService, PollingControl {
   static const String _genericMessage = '与设备通信失败，请稍后重试';
   static const String _tooLargeMessage = '设备返回的数据过大，无法处理';
   static const String _disposedMessage = '服务已关闭，请重新连接';
+  static const String _cameraCancelledMessage = '摄像头连接已取消';
+  static const String _cameraBusyMessage = '摄像头正被占用';
+  static const String _cameraUnauthorizedMessage = '访问令牌错误，请检查访问令牌配置';
   static const String _unauthorizedHealthMessage = '设备在线，但访问令牌错误，请检查访问令牌配置';
 
   final JetsonConfig config;
@@ -82,6 +93,13 @@ class HttpRemoteControlService implements RemoteControlService, PollingControl {
   bool _pollInFlight = false;
   bool _pollingPaused = false;
   bool _disposed = false;
+
+  // 摄像头 MJPEG 长连接状态（仅真实 HTTP 服务使用；Mock 不经过这里）。
+  int _cameraGeneration = 0;
+  HttpClientRequest? _cameraRequest;
+  StreamSubscription<List<int>>? _cameraSub;
+  StreamController<Uint8List>? _cameraController;
+  Completer<Uint8List>? _cameraFirstFrame;
 
   String get _trimmedToken => (config.authToken ?? '').trim();
 
@@ -190,25 +208,259 @@ class HttpRemoteControlService implements RemoteControlService, PollingControl {
 
   @override
   Future<CameraStreamInfo> connectCamera() async {
+    if (_disposed) {
+      throw const RemoteServiceException(_disposedMessage);
+    }
+    // 同一时间只保留一条摄像头流：先关闭旧流与旧请求。
+    await disconnectCamera();
+    final generation = ++_cameraGeneration;
     final path = _resolveStreamPath();
-    final exchange = await _startRequest(
-      'GET',
-      path,
-      timeout: cameraTimeout,
-    );
-    final statusCode = exchange.response.statusCode;
-    if (_isSuccess(statusCode)) {
-      // 一期服务端只会返回 503；若二期返回 2xx 视频流，这里不读取 MJPEG 内容，
-      // 只记录连接信息并立即释放响应流（实际播放器留待二期接入）。
-      await _discard(exchange);
-      final token = _trimmedToken;
-      return CameraStreamInfo(
-        endpoint: _buildUri(path),
-        protocol: 'MJPEG',
-        authToken: token.isEmpty ? null : token,
+    final _HttpExchange exchange;
+    try {
+      exchange = await _startRequest(
+        'GET',
+        path,
+        timeout: cameraTimeout,
+        accept: 'multipart/x-mixed-replace, */*',
+      );
+    } on RemoteServiceException {
+      if (generation != _cameraGeneration || _disposed) {
+        throw const RemoteServiceException(
+          _cameraCancelledMessage,
+          code: _cancelledCode,
+        );
+      }
+      rethrow;
+    }
+    if (generation != _cameraGeneration || _disposed) {
+      _safeAbort(exchange.request);
+      throw const RemoteServiceException(
+        _cameraCancelledMessage,
+        code: _cancelledCode,
       );
     }
-    final body = await _readBody(exchange);
+    final statusCode = exchange.response.statusCode;
+    if (!_isSuccess(statusCode)) {
+      // 握手阶段错误统一 JSON：503 unavailable / 409 busy / 401 unauthorized / 其他。
+      final body = await _readBody(exchange);
+      throw _mapCameraHttpError(statusCode, body);
+    }
+    final contentType = _safeContentType(exchange.response);
+    if (contentType == null ||
+        contentType.primaryType.toLowerCase() != 'multipart' ||
+        contentType.subType.toLowerCase() != 'x-mixed-replace') {
+      await _discard(exchange);
+      _safeAbort(exchange.request);
+      throw const RemoteServiceException(_formatMessage);
+    }
+    final boundary = _extractBoundary(contentType);
+    final controller = StreamController<Uint8List>();
+    final parser = MjpegFrameParser(boundary: boundary);
+    final firstFrame = Completer<Uint8List>();
+    _cameraFirstFrame = firstFrame;
+    _cameraRequest = exchange.request;
+
+    void finishLocalController() {
+      if (!controller.isClosed) {
+        unawaited(controller.close());
+      }
+    }
+
+    late final StreamSubscription<List<int>> sub;
+
+    void handleStreamEnded(
+      RemoteServiceException? firstFrameError, {
+      bool abort = false,
+    }) {
+      if (!firstFrame.isCompleted) {
+        firstFrame.completeError(
+          firstFrameError ?? const RemoteServiceException(_networkMessage),
+        );
+      }
+      if (identical(_cameraFirstFrame, firstFrame)) _cameraFirstFrame = null;
+      if (identical(_cameraSub, sub)) _cameraSub = null;
+      if (identical(_cameraRequest, exchange.request)) _cameraRequest = null;
+      if (identical(_cameraController, controller)) {
+        _cameraController = null;
+      }
+      if (abort) {
+        unawaited(_cancelSubscription(sub));
+        _safeAbort(exchange.request);
+      }
+      finishLocalController();
+    }
+
+    sub = exchange.response.listen(
+      (chunk) {
+        if (generation != _cameraGeneration || _disposed) return;
+        final List<Uint8List> frames;
+        try {
+          frames = parser.addChunk(chunk);
+        } on MjpegFormatException {
+          handleStreamEnded(
+            const RemoteServiceException(_formatMessage),
+            abort: true,
+          );
+          return;
+        }
+        for (final frame in frames) {
+          if (!firstFrame.isCompleted) {
+            firstFrame.complete(frame);
+          }
+          if (!controller.isClosed) {
+            controller.add(frame);
+          }
+        }
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        final failure = const RemoteServiceException(_networkMessage);
+        if (!firstFrame.isCompleted) {
+          firstFrame.completeError(failure, stackTrace);
+        }
+        handleStreamEnded(failure);
+      },
+      onDone: () {
+        handleStreamEnded(null);
+      },
+      cancelOnError: true,
+    );
+    _cameraSub = sub;
+
+    try {
+      // 超时只覆盖「建立连接 + 等待首帧」；收到首帧后不套整条流的超时。
+      await firstFrame.future.timeout(_remaining(exchange.deadline));
+    } on TimeoutException {
+      final cancelled = generation != _cameraGeneration || _disposed;
+      await _cleanupFailedCameraConnect(
+        generation,
+        exchange.request,
+        sub,
+        controller,
+        firstFrame,
+      );
+      if (cancelled) {
+        throw const RemoteServiceException(
+          _cameraCancelledMessage,
+          code: _cancelledCode,
+        );
+      }
+      throw const RemoteServiceException(_timeoutMessage);
+    } on RemoteServiceException {
+      final cancelled = generation != _cameraGeneration || _disposed;
+      await _cleanupFailedCameraConnect(
+        generation,
+        exchange.request,
+        sub,
+        controller,
+        firstFrame,
+      );
+      if (cancelled) {
+        throw const RemoteServiceException(
+          _cameraCancelledMessage,
+          code: _cancelledCode,
+        );
+      }
+      rethrow;
+    } catch (_) {
+      final cancelled = generation != _cameraGeneration || _disposed;
+      await _cleanupFailedCameraConnect(
+        generation,
+        exchange.request,
+        sub,
+        controller,
+        firstFrame,
+      );
+      if (cancelled) {
+        throw const RemoteServiceException(
+          _cameraCancelledMessage,
+          code: _cancelledCode,
+        );
+      }
+      throw const RemoteServiceException(_genericMessage);
+    }
+    if (generation != _cameraGeneration || _disposed) {
+      await _cleanupFailedCameraConnect(
+        generation,
+        exchange.request,
+        sub,
+        controller,
+        firstFrame,
+      );
+      throw const RemoteServiceException(
+        _cameraCancelledMessage,
+        code: _cancelledCode,
+      );
+    }
+    _cameraFirstFrame = null;
+    if (!controller.isClosed) {
+      _cameraController = controller;
+      _cameraRequest = exchange.request;
+      _cameraSub = sub;
+    } else {
+      // 服务端在首帧后立即关闭连接：帧流已结束，不再保留连接引用。
+      _safeAbort(exchange.request);
+    }
+    final token = _trimmedToken;
+    return CameraStreamInfo(
+      endpoint: _buildUri(path),
+      protocol: 'MJPEG',
+      authToken: token.isEmpty ? null : token,
+      frameStream: controller.stream,
+    );
+  }
+
+  @override
+  Future<void> disconnectCamera() async {
+    _abortCameraStream();
+  }
+
+  /// 关闭摄像头流请求、响应订阅与帧流（幂等）。
+  void _abortCameraStream() {
+    _cameraGeneration++;
+    final pending = _cameraFirstFrame;
+    _cameraFirstFrame = null;
+    if (pending != null && !pending.isCompleted) {
+      pending.completeError(
+        const RemoteServiceException(_cameraCancelledMessage, code: _cancelledCode),
+      );
+    }
+    final sub = _cameraSub;
+    _cameraSub = null;
+    if (sub != null) {
+      unawaited(_cancelSubscription(sub));
+    }
+    final request = _cameraRequest;
+    _cameraRequest = null;
+    _safeAbort(request);
+    final controller = _cameraController;
+    _cameraController = null;
+    if (controller != null && !controller.isClosed) {
+      unawaited(controller.close());
+    }
+  }
+
+  Future<void> _cleanupFailedCameraConnect(
+    int generation,
+    HttpClientRequest request,
+    StreamSubscription<List<int>> sub,
+    StreamController<Uint8List> controller,
+    Completer<Uint8List> firstFrame,
+  ) async {
+    if (identical(_cameraFirstFrame, firstFrame)) _cameraFirstFrame = null;
+    if (identical(_cameraSub, sub)) _cameraSub = null;
+    if (identical(_cameraRequest, request)) _cameraRequest = null;
+    if (identical(_cameraController, controller)) _cameraController = null;
+    if (generation == _cameraGeneration) _cameraGeneration++;
+    await _cancelSubscription(sub);
+    _safeAbort(request);
+    // 单订阅 StreamController 在无人监听时 close() 的 done Future 不会完成，
+    // 这里不 await，避免连接失败/取消路径卡住。
+    if (!controller.isClosed) {
+      unawaited(controller.close());
+    }
+  }
+
+  RemoteServiceException _mapCameraHttpError(int statusCode, String body) {
     final parsed = _parseErrorBody(body);
     if (statusCode == HttpStatus.serviceUnavailable ||
         parsed.code == _unavailableCameraCode) {
@@ -216,21 +468,50 @@ class HttpRemoteControlService implements RemoteControlService, PollingControl {
       final message = (detail == null || detail.isEmpty)
           ? '摄像头不可用'
           : '摄像头不可用：$detail';
-      throw RemoteServiceException(
+      return RemoteServiceException(
         message,
         code: _unavailableCameraCode,
       );
     }
+    if (statusCode == HttpStatus.conflict || parsed.code == _busyCode) {
+      final detail = parsed.message;
+      return RemoteServiceException(
+        (detail == null || detail.isEmpty) ? _cameraBusyMessage : detail,
+        code: _busyCode,
+      );
+    }
+    if (statusCode == HttpStatus.unauthorized ||
+        parsed.code == _unauthorizedCode) {
+      return RemoteServiceException(
+        parsed.message ?? _cameraUnauthorizedMessage,
+        code: _unauthorizedCode,
+      );
+    }
     final code = _resolveErrorCode(statusCode, parsed.code);
-    throw RemoteServiceException(
+    return RemoteServiceException(
       parsed.message ?? _defaultErrorMessage(statusCode, code),
       code: code,
     );
   }
 
-  @override
-  Future<void> disconnectCamera() async {
-    // 一期无真实视频流长连接（connectCamera 不会保持响应流），无需额外释放。
+  ContentType? _safeContentType(HttpClientResponse response) {
+    try {
+      return response.headers.contentType;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String _extractBoundary(ContentType contentType) {
+    final raw = contentType.parameters['boundary'];
+    if (raw == null) return 'frame';
+    var boundary = raw.trim();
+    if (boundary.length >= 2 &&
+        boundary.startsWith('"') &&
+        boundary.endsWith('"')) {
+      boundary = boundary.substring(1, boundary.length - 1);
+    }
+    return boundary.isEmpty ? 'frame' : boundary;
   }
 
   @override
@@ -275,6 +556,7 @@ class HttpRemoteControlService implements RemoteControlService, PollingControl {
     if (!_deviceController.isClosed) {
       unawaited(_deviceController.close());
     }
+    _abortCameraStream();
     _client.close(force: true);
   }
 
@@ -435,6 +717,7 @@ class HttpRemoteControlService implements RemoteControlService, PollingControl {
     String path, {
     Map<String, Object?>? jsonBody,
     required Duration timeout,
+    String accept = 'application/json',
   }) async {
     if (_disposed) {
       throw const RemoteServiceException(_disposedMessage);
@@ -445,7 +728,7 @@ class HttpRemoteControlService implements RemoteControlService, PollingControl {
       final uri = _buildUri(path);
       request = await _client.openUrl(method, uri).timeout(_remaining(deadline));
       request.followRedirects = false;
-      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      request.headers.set(HttpHeaders.acceptHeader, accept);
       final token = _trimmedToken;
       if (token.isNotEmpty) {
         request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
