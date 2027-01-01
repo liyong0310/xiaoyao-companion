@@ -82,6 +82,7 @@ mobile/
 4. **设备状态卡片**：在线状态、当前模式、麦克风/摄像头/扬声器、固件版本、更新时间；真实服务下由 5 秒轮询与手动刷新/下拉刷新驱动。
 5. **Mock 调试**（启用 Mock 编译开关时）：首页底部开关可强制连接、指令、摄像头与状态刷新失败；`MockSettings.failureRate` 默认 0.15 模拟偶发失败。
 6. **中文 Material 3 界面**，手机竖屏友好；页面/组件/服务/领域模型/配置分层清晰。
+7. **应用自动更新**（Android）：启动/回前台自动检查 GitHub Releases 的 `latest.json`，发现新版本弹窗展示说明，下载并校验 SHA-256 后通过系统安装器安装；设置页可管理开关与更新源地址。详见下文「应用自动更新（GitHub Releases）与正式签名发布」。
 
 ## 技术栈与依赖
 
@@ -91,6 +92,8 @@ mobile/
   - 本阶段新增（M1 安全存储需要）：
     - `path_provider: ^2.1.7`：通过 `getApplicationSupportDirectory()` 获取应用私有支持目录，不再把配置写入 `Directory.systemTemp` 公共临时/缓存目录。
     - `flutter_secure_storage: ^11.2.0`：将访问令牌存入 Android Keystore / iOS Keychain，避免明文落盘。
+  - 应用自动更新阶段新增（最小化）：
+    - `crypto: ^3.0.8`：仅用于更新包流式 SHA-256 校验（纯 Dart 官方实现，原本已是 `flutter_secure_storage` 的传递依赖，本次提升为直接依赖）；不引入 `package_info_plus` / `shared_preferences` / `http`（版本读取走原生 MethodChannel，设置写入应用支持目录 JSON，网络使用 `dart:io HttpClient`）。
   - 开发依赖：`flutter_test`、`flutter_lints: ^6.0.0`。
   - **HTTP 接入未新增依赖**：`pubspec.yaml` 原本不含 `http` 包，`HttpRemoteControlService` 直接使用 `dart:io` 的 `HttpClient` / `HttpServer`（测试用本地假服务）。
 - **状态管理**：Flutter 内置 `ChangeNotifier`（`AppController`）+ `ListenableBuilder`，未引入 provider/riverpod/bloc。
@@ -192,6 +195,152 @@ flutter build apk         # 构建 Android APK（release 需签名配置）
 - **并发与生命周期**：页面维护 `_connectGeneration` 请求代际与 `mounted` 检查，所有异步结果/帧/流结束回调都会校验代际，避免 `setState after dispose`、旧连接结果覆盖新连接、退出后仍更新 UI。连接中退出页面时，晚到的连接结果会被丢弃并立即调用 `disconnectCamera()` 关闭刚建立的流，防止连接泄漏。
 - **鉴权**：令牌仍只通过 `Authorization` 请求头发送，不进入 URL/查询参数、日志或界面明文；视频流地址参数卡片继续展示由本地配置拼接的地址与「鉴权参数：已配置（已隐藏）」。
 - **测试**：`mjpeg_stream_parser_test.dart`（解析器单测）、`camera_mjpeg_service_test.dart`（本地假摄像头服务：多帧/跨 chunk/鉴权头/503/409/401/首帧超时/EOF/非法帧/disconnect/dispose 关闭连接）、`camera_mjpeg_ui_test.dart`（页面各状态、帧刷新、EOF 重试、断开/退出/连接中退出无异常、以及注入真实 `HttpClient` 的本地假 MJPEG 服务端到端测试）。
+
+
+## 应用自动更新（GitHub Releases）与正式签名发布
+
+### 1. 架构与文件
+
+| 文件 | 作用 |
+|---|---|
+| `lib/update/update_manifest.dart` | 更新清单模型 `UpdateManifest` 与字段校验（versionName/versionCode/apkUrl/sha256/size/releaseNotes/publishedAt） |
+| `lib/update/update_url_policy.dart` | 链接策略：默认只允许 `https`；仅测试通过 `allowInsecureLoopback` 放行 `127.0.0.1/localhost/::1` 的 http 假更新源 |
+| `lib/update/update_exceptions.dart` | 更新流程统一异常（格式/网络/下载/校验/取消/平台） |
+| `lib/update/update_settings.dart` | 设置模型（自动检查、仅 Wi-Fi 下载、清单地址、lastCheckedAtMs）+ `InMemoryUpdateSettingsStore` / `FileUpdateSettingsStore`（应用支持目录 `update_settings.json`，原子写） |
+| `lib/update/update_http_client.dart` | 拉取清单：`dart:io HttpClient`，8 秒总超时，手动跟随重定向（每一跳校验 https，最多 5 次），响应体上限 512KB，结束强制关闭客户端 |
+| `lib/update/apk_downloader.dart` | 下载更新包：流式写 `.part` 并同步计算 SHA-256，校验一致后原子重命名；连接超时 15 秒 + 读取空闲超时 30 秒（响应头/重定向/响应流停顿即超时失败）；支持取消令牌（立即 `close(force: true)` 中止连接）；失败/取消/校验不一致/超时都会删除临时文件；`cleanupOldApks` 清理旧包；`buildUniqueApkFileName` 生成含 versionCode 的唯一文件名 |
+| `lib/update/update_platform.dart` | 平台能力抽象 `AppUpdatePlatform` 与 Android MethodChannel 实现（通道名 `com.xiaoyao.xiaoyao_mobile/app_update`）；`ApkInstallSpec` 构造 FileProvider content uri / MIME / flags |
+| `lib/update/app_update_controller.dart` | `AppUpdateController`（ChangeNotifier）：检查节流、下载状态机、校验失败处理、安装权限引导、待安装重试、启动清理旧包、设置持久化 |
+| `lib/widgets/update_prompt_host.dart` | 全局 `UpdatePromptHost`（监听提示与新版本弹窗）+ `UpdateDialog`（新版本信息/移动网络确认/下载进度/取消/失败重试）+ 安装权限引导弹窗 |
+| `lib/pages/update_page.dart` | 「应用更新」设置页：当前版本、检查更新按钮、自动检查/仅 Wi-Fi 开关、更新源地址编辑与恢复默认；非 Android 显示「当前平台不支持应用内更新」 |
+| `lib/main.dart` / `lib/pages/home_page.dart` | 装配 `AppUpdateController`（MethodChannel 平台、文件设置、真实 HTTP/下载器、临时目录）并接入前后台生命周期；首页 AppBar 增加「应用更新」入口（`open-update-page`） |
+| `android/app/src/main/kotlin/.../MainActivity.kt` | 原生方法：`getAppVersion`、`isOnWifi`、`canRequestPackageInstalls`、`openInstallPermissionSettings`、`installApk`（FileProvider + ACTION_VIEW 系统安装器） |
+| `android/app/src/main/AndroidManifest.xml` | `REQUEST_INSTALL_PACKAGES`、`ACCESS_NETWORK_STATE` 权限与 `androidx.core.content.FileProvider`（authorities `${applicationId}.fileprovider`） |
+| `android/app/src/main/res/xml/file_paths.xml` | 仅暴露 `<cache-path name="update_apks" path="update_apks/"/>` |
+| `android/app/build.gradle.kts` | 从 `android/key.properties` 读取 `signingConfigs.release`；文件缺失时回退 debug 签名并警告；文件存在但缺字段或 keystore 不存在则构建失败 |
+| `android/key.properties.example` | 占位符示例（不含真实值，不被 `.gitignore` 忽略） |
+| `scripts/build_release_apk.sh` | 本地发布构建脚本：先检查 `android/key.properties`，缺失时默认中止（不构建、不生成 latest.json/Release 命令）；`--allow-debug` 仅本地调试构建 debug 签名 APK 且不生成 latest.json/Release 命令；正式签名齐全时 `flutter build apk --release --build-name/--build-number` → 计算 sha256/size → 写 `dist/xiaoyao-mobile-v<v>.apk` 与 `dist/latest.json` → 以单引号安全转义打印 `gh release create` 命令；**不执行 git push / gh release / 任何上传** |
+| `test/update_*_test.dart` | 清单解析/设置存储/本地假更新源 HTTP 集成/控制器/UI 测试（使用本地 `HttpServer`、可注入平台与下载器） |
+
+- **当前版本读取方案**：使用 Android 原生 `MethodChannel` 读取 `PackageManager.getPackageInfo` 的 `versionName` 与 `longVersionCode`（API < 28 回退 `versionCode`）。理由：安装引导本就需要原生通道，复用同一通道无需新增 `package_info_plus` 依赖，且在测试中可直接注入假平台。
+- **依赖理由**：仅新增直接依赖 `crypto`（SHA-256 校验必需，lock 文件中已存在）；不引入 `http`（沿用 `dart:io HttpClient`）与 `shared_preferences`（复用已有 `path_provider` 写 JSON）。
+- **安全**：不硬编码密钥/生产地址；默认更新源为公开 GitHub Releases 地址；`apkUrl` 与重定向仅允许 https；不自动重试；校验不一致/取消/失败都会删除临时文件；原生 `installApk` 额外校验 APK 必须位于应用私有缓存目录内。
+
+### 2. 更新清单 schema 与检查逻辑
+
+- 默认清单地址：`https://github.com/liyong0310/xiaoyao-companion/releases/latest/download/latest.json`（可在设置页修改并本地保存，支持「恢复默认」）。
+- Release tag 形如 `v1.0.1`，资产为 `latest.json` 与 `xiaoyao-mobile-v1.0.1.apk`；Release 不能标为 prerelease，否则 `/releases/latest/...` 不会指向它。
+- `latest.json` schema：
+
+```json
+{
+  "versionName": "1.0.1",
+  "versionCode": 2,
+  "apkUrl": "https://github.com/liyong0310/xiaoyao-companion/releases/download/v1.0.1/xiaoyao-mobile-v1.0.1.apk",
+  "sha256": "<64 位小写 hex>",
+  "size": 12345678,
+  "releaseNotes": "修复若干问题，优化连接稳定性",
+  "publishedAt": "2027-01-02T00:00:00Z"
+}
+```
+
+- 校验规则：`versionName` 非空字符串；`versionCode` 为正整数；`apkUrl` 非空且为 https；`sha256` 为 64 位小写十六进制；`size` 缺失按 0，存在时必须为非负整数；`releaseNotes`/`publishedAt` 缺失按空字符串；顶层必须为 JSON 对象。
+- 比较逻辑：仅当清单 `versionCode` **严格大于**当前安装包 `versionCode` 时视为有新版本（相同/更旧提示已是最新，不弹更新框）。
+- 检查请求：8 秒总超时；手动跟随重定向且每一跳校验仅 https（测试环境通过注入策略放行 loopback http）；网络失败/解析失败/格式错误在自动检查时静默，手动检查返回并展示失败原因（如「检查更新失败：无法连接更新服务器」）。
+- 不自动重试任何失败，均由用户手动重试。
+- 检查失败/超时**不更新** `lastCheckedAtMs`，短暂断网后回到前台会继续按自动检查开关重试；仅成功拿到清单并完成版本比较才记录检查时间。
+
+### 3. 检查时机与设置项
+
+- **启动**：`XiaoyaoApp.initState` 首帧后调用 `onAppStarted()`，若开启「自动检查更新」检查一次（仅 Android）。
+- **回到前台**：`didChangeAppLifecycleState(resumed)` 调用 `onAppResumed()`；若开启自动检查且距上次检查（持久化的 `lastCheckedAtMs`）≥ 6 小时，再检查一次；同时用于安装权限授权返回后的待安装重试。
+- **手动检查**：首页 AppBar 更新图标进入「应用更新」页，点击「检查更新」。
+- 设置项（默认值）：`自动检查更新` 默认开；`仅 Wi-Fi 下载` 默认开；`更新源地址` 默认上述地址，仅接受 https，保存后写入应用支持目录 `update_settings.json`，「恢复默认」按钮重置。
+- 发现新版本弹窗展示：新版本号、大小、更新说明（截断至 300 字符，超出加 `…`，空说明显示「暂无更新说明」）、按钮「稍后」「下载更新」。
+- 设置页若在 `controller.initialize()` 完成前打开，会在加载完成后自动回填已保存的更新源地址（用户已手动编辑时不覆盖）。
+- 下载前若开启「仅 Wi-Fi 下载」且当前网络非 Wi-Fi：弹窗提示并允许「取消」或「继续下载」（继续使用移动网络）。
+- 下载过程：显示百分比与已下载/总字节、支持「取消」；下载/校验不阻塞 UI；完成后校验 SHA-256，一致才可安装；不一致删除文件并提示「更新包校验失败」，可手动重试；下载中断/网络错误提示失败并清理残留，可手动重试。
+- 下载目录：`getTemporaryDirectory()/update_apks/`（Android 对应 `cacheDir/update_apks`，与 `file_paths.xml` 一致）；APK 文件名含 versionCode、时间戳与序号：`xiaoyao-mobile-v<versionCode>-<versionName>-<timestampMs>-<seq>.apk`。
+- 旧包清理：每次启动初始化时清理 `update_apks/` 下所有 `*.apk` 与 `*.part`。
+
+### 4. 安装引导（Android 原生）
+
+1. 校验通过后调用 `installDownloaded()`：
+   - 先 `canRequestPackageInstalls()`（Android 8.0+；更低版本返回 true）；未授权时返回 `needsPermission` 并弹「需要安装权限」引导弹窗，点「去设置」调用 `openInstallPermissionSettings()` 跳转 `Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES` + `package:<applicationId>`（失败回退应用详情页）。
+   - 用户返回应用（`onAppResumed`）后自动重试：已授权则拉起安装器；仍未授权提示「尚未允许「安装未知应用」，请授权后再试」；权限弹窗点「取消」放弃待安装状态。
+   - 仅 `needsPermission`（未授权安装未知应用）会记录待安装路径以便回前台重试；其他原因导致 `launchInstaller` 失败不会保留待安装路径，后续回前台不会反复重试或重复弹失败提示。
+2. 拉起系统安装器：Dart 构造 `ApkInstallSpec`：
+   - uri：`content://com.xiaoyao.xiaoyao_mobile.fileprovider/update_apks/<filename>`
+   - authority：`com.xiaoyao.xiaoyao_mobile.fileprovider`（manifest `${applicationId}.fileprovider`）
+   - mimeType：`application/vnd.android.package-archive`
+   - flags：`FLAG_GRANT_READ_URI_PERMISSION`、`FLAG_ACTIVITY_NEW_TASK`
+   - 原生用 `FileProvider.getUriForFile` + `Intent(ACTION_VIEW)` 设置 data/type、flags 与 ClipData 后 `startActivity`，由用户在系统界面点「安装」确认（Android 普通 APP 不能静默安装）。
+3. 非 Android 平台：`platform.isSupported == false`，启动/自动检查跳过；设置页显示「当前平台不支持应用内更新」且检查按钮禁用，不崩溃；iOS/Web 不提供自更新。
+
+### 5. 正式签名迁移（仅配置，不生成/保管 keystore）
+
+> 主人当前安装的是 debug 签名 APK。迁移为正式签名后，签名不一致无法覆盖安装，需要**卸载旧版后重装一次**；之后只要保持同 applicationId（`com.xiaoyao.xiaoyao_mobile`）、同签名且 versionCode 递增，即可在 App 内检查更新并覆盖安装。
+
+1. 由主人本机生成 keystore（**不要把 keystore、密码提交到 Git**，示例命令，路径/密码自行保管）：
+
+```bash
+cd mobile/android
+keytool -genkeypair -v -keystore upload-keystore.jks -keyalg RSA -keysize 2048 -validity 10000 -alias upload
+```
+
+2. 复制示例并填写真实值：
+
+```bash
+cp android/key.properties.example android/key.properties
+# 编辑 android/key.properties（字段均为占位符示例，见文件内注释）：
+#   storeFile=upload-keystore.jks      # 相对路径以 mobile/android/ 为基准；也可写绝对路径
+#   storePassword=CHANGE_ME_STORE_PASSWORD
+#   keyAlias=CHANGE_ME_KEY_ALIAS
+#   keyPassword=CHANGE_ME_KEY_PASSWORD
+```
+
+3. 确认密钥文件被忽略：
+
+```bash
+git check-ignore -v mobile/android/key.properties mobile/android/upload-keystore.jks
+```
+
+4. 行为说明：`android/key.properties` 不存在时 release 构建回退到 debug 签名并打印警告（仅本地调试，严禁发布）；文件存在但缺少字段或 `storeFile` 不存在时构建直接失败；`key.properties.example` 只含占位符，可入库。正式发布**必须**提供完整 `key.properties`。
+
+### 6. 发布步骤（本地手动）
+
+1. 确定版本：`versionName`（x.y.z）与 `versionCode`（正整数且严格大于线上版本；`pubspec.yaml` 默认 `1.0.0+1`，脚本参数可覆盖构建版本号）。
+2. 配置正式签名 `mobile/android/key.properties`。
+3. 本地构建并生成发布产物（仅本地执行，脚本不会 push/建 Release/上传）：
+
+```bash
+cd mobile
+bash scripts/build_release_apk.sh 1.0.1 2 "修复若干问题，优化连接稳定性"
+# 仅本地调试（缺少 key.properties 时）：
+# bash scripts/build_release_apk.sh --allow-debug 1.0.1 2 "本地调试"
+```
+
+   产物：`mobile/dist/xiaoyao-mobile-v1.0.1.apk` 与 `mobile/dist/latest.json`（`dist/` 已加入 `mobile/.gitignore`，不入库）；脚本会打印 SHA-256、大小以及下一步 `gh release create` 命令（`--notes` 用单引号安全转义 `$`、反引号、反斜杠与单引号；缺少 `key.properties` 时默认中止，不会生成 latest.json 或 Release 命令）。
+4. 主人确认后，在 `mobile/` 目录手动执行打印出的命令（示例）：
+
+```bash
+gh release create v1.0.1 dist/xiaoyao-mobile-v1.0.1.apk dist/latest.json \
+  --repo liyong0310/xiaoyao-companion --title "v1.0.1" --notes "修复若干问题，优化连接稳定性"
+```
+
+   Release tag 必须形如 `v1.0.1` 且不要勾选 prerelease；`latest.json` 的 `apkUrl` 必须与 Release tag/资产文件名一致。
+5. 验证默认清单地址可访问并指向最新版本：`https://github.com/liyong0310/xiaoyao-companion/releases/latest/download/latest.json`。
+
+### 7. 已知限制
+
+- Android 普通应用无法静默安装：只能自动检查 + 下载 + SHA-256 校验 + 拉起系统安装器，由用户点击「安装」；部分厂商系统可能额外要求确认。
+- 覆盖安装要求：同签名、同 applicationId、新 versionCode 严格更大；从 debug APK 迁移到正式签名需要卸载重装一次。
+- 首次安装/更新需用户在系统设置中允许「安装未知应用」（`REQUEST_INSTALL_PACKAGES` 权限与 `ACTION_MANAGE_UNKNOWN_APP_SOURCES` 授权引导）。
+- 仅 Android 支持应用内更新；iOS/Web/桌面端显示「当前平台不支持应用内更新」。
+- 不支持断点续传/后台下载/自动重试；下载失败需手动重试；下载期间需保持应用在前台；下载器设有连接超时 15 秒与读取空闲超时 30 秒，服务端发一半数据后卡死会超时失败并清理 `.part`。
+- 更新源依赖 GitHub Releases 可达性；`releases/latest` 只指向非 prerelease 的最新 Release；清单/下载链接仅允许 https（GitHub Release 资产的 https 重定向可用）。
+- 不校验 APK 签名证书本身（由 Android 系统在安装时校验签名一致性与 versionCode）；`sha256` 来自 GitHub Release 的 `latest.json`，依赖仓库/Release 发布权限安全。
+- 原生 `MainActivity` 的安装器/权限跳转与 Android 真机 release 签名安装流程需在真机上验收；自动化测试覆盖 Dart 逻辑、Intent 参数构造与 UI 流程（原生 Kotlin 仅做静态/构建验证）。
 
 ## 已知限制与安全注意事项
 

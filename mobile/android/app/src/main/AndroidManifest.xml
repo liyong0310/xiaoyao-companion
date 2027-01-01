@@ -1,6 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <!-- 真实 HTTP 远程服务需要网络权限（debug/profile 清单已包含，release 清单在此补充）。 -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- 应用自动更新：通过系统安装器安装已校验的更新 APK（仍需用户在系统界面确认，不能静默安装）。 -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+    <!-- 判断当前网络是否为 Wi-Fi（「仅 Wi-Fi 下载」开关）。 -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <!-- 关闭 Auto Backup（Android 11 及以下），并通过 dataExtractionRules 在 Android 12+
          的云备份与设备间换机传输中排除 flutter_secure_storage 的 SharedPreferences，
          避免仅备份密文而丢失 Keystore 密钥，导致跨设备恢复/重装后令牌无法解密。 -->
@@ -37,6 +41,16 @@
         <meta-data
             android:name="flutterEmbedding"
             android:value="2" />
+        <!-- 仅将缓存目录 update_apks/ 下的更新 APK 以 content:// 临时授权给系统安装器读取。 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
     <!-- Required to query activities that can process text, see:
          https://developer.android.com/training/package-visibility and

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:path_provider/path_provider.dart';
 
@@ -7,6 +9,12 @@ import 'services/http_remote_control_service.dart';
 import 'services/mock_remote_control_service.dart';
 import 'state/app_controller.dart';
 import 'theme/app_theme.dart';
+import 'update/apk_downloader.dart';
+import 'update/app_update_controller.dart';
+import 'update/update_http_client.dart';
+import 'update/update_platform.dart';
+import 'update/update_settings.dart';
+import 'widgets/update_prompt_host.dart';
 
 /// 服务实现开关：默认使用真实 HTTP 服务（接口契约 v1.0）。
 ///
@@ -31,7 +39,19 @@ Future<void> main() async {
     simulationControls: mockSettings,
   );
   await controller.initialize();
-  runApp(XiaoyaoApp(controller: controller));
+  final updateController = AppUpdateController(
+    platform: MethodChannelAppUpdatePlatform(),
+    settingsStore: FileUpdateSettingsStore(
+      directoryProvider: getApplicationSupportDirectory,
+    ),
+    httpClient: UpdateHttpClient(),
+    downloader: ApkDownloader(),
+    baseDirectoryProvider: getTemporaryDirectory,
+  );
+  await updateController.initialize();
+  runApp(
+    XiaoyaoApp(controller: controller, updateController: updateController),
+  );
 }
 
 /// 陪伴机器人「小遥」手机端应用。
@@ -39,9 +59,14 @@ Future<void> main() async {
 /// 通过 [WidgetsBindingObserver] 监听前后台切换：应用进入后台/非活跃状态时暂停
 /// [PollingControl] 后台轮询，回到前台恢复，避免后台持续请求。
 class XiaoyaoApp extends StatefulWidget {
-  const XiaoyaoApp({super.key, required this.controller});
+  const XiaoyaoApp({
+    super.key,
+    required this.controller,
+    this.updateController,
+  });
 
   final AppController controller;
+  final AppUpdateController? updateController;
 
   @override
   State<XiaoyaoApp> createState() => _XiaoyaoAppState();
@@ -52,6 +77,12 @@ class _XiaoyaoAppState extends State<XiaoyaoApp> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    final updateController = widget.updateController;
+    if (updateController != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(updateController.onAppStarted());
+      });
+    }
   }
 
   @override
@@ -63,6 +94,12 @@ class _XiaoyaoAppState extends State<XiaoyaoApp> with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     widget.controller.setPollingPaused(state != AppLifecycleState.resumed);
+    if (state == AppLifecycleState.resumed) {
+      final updateController = widget.updateController;
+      if (updateController != null) {
+        unawaited(updateController.onAppResumed());
+      }
+    }
   }
 
   @override
@@ -71,7 +108,15 @@ class _XiaoyaoAppState extends State<XiaoyaoApp> with WidgetsBindingObserver {
       title: '小遥',
       debugShowCheckedModeBanner: false,
       theme: AppTheme.light,
-      home: HomePage(controller: widget.controller),
+      home: widget.updateController == null
+          ? HomePage(controller: widget.controller)
+          : UpdatePromptHost(
+              controller: widget.updateController!,
+              child: HomePage(
+                controller: widget.controller,
+                updateController: widget.updateController,
+              ),
+            ),
     );
   }
 }
