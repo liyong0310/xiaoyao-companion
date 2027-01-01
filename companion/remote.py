@@ -208,8 +208,9 @@ class RemoteController:
     - 主循环通过 set_mode/begin_activity/end_activity 维护 mode 与取消事件；
     - HTTP 线程通过 dispatch_command 校验并入队/置取消事件；stop 走独立
       stop_event 旁路，不占命令队列，因此不受 maxsize=1 限制；
-    - shutdown_device 受理后置关机中标记（锁内原子抢占），由可注入调度器延迟
-      固定 2 秒调用可注入执行器；窗口内所有命令 409 busy「设备正在关机」。
+    - shutdown_device 受理后置关机中标记（锁内原子抢占）；HTTP 层先写并 flush 200，
+      再由可注入调度器延迟固定 2 秒调用可注入执行器；窗口内所有命令
+      409 busy「设备正在关机」。
     """
 
     def __init__(
@@ -242,6 +243,8 @@ class RemoteController:
             self._shutdown_executor = None
         self._shutdown_scheduler = shutdown_scheduler or _schedule_shutdown_timer
         self._shutting_down = False
+        self._shutdown_scheduled = False
+        self._shutdown_cancel_owned = False
 
     def configure_remote_shutdown(self, allow: bool, *, environ=None) -> None:
         """按启动配置启用/关闭远程关机；已注入的执行器优先，否则按环境构建默认执行器。"""
@@ -399,11 +402,7 @@ class RemoteController:
         if command == COMMAND_SHUTDOWN:
             return self._accept_shutdown()
 
-        # 关机中窗口：任何其他命令一律 409 busy「设备正在关机」
-        with self._lock:
-            if self._shutting_down:
-                raise RemoteApiError(409, "busy", SHUTDOWN_BUSY_MESSAGE)
-
+        # 各命令分支在锁内检查关机中窗口（409 busy「设备正在关机」）。
         if command == COMMAND_WAKE:
             with self._lock:
                 if self._shutting_down:
@@ -446,18 +445,22 @@ class RemoteController:
             return "已开始"
 
     def _accept_shutdown(self) -> str:
-        """原子抢占关机中标记，停止当前活动并调度延迟关机。
+        """原子抢占关机中标记、停止当前活动并清空在途命令。
 
         锁内完成「检查 + 置位」：并发到达的另一 shutdown/命令看到已置位即 409。
+        延迟定时器不在此处启动：由 HTTP 层在 200 响应写并 flush 后调用
+        start_shutdown_countdown()，确保 2 秒计时从响应发出之后开始。
         """
         discarded: list[str | None] = []
         with self._lock:
             if self._shutting_down:
                 raise RemoteApiError(409, "busy", SHUTDOWN_BUSY_MESSAGE)
             mode = self._mode
-            if mode in ("chatting", "reminder"):
-                # 等价 stop 旁路：取消监听/说话/播报
+            cancel_owned = False
+            if mode in ("chatting", "reminder") and not self._cancel_event.is_set():
+                # 等价 stop 旁路：取消监听/说话/播报；记录本次是否实际置位
                 self._cancel_event.set()
+                cancel_owned = True
             # 丢弃尚未消费的在途命令，避免关机延迟窗口内启动新活动
             while True:
                 try:
@@ -466,24 +469,45 @@ class RemoteController:
                     break
                 discarded.append(item.get("command"))
             self._shutting_down = True
+            self._shutdown_scheduled = False
+            self._shutdown_cancel_owned = cancel_owned
         for discarded_command in discarded:
             logger.info("受理远程关机前丢弃在途远程命令: %s", discarded_command)
+        logger.info(
+            "已受理远程关机请求（当前 mode=%s），200 响应发出后将延迟 %.0f 秒执行关机",
+            mode,
+            SHUTDOWN_DELAY_SEC,
+        )
+        return SHUTDOWN_ACCEPTED_MESSAGE
+
+    def start_shutdown_countdown(self) -> bool:
+        """在 200 响应写并 flush 后启动 2 秒延迟定时器（由 HTTP 层调用）。
+
+        调度失败时 200 已发出无法回滚：记录日志并恢复可服务状态，设备保持运行。
+        """
+        with self._lock:
+            if not self._shutting_down or self._shutdown_scheduled:
+                return False
+            self._shutdown_scheduled = True
         try:
             self._shutdown_scheduler(
                 SHUTDOWN_DELAY_SEC, self._run_scheduled_shutdown
             )
         except Exception:
-            logger.exception("调度远程关机任务失败，恢复可服务状态")
-            with self._lock:
-                self._shutting_down = False
+            logger.exception("调度远程关机任务失败，设备保持运行并恢复可服务状态")
+            self._recover_after_shutdown_failure()
+            return False
+        logger.info("远程关机定时器已启动：将在 %.0f 秒后执行", SHUTDOWN_DELAY_SEC)
+        return True
+
+    def _recover_after_shutdown_failure(self) -> None:
+        """执行/调度失败后恢复可服务状态；只清理本次关机流程自己置位的取消标记。"""
+        with self._lock:
+            self._shutting_down = False
+            self._shutdown_scheduled = False
+            if self._shutdown_cancel_owned:
                 self._cancel_event.clear()
-            raise RemoteApiError(503, "unavailable", "关机任务调度失败") from None
-        logger.info(
-            "已受理远程关机请求（当前 mode=%s），将在 %.0f 秒后执行",
-            mode,
-            SHUTDOWN_DELAY_SEC,
-        )
-        return SHUTDOWN_ACCEPTED_MESSAGE
+            self._shutdown_cancel_owned = False
 
     def _run_scheduled_shutdown(self) -> None:
         """延迟到期后的回调：成功保持关机中等待系统退出；失败恢复可服务状态。"""
@@ -499,9 +523,7 @@ class RemoteController:
             logger.info("远程关机命令已执行，等待系统关闭")
             return
         logger.error("远程关机命令执行失败，设备保持运行并恢复可服务状态")
-        with self._lock:
-            self._shutting_down = False
-            self._cancel_event.clear()
+        self._recover_after_shutdown_failure()
 
     def _enqueue_locked(self, command: str, params: dict) -> None:
         try:
@@ -1066,7 +1088,12 @@ class _RemoteRequestHandler(BaseHTTPRequestHandler):
             return
 
         message = self.server.controller.dispatch_command(command, params)
-        self._send_json(200, {"success": True, "message": message})
+        try:
+            self._send_json(200, {"success": True, "message": message})
+        finally:
+            if command == COMMAND_SHUTDOWN:
+                # 先写并 flush 200，再启动 2 秒延迟定时器（契约 v1.3）
+                self.server.controller.start_shutdown_countdown()
 
 
 class RemoteService:
