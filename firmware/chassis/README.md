@@ -1,6 +1,6 @@
 # 底盘 MCU 固件（占位 + 平台无关核心）
 
-> 状态：**契约 v0.2 已冻结**；本目录固件工程尚未选型与初始化；平台无关协议/安全核心已实现于 [`../core/`](../core/) 并有宿主机测试 [`../tests/`](../tests/)。
+> 状态：**契约 v0.2 已冻结（Q23 已确认底盘 MCU = STM32G431RBT6）**；本目录硬件适配工程尚未初始化；平台无关协议/安全核心已实现于 [`../core/`](../core/) 并有宿主机测试 [`../tests/`](../tests/)。
 > 契约权威文档：[`../docs/interfaces.md`](../docs/interfaces.md)（第 3、6、7、9、10 节）；MCU 候选：[`../docs/mcu_candidates.md`](../docs/mcu_candidates.md)。
 
 ## 职责
@@ -30,7 +30,7 @@ firmware/
 └── esp32_power/# ESP32 远程开机（MQTT/继电器，独立工程）
 ```
 
-选型后在本目录补充 `src/`（硬件适配：FDCAN/bxCAN、UART、编码器定时器、PWM/舵机总线、ADC/过流、GPIO 急停、Flash/NVS、看门狗）与 `docs/`（构建/烧写/引脚分配/实测标定记录），并引用 `../core/`；不硬编码未确认的工具链版本。
+按 Q23 已选定的 **STM32G431RBT6** 在本目录初始化 `src/`（硬件适配：FDCAN 经典 CAN、UART、编码器定时器、ADC/运放/比较器过流、GPIO 急停、本地维护串口与板载服务按键、Flash/NVS、看门狗、最小 bootloader + A/B 槽/恢复模式）与 `docs/`（构建/烧写/引脚分配/实测标定记录），并引用 `../core/`；云台为独立控制器（不共用本 MCU）。
 - 不提交编译产物与二进制文件（见 `../.gitignore`）。
 
 ## 实现必须覆盖的安全要点
@@ -47,4 +47,4 @@ firmware/
 
 ## 待确认项（摘要）
 
-MCU 最终选型（[`../docs/mcu_candidates.md`](../docs/mcu_candidates.md)）、电机/驱动选型、角速度上限、堵转/过流阈值、电池与供电方案、急停物理位置与硬件切断路径、本地清除急停物理形式、避障传感器型号与阈值标定、OTA 存储/签名/授权细节、物理连接器与安装尺寸等。完整清单见 [`../docs/interfaces.md`](../docs/interfaces.md) 第 13 节。
+Q23 底盘 MCU = STM32G431RBT6 已确认（[`../docs/mcu_candidates.md`](../docs/mcu_candidates.md)）；Q24 OTA（Ed25519/最小 bootloader/A-B 槽/恢复模式）与 Q25 本地清除急停（维护串口+板载服务按键）已确认，公钥/密钥管理与 ESP32 分区待网络方案；仍待确认：电机/驱动选型、角速度上限、堵转/过流阈值、电池与供电方案、急停物理位置与硬件切断路径、避障传感器型号/安装与阈值标定（Q27 已定 ToF+超声波/前向 3 路/防跌落/300/500mm 占位）、物理连接器与安装尺寸等。完整清单见 [`../docs/interfaces.md`](../docs/interfaces.md) 第 13 节。

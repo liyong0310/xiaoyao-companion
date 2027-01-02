@@ -39,7 +39,7 @@
 |---|---|---|
 | `firmware/README.md` | 已建立 | 本文件：定位、目录规划、构建/测试说明、协作边界、安全红线摘要 |
 | `firmware/docs/interfaces.md` | **v0.2 冻结** | **权威接口契约**：底盘 CAN/UART 双映射、遥测/事件/配置/版本/OTA 帧、云台接口、ESP32 MQTT 开机、安全看门狗、避障、职责边界、OTA 与版本上报设计、药盒联动预留、验证清单、待确认项、变更记录 |
-| `firmware/docs/mcu_candidates.md` | **新增** | 底盘/云台 MCU 候选对比（B2/Q23）：STM32G431RBT6（推荐）/ GD32F303RCT6 / CH32V307RCT6，含推荐理由与待确认项（不采购、不下单） |
+| `firmware/docs/mcu_candidates.md` | **新增/已选定** | 底盘 MCU 候选对比与选型结论（B2/Q23）：**STM32G431RBT6 已选定**（主人 2027-01-02）；云台采用独立控制器（不用单 MCU 兼顾）；GD32F303RCT6 / CH32V307RCT6 未采用（保留为备选记录）；不采购、不下单 |
 | `firmware/core/` | **已实现（平台无关 C99）** | 协议帧编解码与消息载荷（`protocol.c/.h`）、CRC-16/CRC-32（`crc16.c/.h`）、底盘安全状态机（`safety.c/.h`）、云台状态机（`gimbal.c/.h`）、OTA 协议状态机（`ota.c/.h`） |
 | `firmware/tests/` | **已实现（宿主机运行）** | 单元测试（`test_protocol.c`、`test_safety.c`、`test_gimbal_ota.c`、`test_runner.c`、`test_framework.h`）、`Makefile`、`run_tests.py`（自动选择原生编译器或 wasm+Node）、`run_wasm_tests.mjs`、`verify_vectors.py`（独立校验契约示例帧与 CRC） |
 | `firmware/.gitignore` | 已建立 | 本目录局部忽略规则：构建产物/二进制（含 `build/`、`*.wasm`、`*.exe` 等）、本地配置文件与本地证书 |
@@ -83,7 +83,7 @@ python firmware/tests/verify_vectors.py
 
 ### 3.3 工具链 / 烧写 / 调试（选型后补充）
 
-- **MCU 选型**：`docs/mcu_candidates.md` 给出 3 个候选与推荐（STM32G431RBT6；GD32F303RCT6、CH32V307RCT6 备选），最终由主人确认；预留 **SWD + UART 调试口**与 USB/线束（B2/B13）。
+- **MCU 选型（Q23 已确认）**：底盘 MCU = **STM32G431RBT6**；云台采用**独立控制器**（不用单 MCU 兼顾）；GD32F303RCT6 / CH32V307RCT6 未采用（见 `docs/mcu_candidates.md`）；预留 **SWD + UART 调试口**与 USB/线束（B2/B13）。
 - **ESP32**：模组/框架（ESP-IDF 或 Arduino）待选型后补充；`config.example.h` 提供空占位模板，复制为 `config.local.h`（已忽略）或写入 NVS。
 - **真机验证**：选型/打样后按 `docs/interfaces.md` 第 12 节清单逐项实测并归档到 `firmware/docs/`；HIL 验证涵盖 CAN/UART 物理层、编码器闭环、堵转/过流/欠压标定、避障阈值、ESP32 MQTT 与 OTA 断电/回滚。
 - **产物管理**：不提交编译产物与二进制文件；`firmware/.gitignore` 已包含 `build/`、`*.o`、`*.elf`、`*.bin`、`*.hex`、`*.wasm`、`*.exe` 等规则；`git check-ignore -v <file>` 可用于确认新文件未被忽略。
@@ -115,7 +115,7 @@ python firmware/tests/verify_vectors.py
 ## 6. 文档与代码索引
 
 - [`docs/interfaces.md`](docs/interfaces.md)：接口契约 **v0.2 冻结**（底盘 CAN/UART、遥测/事件/配置/版本/OTA 帧、云台、ESP32 远程开机、安全看门狗、避障、职责边界、电源安全、OTA/版本上报设计、药盒联动预留、真机验证清单、待确认项、变更记录）。
-- [`docs/mcu_candidates.md`](docs/mcu_candidates.md)：MCU 候选对比与推荐（B2/Q23）。
+- [`docs/mcu_candidates.md`](docs/mcu_candidates.md)：底盘 MCU 候选对比与选型结论（B2/Q23：STM32G431RBT6 已选定；云台独立控制器）。
 - [`core/protocol.h`](core/protocol.h) / [`core/protocol.c`](core/protocol.c)：CAN/UART 帧编解码、命令表与消息载荷。
 - [`core/crc16.h`](core/crc16.h) / [`core/crc16.c`](core/crc16.c)：CRC-16/CCITT-FALSE 与 CRC-32/ISO-HDLC。
 - [`core/safety.h`](core/safety.h) / [`core/safety.c`](core/safety.c)：底盘安全监管状态机（急停/ARM/看门狗/限速/动作上限/故障/避障/配置/OTA 桥接）。
@@ -129,9 +129,9 @@ python firmware/tests/verify_vectors.py
 
 ## 7. 当前状态与下一步
 
-- 当前：**契约 v0.2 已冻结（含 PR #21 审核修订 r3）**；平台无关 C 核心与宿主机测试已实现并通过（`run_tests.py` 2690 项断言、`verify_vectors.py` 全部通过）；尚未选定/采购真实 MCU 与外围器件，未实现 MCU 硬件适配层与 ESP32 固件工程。
+- 当前：**契约 v0.2 已冻结（含 PR #21 审核修订 r4；主人 2027-01-02 已确认 Q23~Q27）**；平台无关 C 核心与宿主机测试已实现并通过（`run_tests.py` 2690 项断言、`verify_vectors.py` 全部通过）；尚未采购硬件、未实现 MCU 硬件适配层与 ESP32 固件工程。
+- 已确认选型（2027-01-02）：Q23 底盘 MCU **STM32G431RBT6** + 云台**独立控制器**；Q24 OTA **Ed25519**、最小化 bootloader 不参与 OTA + 被动 A/B 槽 + 最多 3 次失败回滚、仅局域网/本地授权、独立恢复模式（公钥/密钥管理与 ESP32 分区待网络方案）；Q25 本地清除急停 = **本地维护串口 + 板载服务按键**（物理复位后生效，默认禁止远程清除）；Q26 药盒 = **独立设备 / 局域网 MQTT / 机器人电池供电 / 外置安装 / 不需 MCU 扩展接口**（协议由终端开发主导）；Q27 避障 = **ToF + 超声波组合、前向 3 路 + 防跌落、D_stop=300mm / D_slow=500mm 占位实机标定**。
 - 下一步：
-  1. 主人确认 MCU 最终选型（`docs/mcu_candidates.md` Q23）与 OTA 存储/签名细节（Q24）、本地清除急停物理形式（Q25）。
-  2. 选型后初始化底盘/云台/ESP32 子工程，接入 `firmware/core/` 协议与安全核心；补齐硬件适配层（CAN/UART、编码器、PWM/串口舵机、ADC/过流、GPIO 急停、Flash/NVS）。
-  3. 按 `docs/interfaces.md` 第 12 节真机验证清单逐项实测（含标定阈值、OTA 断电/回滚、ESP32 MQTT），并归档实测记录。
-  4. 与终端开发/外观与版权对齐药盒联动（第 11 节，A6）、连接器/线束/调试口（B13）与 companion 集成。
+  1. 按已确认选型启动硬件工程：STM32G431RBT6 底盘 MCU 与独立云台控制器打样/初始化子工程，接入 `firmware/core/` 协议与安全核心；补齐硬件适配层（CAN/UART、编码器、串口/PWM 舵机、ADC/过流、GPIO 急停、本地维护串口与板载服务按键、Flash/NVS、最小 bootloader/A-B 槽/恢复模式）。
+  2. 按 `docs/interfaces.md` 第 12 节真机验证清单逐项实测（含避障 D_stop/D_slow 标定、OTA 断电/回滚/恢复模式、ESP32 MQTT），并归档实测记录。
+  3. 与终端开发/外观与版权对齐药盒联动（局域网 MQTT 协议由终端开发主导、机器人电池供电与外置安装，第 11 节 Q26）、连接器/线束/调试口（B13）与 companion 集成；ESP32 模组/分区与公钥/密钥管理随网络方案确认（Q24「待网络方案」）。
