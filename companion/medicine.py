@@ -36,7 +36,7 @@ import time
 import uuid
 from typing import Callable
 
-from . import medicine_store, remote
+from . import medicine_presence, medicine_q25, medicine_store, remote
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +101,8 @@ MSG_SHUTTING_DOWN = "设备正在关机"
 MSG_BUSY_TIMEOUT = "等待播报超时"
 MSG_PLAYBACK_FAILED = "播报失败"
 MSG_REJECTED = "提醒内容无效"
+# Q-25 演进扩展：仅在启用分身模式且 BOX_PRESENT 时用于 skipped.reason="box_present"
+MSG_BOX_PRESENT = "药盒在场，已静默"
 
 # ---------------------------------------------------------------------------
 # 环境变量
@@ -632,6 +634,38 @@ def _validate_known_fields(payload: dict) -> None:
             raise MedicineValidationError(f"{key} 不是合法 UTC 时间戳")
 
 
+def _validate_event_detail(payload: dict) -> None:
+    """校验 event.detail 中已约定字段（missed/taken 关联提醒字段等）。"""
+    detail = payload.get("detail")
+    if detail is None:
+        return
+    if not isinstance(detail, dict):
+        raise MedicineValidationError("detail 字段类型错误")
+    for key, limit in (
+        ("reminderId", MAX_REMINDER_ID),
+        ("scheduleId", MAX_SCHEDULE_ID),
+        ("source", 32),
+    ):
+        if key in detail:
+            value = detail[key]
+            if (
+                not isinstance(value, str)
+                or not value.strip()
+                or len(value) > limit
+                or CONTROL_RE.search(value)
+            ):
+                raise MedicineValidationError(f"detail.{key} 字段非法")
+    if "scheduledTs" in detail:
+        value = detail["scheduledTs"]
+        if (
+            not isinstance(value, str)
+            or len(value) > 40
+            or CONTROL_RE.search(value)
+            or parse_utc_timestamp(value) is None
+        ):
+            raise MedicineValidationError("detail.scheduledTs 不是合法 UTC 时间戳")
+
+
 def _validate_channel_fields(payload: dict, channel: str) -> None:
     if channel == "status":
         state = payload.get("state")
@@ -641,6 +675,7 @@ def _validate_channel_fields(payload: dict, channel: str) -> None:
         event = payload.get("event")
         if not isinstance(event, str) or not EVENT_RE.fullmatch(event):
             raise MedicineValidationError("event 缺失或格式非法")
+        _validate_event_detail(payload)
     elif channel == "reminder/triggered":
         reminder_id = payload.get("reminderId")
         if (
@@ -1391,6 +1426,7 @@ class _PendingReminder:
     text: str
     deadline: float
     token: int
+    local: bool = False
 
 
 def _reason_is_success(reason_code) -> bool:
@@ -1444,12 +1480,15 @@ class MedicineMqttService:
         worker_interval: float | None = None,
         store: medicine_store.MedicineStore | None = None,
         sync_engine=None,
+        q25_runtime=None,
     ):
         self.config = config
         self._controller = controller
         self._client = client
         self._store = store
         self._sync_engine = sync_engine
+        self._q25 = q25_runtime
+        self._claim_lock = threading.Lock()
         self._clock = clock or time.monotonic
         self._wall_clock = wall_clock or (
             lambda: datetime.now(timezone.utc)
@@ -1479,6 +1518,8 @@ class MedicineMqttService:
         # token -> (boxId, reminderId, accepted_at monotonic)
         # 以每次提交的唯一 token 为键，避免多药盒同 reminderId 相互覆盖/错发回执
         self._pending_accepted: dict[str, tuple[str, str, float]] = {}
+        # Q-25 接管态本地提醒待播（无 MQTT 回执；仅更新本地 reminders/events）
+        self._pending_local_accepted: dict[str, tuple[str, str, float]] = {}
 
         self._box_state: dict[str, str] = {}
         self._last_heartbeat_at: dict[str, float] = {}
@@ -1515,6 +1556,15 @@ class MedicineMqttService:
             "catchup_history_reminders": 0,
             "catchup_acks_published": 0,
             "catchup_request_published": 0,
+            "box_present_skipped": 0,
+            "q25_local_triggers": 0,
+            "q25_local_played": 0,
+            "q25_local_skipped": 0,
+            "q25_local_failed": 0,
+            "q25_transitions": 0,
+            "q25_invalid_frames": 0,
+            "q25_replay_rejected": 0,
+            "q25_plan_missing": 0,
         }
 
         self._client.on_connect = self._on_connect
@@ -1556,12 +1606,32 @@ class MedicineMqttService:
         except Exception:
             self._cleanup_after_start_failure(attached)
             raise
+        runtime = self._q25
+        if runtime is not None:
+            try:
+                runtime.start()
+            except Exception as exc:
+                logger.error(
+                    "Q-25 分身模式启动失败（%s），已回退 v1.0 基线；"
+                    "机器人主程序继续运行",
+                    type(exc).__name__,
+                )
+                try:
+                    runtime.stop()
+                except Exception:
+                    pass
+                self._q25 = None
 
     def _cleanup_after_start_failure(self, attached: bool) -> None:
         with self._lifecycle_lock:
             self._started = False
             self._stopped = True
         self._stop_event.set()
+        if self._q25 is not None:
+            try:
+                self._q25.stop()
+            except Exception:
+                logger.debug("Q-25 启动失败清理异常", exc_info=True)
         if self._sync_engine is not None:
             try:
                 self._sync_engine.stop()
@@ -1595,6 +1665,11 @@ class MedicineMqttService:
             self._started = False
         self._stop_event.set()
         budget_deadline = time.monotonic() + SHUTDOWN_TOTAL_BUDGET_SEC
+        if self._q25 is not None:
+            try:
+                self._q25.stop()
+            except Exception:
+                logger.debug("停止 Q-25 运行时异常", exc_info=True)
         if self._sync_engine is not None:
             remaining_budget = max(0.0, budget_deadline - time.monotonic())
             sync_timeout = min(SYNC_STOP_BUDGET_SEC, remaining_budget)
@@ -1611,6 +1686,7 @@ class MedicineMqttService:
         with self._lock:
             self._pending_retries.clear()
             self._pending_accepted.clear()
+            self._pending_local_accepted.clear()
             self._connected = False
         if started:
             try:
@@ -1667,6 +1743,16 @@ class MedicineMqttService:
             topics.extend(SYNC_SUBSCRIBE_TOPICS)
         return topics
 
+    def attach_q25(self, runtime) -> None:
+        """挂接 Q-25 运行时（须在 start 前调用；仅 start_medicine_service 使用）。"""
+        if self._started or self._stopped:
+            raise RuntimeError("服务已启动或已停止，无法挂接 Q-25")
+        self._q25 = runtime
+
+    @property
+    def q25(self):
+        return self._q25
+
     @property
     def started(self) -> bool:
         with self._lifecycle_lock:
@@ -1707,6 +1793,199 @@ class MedicineMqttService:
         self._check_heartbeat_timeouts()
         self._warn_stale_accepted()
         self._maybe_store_maintenance()
+        self._poll_q25()
+
+    # ---- Q-25 分身模式（在场检测 + 本地独立提醒） ----
+    def _poll_q25(self) -> None:
+        runtime = self._q25
+        if runtime is None or self._stop_event.is_set():
+            return
+        try:
+            runtime.poll()
+        except Exception:
+            logger.exception("Q-25 轮询异常（已忽略，不影响主程序）")
+        try:
+            snapshot = runtime.snapshot()
+            machine_stats = snapshot.get("stats", {})
+            self.stats["q25_invalid_frames"] = int(
+                machine_stats.get("invalid_frames", 0)
+            )
+            self.stats["q25_replay_rejected"] = int(
+                machine_stats.get("replay_rejected", 0)
+            )
+            self.stats["q25_plan_missing"] = int(
+                runtime.stats.get("plan_missing_warnings", 0)
+            )
+        except Exception:
+            logger.debug("同步 Q-25 统计信息异常", exc_info=True)
+
+    def on_q25_presence_change(
+        self, box_id: str, old_state: str, new_state: str, reason: str
+    ) -> None:
+        self._bump("q25_transitions")
+        if new_state == medicine_presence.STATE_BOX_PRESENT:
+            # 回场恢复静默：取消尚未播报的本地接管提醒（记录 skipped/box_present）
+            self._cancel_pending_local_for_box(box_id)
+
+    def is_box_present_silent(self, box_id: str) -> bool:
+        runtime = self._q25
+        if runtime is None:
+            return False
+        try:
+            return bool(runtime.should_be_silent(box_id))
+        except Exception:
+            logger.debug("Q-25 在场静默判定异常，按不静默处理", exc_info=True)
+            return False
+
+    def _cancel_pending_local_for_box(self, box_id: str) -> None:
+        cancelled: list[tuple[str, str]] = []
+        with self._lock:
+            kept_retries = []
+            for item in self._pending_retries:
+                if item.local and item.box_id == box_id:
+                    cancelled.append((item.box_id, item.reminder_id))
+                else:
+                    kept_retries.append(item)
+            self._pending_retries = kept_retries
+            for token, (acc_box, reminder_id, _at) in list(
+                self._pending_local_accepted.items()
+            ):
+                if acc_box == box_id:
+                    cancelled.append((acc_box, reminder_id))
+                    del self._pending_local_accepted[token]
+        for acc_box, reminder_id in cancelled:
+            logger.info(
+                "药盒回场，取消待播 Q-25 本地提醒（boxId=%s, reminderId=%s）",
+                acc_box,
+                reminder_id,
+            )
+            self._send_result(
+                acc_box,
+                reminder_id,
+                "skipped",
+                MSG_BOX_PRESENT,
+                reason="box_present",
+                local=True,
+            )
+
+    def handle_local_reminder(
+        self, reminder: medicine_q25.LocalReminder
+    ) -> bool:
+        """Q-25 接管态到点触发：本地 reminders/events 落盘 + 复用播报链路。"""
+        if self._stop_event.is_set():
+            return False
+        if self._q25 is None or self._store is None:
+            return False
+        box_id = reminder.box_id
+        reminder_id = reminder.reminder_id
+        trigger_wall = self._wall_clock()
+        if trigger_wall.tzinfo is None:
+            trigger_wall = trigger_wall.replace(tzinfo=timezone.utc)
+        trigger_ts = format_utc(trigger_wall)
+        store_ok = True
+        with self._claim_lock:
+            try:
+                existing = self._store.get_reminder(reminder_id)
+            except medicine_store.MedicineStoreError:
+                self._log_store_error()
+                existing = None
+                store_ok = False
+            if existing is not None:
+                # 双端确定性 reminderId 去重：药盒/补传/本地已记录则不重复播报
+                return True
+            try:
+                self._store.record_reminder(
+                    box_id,
+                    reminder_id=reminder_id,
+                    msg_id=reminder.msg_id,
+                    schedule_id=reminder.schedule_id,
+                    slot=reminder.slot,
+                    med_name=reminder.med_name,
+                    dose_text=reminder.dose_text,
+                    scheduled_ts=reminder.scheduled_ts,
+                    triggered_ts=trigger_ts,
+                    late_sec=reminder.late_sec,
+                    source="local_companion",
+                    local_alert=False,
+                    historical=False,
+                    now=trigger_wall,
+                )
+                detail = {
+                    "reminderId": reminder_id,
+                    "scheduleId": reminder.schedule_id,
+                    "scheduledTs": reminder.scheduled_ts,
+                    "source": "local_companion",
+                    "localAlert": False,
+                    "rawEvent": "local.reminder",
+                    "schemaVersion": SCHEMA_VERSION,
+                    "tsSource": "synced",
+                    "lateSec": reminder.late_sec,
+                }
+                if reminder.dose_text is not None:
+                    detail["doseText"] = reminder.dose_text
+                event_input = medicine_store.EventInput(
+                    box_id=box_id,
+                    msg_id=reminder.msg_id,
+                    msg_id_synth=0,
+                    event_id=reminder.event_id,
+                    type="reminded",
+                    raw_channel="local",
+                    raw_event="local.reminder",
+                    ts=trigger_ts,
+                    ts_source="synced",
+                    compartment=reminder.slot,
+                    medicine=reminder.med_name,
+                    detail=detail,
+                    reminder_id=reminder_id,
+                    schedule_id=reminder.schedule_id,
+                    seq=None,
+                    source="local",
+                    version=1,
+                )
+                outcome = self._store.ingest_event(event_input)
+                self._notify_sync()
+                if outcome.status == "duplicate":
+                    logger.info(
+                        "Q-25 本地提醒事件已存在，跳过重复播报（boxId=%s, reminderId=%s）",
+                        box_id,
+                        reminder_id,
+                    )
+                    self._send_result(
+                        box_id,
+                        reminder_id,
+                        "skipped",
+                        MSG_DUPLICATE,
+                        reason="duplicate",
+                        local=True,
+                    )
+                    return True
+            except medicine_store.MedicineStoreError:
+                self._log_store_error()
+                store_ok = False
+            self._dedupe.contains_or_add(f"rem:{box_id}:{reminder_id}")
+            self._dedupe.contains_or_add(f"msg:{box_id}:{reminder.msg_id}")
+        text = render_reminder_text(
+            self.config.tts_template,
+            reminder.med_name,
+            reminder.dose_text,
+        )
+        if not text:
+            self._send_result(
+                box_id, reminder_id, "rejected", MSG_REJECTED, local=True
+            )
+            return True
+        self._bump("q25_local_triggers")
+        logger.info(
+            "Q-25 接管态触发本地提醒（boxId=%s, reminderId=%s, scheduleId=%s, "
+            "lateSec=%d, 存储=%s）",
+            box_id,
+            reminder_id,
+            reminder.schedule_id,
+            reminder.late_sec,
+            "ok" if store_ok else "degraded",
+        )
+        self._submit_reminder(box_id, reminder_id, text, local=True)
+        return True
 
     def _maybe_store_maintenance(self, *, force: bool = False) -> None:
         """低频本地存储维护：保留期清理、WAL checkpoint、积压告警（L3）。"""
@@ -2631,6 +2910,27 @@ class MedicineMqttService:
             )
             return
 
+        # Q-25 分身模式：药盒在场时 companion 完全静默（不播报、不独立提醒），
+        # 回执 skipped(reason="box_present")（v1.x 演进扩展，不破坏 v1.0 枚举）。
+        if self.is_box_present_silent(msg.box_id):
+            self._store_realtime_reminder(msg)
+            self._bump("skipped")
+            self._bump("box_present_skipped")
+            logger.info(
+                "药盒在场，Q-25 静默跳过提醒（boxId=%s, msgId=%s, reminderId=%s）",
+                msg.box_id,
+                msg.msg_id,
+                reminder_id,
+            )
+            self._send_result(
+                msg.box_id,
+                reminder_id,
+                "skipped",
+                MSG_BOX_PRESENT,
+                reason="box_present",
+            )
+            return
+
         if self._dedupe.contains_or_add(f"rem:{msg.box_id}:{reminder_id}"):
             self._bump("duplicates")
             self._bump("duplicate_results")
@@ -2835,13 +3135,15 @@ class MedicineMqttService:
         return None
 
     def _submit_reminder(
-        self, box_id: str, reminder_id: str, text: str
+        self, box_id: str, reminder_id: str, text: str, *, local: bool = False
     ) -> None:
         if self._stop_event.is_set():
             return
         priority = self._priority_failure()
         if priority is not None:
-            self._send_terminal_failure(priority, box_id, reminder_id)
+            self._send_terminal_failure(
+                priority, box_id, reminder_id, local=local
+            )
             return
         token = uuid.uuid4().hex
         try:
@@ -2854,9 +3156,10 @@ class MedicineMqttService:
                 if self.config.reminder_ttl_sec <= 0:
                     self._bump("skipped")
                     logger.info(
-                        "设备正忙且不重试，跳过药盒提醒（boxId=%s, reminderId=%s）",
+                        "设备正忙且不重试，跳过提醒（boxId=%s, reminderId=%s, local=%s）",
                         box_id,
                         reminder_id,
+                        bool(local),
                     )
                     self._send_result(
                         box_id,
@@ -2864,31 +3167,44 @@ class MedicineMqttService:
                         "skipped",
                         MSG_BUSY_TIMEOUT,
                         reason="busy_timeout",
+                        local=local,
                     )
                 else:
-                    self._schedule_retry(box_id, reminder_id, text)
+                    self._schedule_retry(
+                        box_id, reminder_id, text, local=local
+                    )
             else:
-                self._send_terminal_failure(outcome, box_id, reminder_id)
+                self._send_terminal_failure(
+                    outcome, box_id, reminder_id, local=local
+                )
         except Exception:
             logger.exception(
-                "提交药盒提醒播报异常（boxId=%s, reminderId=%s）",
+                "提交提醒播报异常（boxId=%s, reminderId=%s, local=%s）",
                 box_id,
                 reminder_id,
+                bool(local),
             )
             self._bump("rejected")
             self._send_result(
-                box_id, reminder_id, "rejected", MSG_REJECTED
+                box_id, reminder_id, "rejected", MSG_REJECTED, local=local
             )
         else:
-            self._register_accepted(box_id, reminder_id, token)
+            self._register_accepted(
+                box_id, reminder_id, token, local=local
+            )
             self._bump("accepted")
             logger.info(
-                "药盒提醒已受理（boxId=%s, reminderId=%s）",
+                "提醒已受理（boxId=%s, reminderId=%s, local=%s）",
                 box_id,
                 reminder_id,
+                bool(local),
             )
             self._send_result(
-                box_id, reminder_id, "accepted", MSG_ACCEPTED
+                box_id,
+                reminder_id,
+                "accepted",
+                MSG_ACCEPTED,
+                local=local,
             )
 
     def _classify_submit_error(self, exc: remote.RemoteApiError) -> str:
@@ -2908,14 +3224,20 @@ class MedicineMqttService:
         return "error"
 
     def _send_terminal_failure(
-        self, outcome: str, box_id: str, reminder_id: str
+        self,
+        outcome: str,
+        box_id: str,
+        reminder_id: str,
+        *,
+        local: bool = False,
     ) -> None:
         if outcome == "listening":
             self._bump("skipped")
             logger.info(
-                "监听模式不支持播报，跳过药盒提醒（boxId=%s, reminderId=%s）",
+                "监听模式不支持播报，跳过提醒（boxId=%s, reminderId=%s, local=%s）",
                 box_id,
                 reminder_id,
+                bool(local),
             )
             self._send_result(
                 box_id,
@@ -2923,13 +3245,15 @@ class MedicineMqttService:
                 "skipped",
                 MSG_LISTENING_MODE,
                 reason="listening_mode",
+                local=local,
             )
         elif outcome == "no_speaker":
             self._bump("skipped")
             logger.info(
-                "语音播报不可用，跳过药盒提醒（boxId=%s, reminderId=%s）",
+                "语音播报不可用，跳过提醒（boxId=%s, reminderId=%s, local=%s）",
                 box_id,
                 reminder_id,
+                bool(local),
             )
             self._send_result(
                 box_id,
@@ -2937,13 +3261,15 @@ class MedicineMqttService:
                 "skipped",
                 MSG_NO_SPEAKER,
                 reason="no_speaker",
+                local=local,
             )
         elif outcome == "shutting_down":
             self._bump("skipped")
             logger.info(
-                "设备关机中，跳过药盒提醒（boxId=%s, reminderId=%s）",
+                "设备关机中，跳过提醒（boxId=%s, reminderId=%s, local=%s）",
                 box_id,
                 reminder_id,
+                bool(local),
             )
             self._send_result(
                 box_id,
@@ -2951,21 +3277,28 @@ class MedicineMqttService:
                 "skipped",
                 MSG_SHUTTING_DOWN,
                 reason="shutting_down",
+                local=local,
             )
         else:
             self._bump("rejected")
             logger.warning(
-                "药盒提醒受理失败（boxId=%s, reminderId=%s, outcome=%s）",
+                "提醒受理失败（boxId=%s, reminderId=%s, outcome=%s, local=%s）",
                 box_id,
                 reminder_id,
                 outcome,
+                bool(local),
             )
             self._send_result(
-                box_id, reminder_id, "rejected", MSG_REJECTED
+                box_id, reminder_id, "rejected", MSG_REJECTED, local=local
             )
 
     def _schedule_retry(
-        self, box_id: str, reminder_id: str, text: str
+        self,
+        box_id: str,
+        reminder_id: str,
+        text: str,
+        *,
+        local: bool = False,
     ) -> None:
         now = self._clock()
         deadline = now + self.config.reminder_ttl_sec
@@ -2979,20 +3312,30 @@ class MedicineMqttService:
                     text=text,
                     deadline=deadline,
                     token=token,
+                    local=local,
                 )
             )
         logger.info(
-            "设备正忙，药盒提醒进入有限重试（boxId=%s, reminderId=%s, TTL=%.0fs）",
+            "设备正忙，提醒进入有限重试（boxId=%s, reminderId=%s, TTL=%.0fs, local=%s）",
             box_id,
             reminder_id,
             self.config.reminder_ttl_sec,
+            bool(local),
         )
 
     def _register_accepted(
-        self, box_id: str, reminder_id: str, token: str
+        self,
+        box_id: str,
+        reminder_id: str,
+        token: str,
+        *,
+        local: bool = False,
     ) -> None:
         with self._lock:
-            self._pending_accepted[token] = (
+            target = (
+                self._pending_local_accepted if local else self._pending_accepted
+            )
+            target[token] = (
                 box_id,
                 reminder_id,
                 self._clock(),
@@ -3017,7 +3360,10 @@ class MedicineMqttService:
             priority = self._priority_failure()
             if priority is not None:
                 self._send_terminal_failure(
-                    priority, item.box_id, item.reminder_id
+                    priority,
+                    item.box_id,
+                    item.reminder_id,
+                    local=item.local,
                 )
                 continue
             token = uuid.uuid4().hex
@@ -3031,9 +3377,10 @@ class MedicineMqttService:
                     if self._clock() >= item.deadline:
                         self._bump("skipped")
                         logger.info(
-                            "药盒提醒等待超时未播报（boxId=%s, reminderId=%s）",
+                            "提醒等待超时未播报（boxId=%s, reminderId=%s, local=%s）",
                             item.box_id,
                             item.reminder_id,
+                            bool(item.local),
                         )
                         self._send_result(
                             item.box_id,
@@ -3041,18 +3388,23 @@ class MedicineMqttService:
                             "skipped",
                             MSG_BUSY_TIMEOUT,
                             reason="busy_timeout",
+                            local=item.local,
                         )
                     else:
                         kept.append(item)
                 else:
                     self._send_terminal_failure(
-                        outcome, item.box_id, item.reminder_id
+                        outcome,
+                        item.box_id,
+                        item.reminder_id,
+                        local=item.local,
                     )
             except Exception:
                 logger.exception(
-                    "重试提交药盒提醒异常（boxId=%s, reminderId=%s）",
+                    "重试提交提醒异常（boxId=%s, reminderId=%s, local=%s）",
                     item.box_id,
                     item.reminder_id,
+                    bool(item.local),
                 )
                 if self._clock() >= item.deadline:
                     self._bump("skipped")
@@ -3062,21 +3414,30 @@ class MedicineMqttService:
                         "skipped",
                         MSG_BUSY_TIMEOUT,
                         reason="busy_timeout",
+                        local=item.local,
                     )
                 else:
                     kept.append(item)
             else:
                 self._register_accepted(
-                    item.box_id, item.reminder_id, token
+                    item.box_id,
+                    item.reminder_id,
+                    token,
+                    local=item.local,
                 )
                 self._bump("accepted")
                 logger.info(
-                    "药盒提醒已受理（补播；boxId=%s, reminderId=%s）",
+                    "提醒已受理（补播；boxId=%s, reminderId=%s, local=%s）",
                     item.box_id,
                     item.reminder_id,
+                    bool(item.local),
                 )
                 self._send_result(
-                    item.box_id, item.reminder_id, "accepted", MSG_ACCEPTED
+                    item.box_id,
+                    item.reminder_id,
+                    "accepted",
+                    MSG_ACCEPTED,
+                    local=item.local,
                 )
 
         with self._lock:
@@ -3102,11 +3463,49 @@ class MedicineMqttService:
         if not isinstance(token, str) or not token:
             # 仅药盒内部提交携带 token；HTTP play_reminder 等无 token，不匹配待回执
             return
+        local_entry = None
         entry = None
         with self._lock:
-            candidate = self._pending_accepted.get(token)
-            if candidate is not None and candidate[1] == reminder_id:
-                entry = self._pending_accepted.pop(token, None)
+            local_candidate = self._pending_local_accepted.get(token)
+            if local_candidate is not None and local_candidate[1] == reminder_id:
+                local_entry = self._pending_local_accepted.pop(token, None)
+            else:
+                candidate = self._pending_accepted.get(token)
+                if candidate is not None and candidate[1] == reminder_id:
+                    entry = self._pending_accepted.pop(token, None)
+        if local_entry is not None:
+            box_id, _entry_reminder_id, _accepted_at = local_entry
+            logger.info(
+                "Q-25 本地提醒播报结束（boxId=%s, reminderId=%s, ok=%s）",
+                box_id,
+                reminder_id,
+                bool(ok),
+            )
+            if ok:
+                self._bump("played")
+                self._send_result(
+                    box_id, reminder_id, "played", MSG_PLAYED, local=True
+                )
+            elif self._controller.shutting_down:
+                self._bump("skipped")
+                self._send_result(
+                    box_id,
+                    reminder_id,
+                    "skipped",
+                    MSG_SHUTTING_DOWN,
+                    reason="shutting_down",
+                    local=True,
+                )
+            else:
+                self._bump("failed")
+                self._send_result(
+                    box_id,
+                    reminder_id,
+                    "failed",
+                    MSG_PLAYBACK_FAILED,
+                    local=True,
+                )
+            return
         if entry is None:
             return
         box_id, _entry_reminder_id, _accepted_at = entry
@@ -3148,12 +3547,15 @@ class MedicineMqttService:
             self._pending_retries.clear()
             accepted = list(self._pending_accepted.items())
             self._pending_accepted.clear()
+            local_accepted = list(self._pending_local_accepted.items())
+            self._pending_local_accepted.clear()
         for item in retries:
             self._bump("skipped")
             logger.info(
-                "设备关机，跳过等待中的药盒提醒（boxId=%s, reminderId=%s）",
+                "设备关机，跳过等待中的提醒（boxId=%s, reminderId=%s, local=%s）",
                 item.box_id,
                 item.reminder_id,
+                bool(item.local),
             )
             self._send_result(
                 item.box_id,
@@ -3161,6 +3563,7 @@ class MedicineMqttService:
                 "skipped",
                 MSG_SHUTTING_DOWN,
                 reason="shutting_down",
+                local=item.local,
             )
         for _token, (box_id, reminder_id, _accepted_at) in accepted:
             self._bump("skipped")
@@ -3175,6 +3578,21 @@ class MedicineMqttService:
                 "skipped",
                 MSG_SHUTTING_DOWN,
                 reason="shutting_down",
+            )
+        for _token, (box_id, reminder_id, _accepted_at) in local_accepted:
+            self._bump("skipped")
+            logger.info(
+                "设备关机，取消待播 Q-25 本地提醒（boxId=%s, reminderId=%s）",
+                box_id,
+                reminder_id,
+            )
+            self._send_result(
+                box_id,
+                reminder_id,
+                "skipped",
+                MSG_SHUTTING_DOWN,
+                reason="shutting_down",
+                local=True,
             )
 
     # ---- time/sync ----
@@ -3227,7 +3645,29 @@ class MedicineMqttService:
         message: str,
         *,
         reason: str | None = None,
+        local: bool = False,
     ) -> None:
+        if local:
+            # Q-25 接管态本地提醒：不产生 MQTT reminder/result 回执，仅本地闭环记录
+            if self._store is not None:
+                try:
+                    self._store.update_reminder_result(
+                        box_id,
+                        reminder_id,
+                        result,
+                        reason=reason,
+                        result_msg_id=None,
+                        now=self._wall_clock(),
+                    )
+                except medicine_store.MedicineStoreError:
+                    self._log_store_error()
+            if result == "played":
+                self._bump("q25_local_played")
+            elif result == "skipped":
+                self._bump("q25_local_skipped")
+            elif result == "failed":
+                self._bump("q25_local_failed")
+            return
         payload = build_result_payload(
             box_id,
             reminder_id,
@@ -3318,6 +3758,7 @@ class MedicineMqttService:
     def _warn_stale_accepted(self) -> None:
         now = self._clock()
         stale: list[tuple[str, str]] = []
+        stale_local: list[tuple[str, str]] = []
         with self._lock:
             for token, (box_id, reminder_id, accepted_at) in list(
                 self._pending_accepted.items()
@@ -3325,9 +3766,23 @@ class MedicineMqttService:
                 if now - accepted_at > ACCEPTED_STALE_WARN_SEC:
                     stale.append((box_id, reminder_id))
                     del self._pending_accepted[token]
+            for token, (box_id, reminder_id, accepted_at) in list(
+                self._pending_local_accepted.items()
+            ):
+                if now - accepted_at > ACCEPTED_STALE_WARN_SEC:
+                    stale_local.append((box_id, reminder_id))
+                    del self._pending_local_accepted[token]
         for box_id, reminder_id in stale:
             logger.warning(
                 "药盒提醒已受理但超过 %.0f 秒未收到播报完成回调"
+                "（boxId=%s, reminderId=%s）",
+                ACCEPTED_STALE_WARN_SEC,
+                box_id,
+                reminder_id,
+            )
+        for box_id, reminder_id in stale_local:
+            logger.warning(
+                "Q-25 本地提醒已受理但超过 %.0f 秒未收到播报完成回调"
                 "（boxId=%s, reminderId=%s）",
                 ACCEPTED_STALE_WARN_SEC,
                 box_id,
@@ -3344,6 +3799,7 @@ def start_medicine_service(
     clock: Callable[[], float] | None = None,
     wall_clock: Callable[[], datetime] | None = None,
     worker_interval: float | None = None,
+    q25_scanner_factory=None,
 ) -> MedicineMqttService | None:
     """按环境变量启动药盒 MQTT 服务；默认关闭/任何失败只记日志并返回 None。"""
     env = os.environ if environ is None else environ
@@ -3361,6 +3817,11 @@ def start_medicine_service(
                 "药盒 MQTT 未启用，%s/%s 已忽略（保持 v1 行为）",
                 medicine_store.STORE_ENABLE_ENV,
                 SYNC_ENABLE_ENV,
+            )
+        if _flag(env, medicine_presence.Q25_ENABLE_ENV):
+            logger.warning(
+                "药盒 MQTT 未启用，%s 已忽略（Q-25 保持关闭）",
+                medicine_presence.Q25_ENABLE_ENV,
             )
         return None
     if not config.use_tls:
@@ -3469,6 +3930,53 @@ def start_medicine_service(
         store=store,
         sync_engine=sync_engine,
     )
+
+    # Q-25 分身模式（默认关闭；依赖 STORE_ENABLE=1 + SYNC_ENABLE=1）
+    q25_requested = _flag(env, medicine_presence.Q25_ENABLE_ENV)
+    q25_config = (
+        medicine_presence.load_q25_config(env) if q25_requested else None
+    )
+    if q25_requested and q25_config is None:
+        logger.warning(
+            "Q-25 配置无效或缺失，已降级回退 v1.0 基线（不影响主程序）"
+        )
+    if q25_config is not None:
+        if store is None or sync_engine is None:
+            logger.warning(
+                "Q-25 已启用但本地存储/云同步未就绪（需 %s=1 且 %s=1 且配置完整），"
+                "已降级回退 v1.0 基线（不影响主程序）",
+                medicine_store.STORE_ENABLE_ENV,
+                SYNC_ENABLE_ENV,
+            )
+        else:
+            try:
+                scanner = (
+                    q25_scanner_factory(q25_config)
+                    if q25_scanner_factory is not None
+                    else None
+                )
+                runtime = medicine_q25.Q25Runtime(
+                    q25_config,
+                    store,
+                    scanner=scanner,
+                    allowed_box_ids=config.box_ids,
+                    clock=clock,
+                    wall_clock=wall_clock,
+                    submit_callback=service.handle_local_reminder,
+                    on_change=service.on_q25_presence_change,
+                )
+                service.attach_q25(runtime)
+                logger.info(
+                    "Q-25 分身模式已启用（依赖本地存储与云同步；默认接管调度，"
+                    "收到有效认证广播后按在场/离场切换）"
+                )
+            except Exception as exc:
+                logger.error(
+                    "Q-25 初始化失败（%s），已降级回退 v1.0 基线；"
+                    "机器人主程序继续运行",
+                    type(exc).__name__,
+                )
+                runtime = None
     try:
         service.start()
     except Exception as exc:

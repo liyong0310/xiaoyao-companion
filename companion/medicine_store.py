@@ -324,7 +324,11 @@ def source_priority(source: Any) -> int:
 
 
 def decide_lww(local: Any, remote: Any) -> tuple[str, str | None]:
-    """13.11.2 冲突裁决：最新 ts 取胜；相等时依次 version/seq/来源/哈希。
+    """13.11.2 冲突裁决：最新 ts 取胜；相等时依次来源优先级/version/seq/哈希。
+
+    tie-breaker 顺序（主人 Q-08 已拍板）：``ts → source_priority → version →
+    seq → content_hash``；``source_priority`` 为药盒源（``box_mqtt``/
+    ``box_catchup`` 平级）> ``local`` > ``cloud_sync``。
 
     返回 ``(winner, tie_break)``：winner 为 ``local``/``remote``/``equal``；
     按 ts 直接分胜负时 tie_break 为 None。
@@ -333,6 +337,11 @@ def decide_lww(local: Any, remote: Any) -> tuple[str, str | None]:
     remote_ts = parse_ts_ms(_row_get(remote, "ts"))
     if local_ts != remote_ts:
         return ("local" if local_ts > remote_ts else "remote"), None
+
+    local_src = source_priority(_row_get(local, "source"))
+    remote_src = source_priority(_row_get(remote, "source"))
+    if local_src != remote_src:
+        return ("local" if local_src > remote_src else "remote"), "source"
 
     local_ver = _row_get(local, "version")
     remote_ver = _row_get(remote, "version")
@@ -347,11 +356,6 @@ def decide_lww(local: Any, remote: Any) -> tuple[str, str | None]:
     remote_seq = -1 if remote_seq is None else int(remote_seq)
     if local_seq != remote_seq:
         return ("local" if local_seq > remote_seq else "remote"), "seq"
-
-    local_src = source_priority(_row_get(local, "source"))
-    remote_src = source_priority(_row_get(remote, "source"))
-    if local_src != remote_src:
-        return ("local" if local_src > remote_src else "remote"), "source"
 
     local_hash = _row_get(local, "content_hash") or ""
     remote_hash = _row_get(remote, "content_hash") or ""

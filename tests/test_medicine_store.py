@@ -459,11 +459,7 @@ def test_decide_lww_rules():
         "local",
         None,
     )
-    # ts 相等 -> version
-    assert decide_lww(base, {**base, "version": 2}) == ("remote", "version")
-    # version 相等 -> seq
-    assert decide_lww(base, {**base, "seq": 3}) == ("remote", "seq")
-    # seq 相等 -> 来源优先级：box_mqtt/box_catchup 平级 > local > cloud_sync
+    # ts 相等 -> 来源优先级（Q-08 已拍板）：box_mqtt/box_catchup 平级 > local > cloud_sync
     assert decide_lww(
         {**base, "source": "cloud_sync"}, {**base, "source": "local"}
     ) == ("remote", "source")
@@ -476,7 +472,24 @@ def test_decide_lww_rules():
     assert decide_lww(
         {**base, "source": "box_catchup"}, {**base, "source": "box_mqtt"}
     ) == ("equal", None)
-    # 来源相同 -> 规范化哈希字典序
+    # 来源优先级先于 version/seq：药盒源即使 version/seq 更低也胜出
+    assert decide_lww(
+        {**base, "source": "cloud_sync", "version": 9, "seq": 99},
+        {**base, "source": "box_mqtt", "version": 1, "seq": 1},
+    ) == ("remote", "source")
+    assert decide_lww(
+        {**base, "source": "local", "version": 1, "seq": 1},
+        {**base, "source": "cloud_sync", "version": 5, "seq": 50},
+    ) == ("local", "source")
+    # 来源相同 -> version
+    assert decide_lww(base, {**base, "version": 2}) == ("remote", "version")
+    assert decide_lww(
+        {**base, "source": "box_mqtt", "version": 1},
+        {**base, "source": "box_mqtt", "version": 3},
+    ) == ("remote", "version")
+    # version 相等 -> seq
+    assert decide_lww(base, {**base, "seq": 3}) == ("remote", "seq")
+    # seq 相等 -> 规范化哈希字典序
     assert decide_lww(
         {**base, "content_hash": "bbb"}, {**base, "content_hash": "aaa"}
     ) == ("local", "hash")
@@ -544,6 +557,19 @@ def test_lww_ts_winner_updates_row_and_logs_conflict(tmp_path, caplog):
             {"source": "cloud_sync"},
             {"source": "local"},
             "remote",
+            "source",
+        ),
+        # 来源优先级先于 version/seq（Q-08）
+        (
+            {"source": "cloud_sync", "version": 9, "seq": 99},
+            {"source": "box_mqtt", "version": 1, "seq": 1},
+            "remote",
+            "source",
+        ),
+        (
+            {"source": "local", "version": 1, "seq": 1},
+            {"source": "cloud_sync", "version": 7, "seq": 70},
+            "local",
             "source",
         ),
     ],
