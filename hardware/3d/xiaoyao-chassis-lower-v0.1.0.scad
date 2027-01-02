@@ -4,8 +4,7 @@
 // 说明：本文件生成底座承力底板（z 25..29），含轮拱/万向轮让位槽、电池托盘孔、
 //       驱动板/MCU 铜柱孔、防跌落/前向传感器窗、线束过孔与急停安全继电器座孔。
 //       电机支架见 xiaoyao-small-parts-v0.1.0.scad（P-14）；胯部过渡罩见
-//       docs/design/mechanical.md（P-20，脚本后续迭代补充）；本环境未安装
-//       OpenSCAD，脚本未经渲染验证，请在本地 OpenSCAD 打开检查后再导出 STL。
+//       docs/design/mechanical.md（P-20，脚本后续迭代补充）；已用 OpenSCAD 2021.01 渲染验证（2027-01-02；STL 不入库），如需修改请在本地 OpenSCAD 重新渲染检查。
 // ============================================================================
 include <common/params.scad>
 
@@ -60,8 +59,8 @@ module chassis_plate() {
             translate([85 + dx, 68 + dy, base_z0 - 1])
                 cylinder(h = bottom_t + 3, d = m3_hole_d);
         }
-        // 底盘 MCU 板（约 70x50，中心 x=60，板框 x 25..95, y -25..25；孔距 60x36）
-        // 与电池托盘前壁 x=12..15 留 10mm、与中路 ToF 过线孔留 >=3.6mm
+        // 底盘 MCU 板（约 70x50，中心 x=63，板框 x 28..98, y -25..25；孔距 60x36）
+        // 与电池托盘前壁 x=12..15 留 13mm、与安装耳最大 x=26 留 2mm、与 ToF 中心孔 (98,32) 留 3.0mm
         for (dx = [-mcu_hole_dx, mcu_hole_dx], dy = [-mcu_hole_dy, mcu_hole_dy]) {
             translate([mcu_center_x + dx, mcu_center_y + dy, base_z0 - 1])
                 cylinder(h = bottom_t + 3, d = m3_hole_d);

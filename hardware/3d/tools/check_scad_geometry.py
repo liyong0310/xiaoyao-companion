@@ -24,15 +24,24 @@
     README 标题/版本同步、BOM-001 与 mechanical 占位尺寸、mechanical §2.1 左右顺序、
     requirements/architecture 急停待确认残留、PR #21 MCU 候选与 CAN/UART 口径、Markdown 表格/围栏。
 
-局限：轻量解释器忽略圆角（rbox/rprism 按包围盒处理）、hull 按并集近似，**不能替代 OpenSCAD 实际
-渲染/布尔运算验证**；本环境未安装、未擅自安装 OpenSCAD。用法：
+局限：轻量解释器忽略圆角（rbox/rprism 按包围盒处理）、hull 按并集近似；**用 --openscad 可再调用
+OpenSCAD CLI 实际渲染全部 .scad 到临时目录并核对 STL 大小/包围盒**（2027-01-02 已用 OpenSCAD 2021.01
+渲染验证：11 个零件成功、params.scad 空预期，STL 不入库）。用法：
   python hardware/3d/tools/check_scad_geometry.py
+  python hardware/3d/tools/check_scad_geometry.py --openscad <openscad.com 路径>
 """
 from __future__ import annotations
 
+import argparse
 import math
+import os
 import re
+import shutil
+import struct
+import subprocess
 import sys
+import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -904,7 +913,127 @@ def circle_min_wall_to_rounded_rect(cx, cy, r, ax, ay, R, n=72):
 # ============================================================================
 # 5. 各模块检查
 # ============================================================================
-def main() -> int:
+def resolve_openscad(arg: str | None) -> str | None:
+    """定位 OpenSCAD CLI：--openscad 参数 > 环境变量 OPENSCAD_BIN > PATH（openscad.com/openscad）。"""
+    cands = []
+    if arg:
+        cands.append(arg)
+    env = os.environ.get("OPENSCAD_BIN")
+    if env:
+        cands.append(env)
+    for name in ("openscad.com", "openscad", "openscad.exe"):
+        w = shutil.which(name)
+        if w:
+            cands.append(w)
+    for c in cands:
+        if c and (Path(c).is_file() or shutil.which(c)):
+            return str(Path(c)) if Path(c).is_file() else shutil.which(c)
+    return None
+
+
+def parse_stl_bbox(path: Path):
+    """解析 ASCII/Binary STL，返回 (bbox, 三角形数, 类型)。"""
+    b = path.read_bytes()
+    n = len(b)
+    if n == 0:
+        return None, 0, "empty"
+    if n >= 84:
+        tri = struct.unpack_from("<I", b, 80)[0]
+        if 84 + tri * 50 == n:
+            xs, ys, zs = [], [], []
+            off = 84
+            for _ in range(tri):
+                vals = struct.unpack_from("<12f", b, off)
+                for k in range(3, 12, 3):
+                    xs.append(vals[k]); ys.append(vals[k + 1]); zs.append(vals[k + 2])
+                off += 50
+            return (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs)), tri, "binary"
+    xs, ys, zs, tri = [], [], [], 0
+    for line in b.decode("utf-8", "replace").splitlines():
+        s = line.strip()
+        if s.startswith("vertex"):
+            p = s.split()
+            if len(p) >= 4:
+                xs.append(float(p[1])); ys.append(float(p[2])); zs.append(float(p[3]))
+        elif s.startswith("facet normal"):
+            tri += 1
+    if not xs:
+        return None, tri, "ascii-empty"
+    return (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs)), tri, "ascii"
+
+
+def openscad_expected_bboxes(P: dict) -> dict:
+    """各文件期望包围盒：优先由轻量解释器求值顶层几何；个别依赖未实现原语的文件用参数公式/文档范围。"""
+    exp = {}
+    for f in sorted(ROOT.rglob("*.scad")):
+        if f.name == "params.scad":
+            continue
+        try:
+            nd, _ = eval_file(f, P)
+            bb = node_bbox(nd) if nd is not None else None
+        except Exception:
+            bb = None
+        if bb is not None:
+            exp[f.name] = bb
+    r_out = P["visor_r"] - 1 + P["visor_thickness"] + 1  # 94.2
+    exp["xiaoyao-visor-band-v0.1.0.scad"] = (
+        r_out * math.cos(math.radians(P["visor_arc"] / 2)), r_out,
+        -r_out, r_out, P["visor_z0"], P["visor_z1"])
+    # 这两个文件依赖未在轻量解释器中实现的 ellipse_disc/带参 ellipsoid 模块，按 params 与文档基线给出期望范围
+    exp["xiaoyao-head-shell-v0.1.0.scad"] = (-90, 105, -105, 105, 325, 495)
+    exp["xiaoyao-torso-shell-v0.1.0.scad"] = (-105, 105, -142.5, 142.5, 105, 334)
+    return exp
+
+
+def run_openscad_render_checks(exe: str, P: dict) -> None:
+    """可选：调用 OpenSCAD CLI 渲染全部 .scad 到临时目录，校验 rc/STL 大小/包围盒与解析几何一致。"""
+    ver = ""
+    try:
+        vr = subprocess.run([exe, "--version"], capture_output=True, text=True, timeout=60)
+        ver = (vr.stdout or vr.stderr or "").strip().splitlines()[0] if (vr.stdout or vr.stderr) else ""
+    except Exception as e:
+        check(False, "OpenSCAD CLI 可执行", str(e))
+        return
+    check(True, "OpenSCAD CLI 可执行", f"{ver} ({exe})")
+    exp = openscad_expected_bboxes(P)
+    outdir = Path(tempfile.mkdtemp(prefix="xiaoyao_openscad_render_"))
+    files = sorted(ROOT.rglob("*.scad"))
+    for f in files:
+        rel = str(f.relative_to(ROOT)).replace("\\", "/")
+        out = outdir / (rel.replace("/", "__").replace(".scad", ".stl"))
+        t0 = time.time()
+        try:
+            r = subprocess.run([exe, "-o", str(out), str(f)], capture_output=True, text=True, timeout=480)
+            rc, outtxt = r.returncode, (r.stdout or "") + (r.stderr or "")
+        except Exception as e:
+            rc, outtxt = -1, str(e)
+        dt = time.time() - t0
+        text = outtxt.lower()
+        if f.name == "params.scad":
+            ok = (not out.exists() or out.stat().st_size == 0) and ("empty" in text or rc != 0)
+            check(ok, f"OpenSCAD 渲染 {rel}",
+                  f"rc={rc} {dt:.1f}s（参数库无顶层几何，预期空；由其余 11 个零件 include 验证）")
+            continue
+        size = out.stat().st_size if out.exists() else 0
+        if rc != 0 or size == 0:
+            last = [l.strip() for l in outtxt.splitlines() if l.strip()][-2:]
+            check(False, f"OpenSCAD 渲染 {rel}", f"rc={rc} {dt:.1f}s size={size} {' | '.join(last)}")
+            continue
+        bbox, tris, kind = parse_stl_bbox(out)
+        e = exp.get(f.name)
+        if bbox is None or e is None:
+            check(False, f"OpenSCAD 渲染 {rel}", f"STL 解析失败或缺少期望包围盒 bbox={bbox}, exp={e}")
+            continue
+        diff = max(abs(a - b) for a, b in zip(bbox, e))
+        tol = 3.0
+        ok = diff <= tol
+        check(ok, f"OpenSCAD 渲染 {rel}",
+              f"rc=0 {dt:.1f}s STL={size}B tris={tris} {kind} bbox=[{bbox[0]:.2f},{bbox[1]:.2f}]×[{bbox[2]:.2f},{bbox[3]:.2f}]×[{bbox[4]:.2f},{bbox[5]:.2f}] "
+              f"期望差值={diff:.2f}mm")
+    check(True, "OpenSCAD 渲染输出目录（临时，不提交）", str(outdir))
+
+
+def main(openscad_bin: str | None = None) -> int:
     P = parse_params()
     scad_files = sorted(ROOT.rglob("*.scad"))
     check(len(scad_files) >= 12, "scad 文件数量", f"{len(scad_files)} 个")
@@ -1031,15 +1160,26 @@ def main() -> int:
         gap_x = mcu_x0 - tray_world_x1
         check(gap_x >= 2.0, "MCU 板框与电池托盘前壁不重叠（间隙 >=2mm）",
               f"板框 x[{mcu_x0:g},{mcu_x1:g}]，托盘前壁 x≤{tray_world_x1:g}，间隙 {gap_x:g}mm")
-        # 所有圆孔（除 M3 安装孔 r<=2 外）不应压 MCU 板框（电池过线孔 d10/d8）
+        # MCU 板框与托盘安装耳（STL 解析出的耳盒）净距 >=2mm
+        def rect_dist(a, b):
+            dx = max(a[0] - b[1], b[0] - a[1])
+            dy = max(a[2] - b[3], b[2] - a[3])
+            if dx < 0 and dy < 0:
+                return max(dx, dy)
+            return math.hypot(max(dx, 0.0), max(dy, 0.0)) if (dx > 0 and dy > 0) else max(dx, dy)
+        mcu_rect = (mcu_x0, mcu_x1, mcu_y0, mcu_y1)
+        min_ear_gap = min((rect_dist(mcu_rect, (e[0], e[1], e[2], e[3])) for e in ear_world), default=999)
+        check(min_ear_gap >= 2.0, "MCU 板框与电池托盘安装耳净距 >=2mm",
+              f"min_gap={min_ear_gap:.1f}mm（耳最大 x={max((e[1] for e in ear_world), default=0):g}）")
+        # 所有圆孔（除 M3 安装孔 r<=2 外）与 MCU 板框净距 >=2mm（电池过线孔 d10/d8 等）
         bad_wire_board = []
         for h in holes:
             cx, cy, r = h.data
             if r > 2.05:
                 d = dist_point_rect(cx, cy, mcu_x0, mcu_x1, mcu_y0, mcu_y1) - r
-                if d < 0:
+                if d < 2.0:
                     bad_wire_board.append((cx, cy, r, round(d, 2)))
-        check(not bad_wire_board, "底盘非安装孔（过线孔等）不压 MCU 板框", f"bad={bad_wire_board}")
+        check(not bad_wire_board, "底盘非安装孔（过线孔等）与 MCU 板框净距 >=2mm", f"bad={bad_wire_board}")
         # 所有圆孔不应切托盘本体（外形）或安装耳（过线孔需在托盘外）
         bad_tray = []
         for h in holes:
@@ -1459,8 +1599,8 @@ def main() -> int:
         check(False, "L2 俯视图/正视图解析", "未找到代码块")
     # 低-4：README 标题/版本同步
     check("## 7. 版权与合规记录" in rd, "3d README 含 ## 7. 版权与合规记录 标题", "")
-    check("v0.1.0-r2" in rd and "v0.5" in rd and "v0.4" in rd and "v0.3" in rd,
-          "3d README 版本号与关联文档同步（r2 / concept v0.5 / mechanical v0.4 / bom v0.3）", "")
+    check("v0.1.0-r3" in rd and "concept.md` v0.6" in rd and "mechanical.md` v0.5" in rd and "bom.md` v0.4" in rd,
+          "3d README 版本号与关联文档同步（r3 / concept v0.6 / mechanical v0.5 / bom v0.4）", "")
     # 低-4：BOM-001 占位尺寸与 mechanical 一致
     b001 = next((l for l in bom.splitlines() if l.startswith("| BOM-001 |")), "")
     check("130(x)×160(y)×105(z)" in b001 and "160×130×85" not in b001,
@@ -1519,11 +1659,16 @@ def main() -> int:
                 in_t, cols = False, None
         check(not bad_rows, f"Markdown 表格列数一致 {f.name}", f"issues={bad_rows[:5]}")
 
+    # ---- 5.9 可选：OpenSCAD CLI 实际渲染（需 --openscad 或 PATH/OPENSCAD_BIN） ----
+    if openscad_bin:
+        run_openscad_render_checks(openscad_bin, P)
+
     # ---- 输出 ----
     passed = sum(1 for ok, _, _ in results if ok)
     failed = len(results) - passed
     print("=" * 82)
-    print("小药 3D 参数化脚本几何自检 r2（解析 .scad 实际几何 + 3D CSG 重合/翻转 + 跨文档一致性）")
+    print("小药 3D 参数化脚本几何自检 r3（解析 .scad 实际几何 + 3D CSG 重合/翻转 + 跨文档一致性"
+          + (" + OpenSCAD CLI 渲染" if openscad_bin else "") + "）")
     print("=" * 82)
     for ok, name, detail in results:
         tag = "PASS" if ok else "FAIL"
@@ -1543,9 +1688,15 @@ def main() -> int:
     if failed:
         print("存在 FAIL 项，请先修复后再提交。")
     else:
-        print("全部通过（轻量解释器忽略圆角/hull 近似，仍待本地 OpenSCAD 实际渲染验证；本环境未安装、未擅自安装 OpenSCAD）。")
+        if openscad_bin:
+            print("全部通过（已包含 OpenSCAD CLI 实际渲染、STL 解析与包围盒核对；注意圆角/hull 轻量解释器仍为近似）。")
+        else:
+            print("全部通过（轻量解释器部分；未运行 OpenSCAD CLI 渲染：请用 --openscad <路径> 或设置 OPENSCAD_BIN/PATH 以启用渲染验证）。")
     return 0 if failed == 0 else 1
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    ap = argparse.ArgumentParser(description="小药 3D 参数化脚本几何自检（可选 OpenSCAD CLI 渲染）")
+    ap.add_argument("--openscad", default=None, help="OpenSCAD CLI 路径（如 openscad.com；默认取 OPENSCAD_BIN 或 PATH）")
+    args = ap.parse_args()
+    sys.exit(main(resolve_openscad(args.openscad)))

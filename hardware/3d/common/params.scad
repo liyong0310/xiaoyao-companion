@@ -135,8 +135,9 @@ battery_ear_x = battery_l / 2 + 2;   // 62
 battery_ear_y = battery_w / 2 + 2;   // 32
 battery_ear_size = 18;
 battery_ear_h = 6;
-// 底盘 MCU 板（约 70x50，中心 x=60；孔距 60x36；板框 x 25..95, y -25..25）
-mcu_center_x = 60; mcu_center_y = 0;
+// 底盘 MCU 板（约 70x50，中心 x=63；孔距 60x36；板框 x 28..98, y -25..25；
+// 与电池托盘安装耳最大 x=26 留 2mm，与中路 ToF 过线孔 (98,32) 留 3.0mm）
+mcu_center_x = 63; mcu_center_y = 0;
 mcu_hole_dx = 30; mcu_hole_dy = 18;
 mcu_board_l = 70; mcu_board_w = 50;
 // 底板电池线/充电线过孔（避开托盘壁、托盘安装耳、MCU 板、万向轮槽与其它孔）
