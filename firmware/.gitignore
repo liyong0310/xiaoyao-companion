@@ -1,0 +1,28 @@
+# 固件构建产物与二进制（不提交）
+build/
+dist/
+out/
+*.o
+*.d
+*.a
+*.elf
+*.bin
+*.hex
+*.map
+*.uf2
+*.img
+*.dfu
+
+# 本地配置与凭据（模板 config.example.h 可提交；本地文件不入库）
+config.local.h
+*.local.h
+firmware.local.*
+.env
+.env.*
+
+# 本地证书与私钥（不入库）
+certs/
+*.pem
+*.crt
+*.p12
+*.pfx
