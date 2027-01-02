@@ -12,6 +12,8 @@ out/
 *.uf2
 *.img
 *.dfu
+*.wasm
+*.exe
 
 # 本地配置与凭据（模板 config.example.h 可提交；本地文件不入库）
 config.local.h
