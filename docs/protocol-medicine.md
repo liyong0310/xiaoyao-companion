@@ -6,6 +6,7 @@
 | 版本 | v1.0（定稿，待合并） |
 | 日期 | 2027-01-02 |
 | 状态 | 定稿：关键决策已确认，本文档为 v1 协议契约；第 13 节分层记录后续演进：已确认演进原则（13.1）与待细化工程细节（13.9），不改变 v1.0 基线 |
+| 演进设计 | **v1.x 演进设计草案（阶段 1：设计与协议对齐规格，待审核/待确认）**：见第 13.10~13.15 节（本地存储模型、同步协议与状态机、离线补传接收侧、故障转移配合、模块/环境变量、待确认汇总）；不改变 v1.0 基线与 C-1~C-9，不涉及实现代码 |
 | 范围 | 独立药盒设备（ESP32 主控）↔ Jetson `companion/` 的**局域网 MQTT** 业务协议、传输安全、主题/载荷、companion 行为、环境变量、部署与隐私边界 |
 | 关联 | `docs/protocol.md` v1.3（Jetson ↔ 手机 HTTP，独立协议，不受本文档影响）、`firmware/docs/interfaces.md` v0.1（底盘/云台/ESP32 远程开机）、根 `CLAUDE.md` |
 
@@ -15,6 +16,7 @@
 > 1. **第 1~12 节为 v1.0 已定稿基线（不变）**：字段、主题、QoS/retained、回执语义、安全基线与 v1 默认行为不因第 13 节改动；v1 启用与预留边界仍以第 1~12 节为准。
 > 2. **第 13.1 节为已确认演进原则（2027-01-02 主人已确认）**：双向同步 + 药盒为数据源 + 冲突按最新 `ts` 取胜并记脱敏冲突日志、连续 3 次失败或 10~30s 超时可配的自动故障转移、恢复联网后自动回切阿里云主端点、断云期间 companion 替代云端、药盒离线缓存 ≥7 天/FIFO/`msgId` 幂等/连上即增量补传、本地云端为 companion 内模块（与 `companion/medicine` 集成）、数据模型对齐 `iot-smart-medicine-box`、主/备端点、手机端 v1 暂不改。上述原则不再作为「待确认」项。
 > 3. **第 13.9 节为待细化的工程细节**：具体的接口/字段/容量/安全/参数默认值等仍需细化确认；后续以 v1.x 兼容扩展、v2 新版本或独立扩展文档（如 `docs/protocol-medicine-sync.md`）落地，并由后续 PR 实现。
+> 4. **第 13.10~13.15 节为阶段 1 设计与协议对齐规格草案（2027-01-02，待审核/待确认）**：在 13.1~13.9 基础上把已确认原则细化为可实施的本地存储模型、同步协议与状态机、离线补传接收侧、自动故障转移配合、模块/环境变量规格，并汇总待确认项（13.15）；仍不改变第 1~12 节 v1.0 基线与 C-1~C-9，不涉及实现代码。
 
 ---
 
@@ -906,7 +908,7 @@ log_type notice
 | 多药盒联调 | **硬件到位后** | 协议与 ACL 天生支持多盒；v1 先验证单盒 `box01` |
 | 药盒触发后的本地声光联动细化（静音/灯闪、由 `reminder/result(played)` 控制） | **待药盒成型** | 协议已支持回执，具体行为按药盒能力与体验确认 |
 | `paho-mqtt >= 2.0` 写入 `requirements.txt` 与第三方许可登记 | **实现 PR** | 已获准新增该依赖；本 PR 不改依赖 |
-| 双模式与故障转移、companion 本地云端角色、与阿里云双向同步、药盒离线缓存补传 | **演进（第 13 节）** | 详见第 13 节「双模式与同步（演进：已确认原则 + 待细化）」：已确认演进原则与待细化工程细节；v1 仍按本表与第 1~12 节执行 |
+| 双模式与故障转移、companion 本地云端角色、与阿里云双向同步、药盒离线缓存补传 | **演进（第 13 节）** | 详见第 13 节「双模式与同步（演进：已确认原则 + 待细化）」：已确认演进原则与待细化工程细节；阶段 1 设计与协议对齐规格草案见 13.10~13.15（待审核/待确认）；v1 仍按本表与第 1~12 节执行 |
 
 ---
 
@@ -1067,6 +1069,902 @@ log_type notice
 | E-12 | 漏服 `missed` 生成规则、`taken` 事件映射（按键/取药检测/称重）、提醒后确认时限；同步时间口径与时区 | 统一 UTC 存储/展示按 `Asia/Shanghai`；规则待业务/药盒能力细化 |
 | E-13 | 新能力默认开关与回退、验收标准（断云/断网/断 Jetson 场景不丢不重、提醒准时、恢复后一致、切换耗时上限） | 新能力默认关闭、独立配置启用；验收项覆盖已确认原则 C-1~C-9；扩展设计文档列出联调验收清单 |
 
+> 阶段 1 已按以上原则把演进内容细化为可实施规格草案（见 13.10~13.15）：本地存储模型（SQLite）、companion ↔ 阿里云同步协议与状态机、药盒离线补传接收侧、自动故障转移配合、模块结构与环境变量；仍未确认项统一汇总于 13.15。E-01~E-13 继续有效，确认结果后续回填。
+
+---
+
+### 13.10 本地存储模型（companion 侧 SQLite，阶段 1 规格草案）
+
+> **状态**：v1.x 演进设计（阶段 1：设计与协议对齐规格，**待审核/待确认**）。本节及 13.11~13.15 为实现前规格草案，**不涉及实现代码**；未启用新开关时行为与第 1~12 节 v1.0 及 `companion/medicine.py` v1.0 基线一致。v1.0「默认不落盘」原则在本节演进为「**默认关闭、显式启用后落盘**」。
+
+#### 13.10.1 定位、开关与开关矩阵
+
+- **存储引擎**：Python 标准库 `sqlite3`（单文件本地数据库，零新增第三方依赖）；阶段 2 不引入 ORM、不引入 `cryptography`/SQLCipher 等额外依赖（加密策略见 13.10.5，待确认）。
+- **开关与默认关闭**：新增 `XIAOYAO_MEDICINE_STORE_ENABLE`（默认空/关闭，仅 `1` 启用）；未启用时**不创建数据库文件、不启动存储/同步线程、不订阅 `sync/*` 主题**，去重表仍为内存 LRU，保持 v1.0 行为。
+- **开关矩阵**（`MQTT_ENABLE` = `XIAOYAO_MEDICINE_MQTT_ENABLE`；`STORE_ENABLE` = `XIAOYAO_MEDICINE_STORE_ENABLE`；`SYNC_ENABLE` = `XIAOYAO_MEDICINE_SYNC_ENABLE`）：
+
+| `MQTT_ENABLE` | `STORE_ENABLE` | `SYNC_ENABLE` | 运行行为 |
+|---|---|---|---|
+| 非 `1` | 任意 | 任意 | v1 不启动药盒服务（同 6.1；`STORE_ENABLE`/`SYNC_ENABLE` 单独置 `1` 时仅记告警并忽略） |
+| `1` | 非 `1` | 任意 | v1 纯转发/播报/回执（不落盘；`SYNC_ENABLE=1` 告警并保持同步关闭；不订阅 `sync/*`） |
+| `1` | `1` | 非 `1` | 陪伴模式本地云端：落盘、接收补传（`sync/*`）、本地查询/统计；不连接阿里云 |
+| `1` | `1` | `1` | 本地落盘 + 补传接收 + companion ↔ 阿里云双向同步（需 13.11/13.14 云配置齐全，否则告警并保持同步关闭或降级） |
+
+#### 13.10.2 文件位置、权限、SQLite 参数与迁移
+
+| 项 | 规格（阶段 1 草案） |
+|---|---|
+| 数据库路径 | 环境变量 `XIAOYAO_MEDICINE_DB_PATH`；默认 `~/.local/share/xiaoyao/medicine/medicine.db`（`os.path.expanduser` 展开）；为空或非法回落默认；禁止放在仓库目录内 |
+| 目录/文件权限 | 数据目录自动创建且权限 **`0700`**；数据库文件 **`0600`**；WAL/SHM 与主库同目录，由 `0700` 目录保护；启动时检查并收紧（过宽则 `chmod` 并记脱敏告警） |
+| SQLite 参数 | `journal_mode=WAL`；`synchronous=NORMAL`（WAL 下掉电不损坏数据库；如要求最近事务不丢可改 `FULL`，待确认）；`foreign_keys=ON`；`busy_timeout=5000`ms；单写者模型（后台 worker 线程串行写，读连接只读），定期 `PRAGMA wal_checkpoint(TRUNCATE)` |
+| schema 版本号 | `meta` 表 `key='schema_version'`（初始 `'1'`），并同步 `PRAGMA user_version=1`；本节表结构为实现 `schema_version=1` 草案 |
+| 迁移策略 | 启动时比较 `schema_version` 与程序内置版本；按版本号顺序在**单事务**内执行迁移；迁移前用 SQLite 在线备份 API 生成 `medicine.db.pre-v<N>.bak`（`0600`，是否保留最近 1 份待确认）；迁移失败回滚并降级为「无持久化 v1 行为」，不破坏原文件；数据库版本**高于**程序支持版本时拒绝写入、记错误日志并降级（不删除文件） |
+| 失败降级 | 路径不可写、磁盘满、数据库损坏/打开失败 → 记录脱敏错误日志，存储停用并降级为 v1（不落盘、不 ack 补传批次），**不阻塞主程序与关机** |
+| 凭据与隐私 | 数据库**不存**任何密钥/明文凭据：MQTT 用户名/密码、CA 私钥、云端 token、`XIAOYAO_REMOTE_TOKEN`、配对码；不存原始 MQTT payload 原文；日志脱敏默认沿用 `LOG_REDACT=1`（冲突日志始终脱敏，见 13.10.3(9)） |
+
+#### 13.10.3 表结构与字段（`schema_version = 1`）
+
+> 下列 DDL 为**字段/类型/主键/唯一键/索引规格**（SQLite 方言），阶段 2 实现须保证等价约束；时间字段统一为 ISO-8601 UTC 字符串（如 `2027-01-02T08:00:00Z`），SQLite 无布尔类型用 `0/1`。
+
+**（1）元数据与时间同步表**
+
+```sql
+CREATE TABLE meta (
+  key        TEXT PRIMARY KEY,           -- 如 schema_version / created_at / app_version / store_scope
+  value      TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE time_sync (
+  box_id          TEXT PRIMARY KEY REFERENCES boxes(box_id),
+  last_sent_at    TEXT,                  -- 最近一次发送 time/sync 的本地时间 UTC
+  last_ack_at     TEXT,                  -- 最近收到 ack(cmd=time.sync) 的本地时间 UTC
+  last_result     TEXT,                  -- ok / accepted / expired / rejected / failed 等
+  last_ts_source  TEXT,                  -- synced / unsynced（来自 status/heartbeat）
+  last_skew_sec   INTEGER,               -- 最近 time_skew 告警的 detail.skewSec（如有）
+  last_sync_ts    TEXT,                  -- 最近 time/sync 载荷的 ts（UTC 基准）
+  unsynced_since  TEXT,                  -- 连续 unsynced 起始时间（本地接收时间）
+  updated_at      TEXT NOT NULL
+);
+```
+
+**（2）药盒标识与映射表 `boxes`**
+
+```sql
+CREATE TABLE boxes (
+  box_id            TEXT PRIMARY KEY,             -- v1 boxId：^[a-z0-9][a-z0-9_-]{0,31}$
+  device_id         TEXT NOT NULL UNIQUE,         -- iot-smart-medicine-box device_id（分库/云同步键）
+  alias             TEXT,                         -- 本地别名（不参与同步）
+  mode              TEXT NOT NULL DEFAULT 'unknown'
+                    CHECK (mode IN ('primary','secondary','unknown')), -- 最近观测端点模式，仅记录不控制药盒
+  status            TEXT NOT NULL DEFAULT 'unknown'
+                    CHECK (status IN ('online','offline','error','unknown')),
+  last_seen_ts      TEXT,                         -- companion 本地接收时间 UTC
+  fw_version        TEXT,
+  protocol_version  TEXT,
+  ts_source         TEXT,                         -- synced / unsynced
+  capabilities_json TEXT,                         -- status.capabilities 原样 JSON（无敏感内容）
+  created_at        TEXT NOT NULL,
+  updated_at        TEXT NOT NULL
+);
+```
+
+> `box_id ↔ device_id` 映射来源：配对配置/环境变量 `XIAOYAO_MEDICINE_BOX_DEVICE_MAP`（建议显式配置；未配置时是否允许 `boxId == deviceId` 兜底告警，见 13.15 / E-02 待确认）；当前按 1:1 唯一约束设计，若未来一盒多标识或多盒共用 `device_id` 需迁移调整（待确认）。
+
+**（3）服药/提醒/设备事件表 `events`（对齐云端 `events_<device_id>.db` 的 `events` 并扩展）**
+
+```sql
+CREATE TABLE events (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT, -- companion 本地自增
+  event_id           TEXT,                  -- 跨端业务幂等键（药盒稳定 eventId；缺省为 NULL）
+  msg_id             TEXT NOT NULL,         -- 传输/补传幂等键（C-5；云端历史记录无此值时按 cloud:{device_id}:{remote_id} 确定性合成并标注）
+  box_id             TEXT NOT NULL REFERENCES boxes(box_id),
+  device_id          TEXT NOT NULL,         -- 云端分库键（由 box_id 映射）
+  type               TEXT NOT NULL,         -- 云端口径 events.type：reminded / taken / missed / refill / other ...
+  raw_channel        TEXT NOT NULL,         -- 来源频道：event / reminder/triggered / sync.batch / cloud
+  raw_event          TEXT,                  -- 原始事件名，如 pill_taken / button_pressed / reminder.triggered
+  ts                 TEXT NOT NULL,         -- 原始事件时间 UTC（药盒为数据源，不被接收时间覆盖）
+  ts_source          TEXT NOT NULL DEFAULT 'unsynced'
+                     CHECK (ts_source IN ('synced','unsynced')),
+  compartment        INTEGER,               -- 对应 v1 slot（1~99；缺省 NULL）
+  medicine           TEXT,                  -- 药名（敏感；日志不打印；不进冲突日志）
+  detail_json        TEXT NOT NULL DEFAULT '{}', -- 结构化 JSON：doseText/reminderId/scheduleId/source/localAlert/rawEvent/rawType/schemaVersion/tsSource 等
+  reminder_id        TEXT,
+  schedule_id        TEXT,
+  seq                INTEGER,               -- 药盒侧递增序号（辅助排序/丢包观察）
+  source             TEXT NOT NULL DEFAULT 'box_mqtt'
+                     CHECK (source IN ('box_mqtt','box_catchup','cloud_sync','local')),
+  content_hash       TEXT NOT NULL,         -- 规范化内容 SHA-256（冲突判定，不记录原文）
+  version            INTEGER NOT NULL DEFAULT 1, -- 数据版本（药盒/云端提供时保留；LWW tie-breaker 候选）
+  received_at        TEXT NOT NULL,         -- companion 接收时间 UTC（审计/排序辅助，不覆盖 ts）
+  remote_id          TEXT,                  -- 云端 events.id
+  remote_received_at TEXT,                  -- 云端 received_at（拉取/推送回执）
+  sync_state         TEXT NOT NULL DEFAULT 'pending'
+                     CHECK (sync_state IN ('pending','syncing','synced','conflict','error')),
+  sync_attempts      INTEGER NOT NULL DEFAULT 0,
+  next_retry_at      TEXT,
+  last_error         TEXT,                  -- 脱敏错误码/短文本（不含药名/剂量/原始 payload）
+  synced_at          TEXT,                  -- 云端确认时间 UTC
+  created_at         TEXT NOT NULL,
+  updated_at         TEXT NOT NULL,
+  UNIQUE (box_id, msg_id)                   -- 幂等键（C-5）
+);
+CREATE UNIQUE INDEX ux_events_box_event_id ON events(box_id, event_id) WHERE event_id IS NOT NULL;
+CREATE INDEX ix_events_box_ts        ON events(box_id, ts);
+CREATE INDEX ix_events_type_ts       ON events(type, ts);
+CREATE INDEX ix_events_sync_queue    ON events(sync_state, next_retry_at);
+CREATE INDEX ix_events_box_seq       ON events(box_id, seq);
+```
+
+> 说明：① `UNIQUE (box_id, msg_id)` 覆盖实时、补传、云端拉取、QoS1 重投全部路径的幂等（C-5）；`ux_events_box_event_id` 作为跨端业务幂等键的补充唯一约束。② 同键不同内容不覆盖原始幂等键，按 13.11.2 冲突裁决留痕（写入 `conflicts`）。③ `sync_state` 语义与迁移见 13.11.4。
+
+**（4）提醒闭环表 `reminders`（本地派生视图，不单独上传云端）**
+
+```sql
+CREATE TABLE reminders (
+  reminder_id   TEXT PRIMARY KEY,           -- reminder/triggered.reminderId（v1 提醒幂等键）
+  box_id        TEXT NOT NULL REFERENCES boxes(box_id),
+  msg_id        TEXT NOT NULL,              -- 触发消息 msgId
+  schedule_id   TEXT,
+  slot          INTEGER,
+  med_name      TEXT,                       -- 敏感；日志不打印
+  dose_text     TEXT,                       -- 敏感；日志不打印
+  scheduled_ts  TEXT,
+  triggered_ts  TEXT,                       -- reminder/triggered.ts
+  late_sec      INTEGER,
+  source        TEXT,                       -- local_plan 等
+  local_alert   INTEGER,                    -- 0/1
+  result        TEXT,                       -- 最近终态：accepted / played / skipped / failed
+  reason        TEXT,                       -- skipped.reason（busy_timeout / listening_mode / no_speaker / shutting_down / rejected / duplicate）
+  result_msg_id TEXT,                       -- 最近一次 reminder/result.msgId
+  accepted_at   TEXT,
+  played_at     TEXT,
+  finished_at   TEXT,
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+CREATE INDEX ix_reminders_box_ts ON reminders(box_id, triggered_ts);
+```
+
+> `reminders` 由 companion 收到实时 `reminder/triggered` 与自身发布的 `reminder/result` 派生维护，用于本地查询/统计/闭环回溯；云端统计以 `events` 中 `reminded`/`taken`/`missed` 为准（见 13.10.4 映射）。补传的历史 `reminder/triggered` 也写入 `reminders`（`result` 留空并标注历史/不重播，见 13.12.3）。
+
+**（5）计划表 `plans` 与版本历史 `plan_versions`**
+
+```sql
+CREATE TABLE plans (
+  box_id        TEXT PRIMARY KEY REFERENCES boxes(box_id), -- 每盒当前视角一份计划快照
+  plan_version  INTEGER NOT NULL,           -- 计划版本号（非负整数；乐观并发/辅助排序；缺省由同步层生成，待确认）
+  base_version  INTEGER,                    -- 下发/变更基线版本（plan/set 预留）
+  timezone      TEXT NOT NULL DEFAULT 'Asia/Shanghai',
+  source        TEXT NOT NULL DEFAULT 'cloud_confirmed'
+                CHECK (source IN ('cloud_confirmed','local_box','local_companion')),
+  payload_json  TEXT NOT NULL,              -- 规范化 schedules 数组（scheduleId/slot/time/daysOfWeek/medName/doseText/instructions/enabled）
+  schedule_count INTEGER NOT NULL,
+  sha256        TEXT NOT NULL,              -- payload_json 规范化哈希
+  confirmed_by  TEXT,                       -- 人工确认人（保留云端 confirmed_by）
+  confirmed_at  TEXT,                       -- 人工确认时间（保留云端原值）
+  updated_ts    TEXT NOT NULL,              -- 计划原始更新时间 UTC（LWW 比较依据；不因接收而改写）
+  applied_ts    TEXT,                       -- 药盒 plan/state 回报的生效时间（plan/set 启用后）
+  apply_state   TEXT NOT NULL DEFAULT 'synced'
+                CHECK (apply_state IN ('pending','synced','conflict','error')),
+  sync_state    TEXT NOT NULL DEFAULT 'synced'
+                CHECK (sync_state IN ('pending','syncing','synced','conflict','error')),
+  remote_id     TEXT,
+  last_error    TEXT,
+  created_at    TEXT NOT NULL,
+  updated_at    TEXT NOT NULL
+);
+
+CREATE TABLE plan_versions (
+  id           INTEGER PRIMARY KEY AUTOINCREMENT,
+  box_id       TEXT NOT NULL,
+  plan_version INTEGER NOT NULL,
+  payload_json TEXT NOT NULL,
+  sha256       TEXT NOT NULL,
+  source       TEXT NOT NULL,
+  updated_ts   TEXT NOT NULL,
+  confirmed_by TEXT,
+  confirmed_at TEXT,
+  received_at  TEXT NOT NULL,              -- 本地收到/生成时间 UTC
+  UNIQUE (box_id, plan_version, sha256)
+);
+CREATE INDEX ix_plan_versions_box_updated ON plan_versions(box_id, updated_ts);
+```
+
+> 人工确认闸门不变：只有云端 `drafts.status='confirmed'`（或已生效计划）可进入 `plans`/`plan_versions`；`pending` 草稿绝不作为计划生效或下发。`plan/set`/`plan/state` 在 v1 仍预留，是否在阶段 2 启用及版本规则见 13.15 / E-03。
+
+**（6）草稿/OCR 表 `drafts`（对齐云端 `med_<device_id>.db` 的 `drafts`）**
+
+```sql
+CREATE TABLE drafts (
+  id                 INTEGER PRIMARY KEY AUTOINCREMENT, -- companion 本地自增
+  box_id             TEXT NOT NULL REFERENCES boxes(box_id),
+  device_id          TEXT NOT NULL,
+  cloud_draft_id     INTEGER,               -- 云端 drafts.id（同步映射；无则 NULL）
+  drug_name          TEXT,                  -- 敏感；日志不打印
+  raw_ocr            TEXT,                  -- 可选：默认不存原图；OCR 文本是否缓存/截断上限待确认（E-04）
+  orders             TEXT,
+  method             TEXT,
+  times_json         TEXT,                  -- JSON 数组，规范化 "HH:MM"
+  frequency          TEXT,
+  dose               TEXT,
+  contraindications  TEXT,
+  disclaimer         TEXT,
+  status             TEXT NOT NULL DEFAULT 'pending'
+                     CHECK (status IN ('pending','confirmed')),
+  confirmed_by       TEXT,
+  created_at         TEXT,                  -- 云端原始创建时间（保留）
+  confirmed_at       TEXT,
+  kb_ref             TEXT,                  -- 知识库命中引用（JSON/摘要字符串）
+  updated_ts         TEXT NOT NULL,         -- 云端原始更新时间 UTC（缺省回填 confirmed_at/created_at）
+  content_hash       TEXT NOT NULL,
+  sync_state         TEXT NOT NULL DEFAULT 'synced'
+                     CHECK (sync_state IN ('pending','syncing','synced','conflict','error')),
+  remote_received_at TEXT,
+  last_error         TEXT,
+  synced_at          TEXT,
+  local_updated_at   TEXT NOT NULL,
+  UNIQUE (box_id, cloud_draft_id)
+);
+CREATE INDEX ix_drafts_box_status ON drafts(box_id, status, updated_ts);
+```
+
+> OCR 原图（说明书照片）**不写入 SQLite**，默认只保留在药盒/云端 `/med/upload` 链路；companion 是否缓存 `raw_ocr` 文本或原图待主人确认（E-04 / D-04）。
+
+**（7）药品知识库表 `drugs`（可选只读缓存，默认不启用/不同步）**
+
+```sql
+CREATE TABLE drugs (
+  id                INTEGER PRIMARY KEY,    -- 云端 knowledge.db drugs.id
+  drug_name         TEXT NOT NULL,
+  generic_name      TEXT,
+  indication        TEXT,
+  method            TEXT,
+  frequency         TEXT,
+  dose              TEXT,
+  times_hint        TEXT,
+  contraindications TEXT,
+  precautions       TEXT,
+  storage           TEXT,
+  source            TEXT,
+  confirmed         INTEGER,
+  created_at        TEXT,
+  updated_at        TEXT,
+  synced_at         TEXT
+);
+```
+
+> 默认不向 companion 同步知识库（E-04 建议）；本表仅按 `knowledge.db.drugs` 字段对齐预留，是否开放只读查询与开关待确认。
+
+**（8）同步游标/状态表 `sync_state`**
+
+```sql
+CREATE TABLE sync_state (
+  peer          TEXT NOT NULL,              -- 'cloud' | 'box:<boxId>'
+  stream        TEXT NOT NULL,              -- events_push / events_pull / plans_pull / plans_push / drafts_pull / box_catchup
+  cursor        TEXT,                       -- 云端增量游标（不透明字符串；pull 用，事务提交后才推进）
+  last_acked_seq INTEGER,                   -- 补传已确认水位（box_catchup 用；对应药盒 cacheSeq）
+  last_push_at  TEXT,
+  last_pull_at  TEXT,
+  last_sync_at  TEXT,
+  last_error    TEXT,                       -- 脱敏错误码/短文本
+  fail_count    INTEGER NOT NULL DEFAULT 0,
+  next_retry_at TEXT,
+  pending_count INTEGER NOT NULL DEFAULT 0, -- 待同步条数（观测/告警）
+  updated_at    TEXT NOT NULL,
+  PRIMARY KEY (peer, stream)
+);
+```
+
+**（9）脱敏冲突日志表 `conflicts`**
+
+```sql
+CREATE TABLE conflicts (
+  id              INTEGER PRIMARY KEY AUTOINCREMENT,
+  box_id          TEXT NOT NULL,
+  device_id       TEXT,
+  entity          TEXT NOT NULL CHECK (entity IN ('event','plan','draft')),
+  business_key    TEXT NOT NULL,            -- 仅幂等/标识键（msg_id / event_id / draft_id / plan_version），不含药名
+  local_ts        TEXT,                     -- 本地记录原始 ts（或 updated_ts）
+  remote_ts       TEXT,                     -- 远端记录原始 ts（或 updated_ts）
+  local_version   INTEGER,
+  remote_version  INTEGER,
+  local_seq       INTEGER,
+  remote_seq      INTEGER,
+  local_hash      TEXT,                     -- 规范化内容哈希（SHA-256；不存原文）
+  remote_hash     TEXT,
+  winner          TEXT NOT NULL CHECK (winner IN ('local','remote','manual')),
+  tie_break       TEXT,                     -- ts / version / seq / source / hash；按 ts 直接分胜负时为 NULL
+  created_at      TEXT NOT NULL,
+  retention_until TEXT                      -- 保留截止 UTC（按保留期计算，到期清理）
+);
+CREATE INDEX ix_conflicts_box_created ON conflicts(box_id, created_at);
+CREATE INDEX ix_conflicts_retention   ON conflicts(retention_until);
+```
+
+- **明确脱敏**：`conflicts` 表与对应应用日志**不含** `medicine`/`med_name`/`dose_text`/`doseText`/`raw_ocr`/`detail_json` 等药名、剂量、原文与任何凭据；仅含 ID/业务键、双方时间戳/版本/序号、内容哈希、胜出方与裁决依据（与 C-1 一致）。
+- **保留期**：建议默认 **90 天**（`XIAOYAO_MEDICINE_CONFLICT_RETENTION_DAYS`，1~3650；默认值与是否与明细保留期一致**待确认**，E-01/D-05）；由存储层清理任务按 `retention_until` 删除并记脱敏计数日志。
+
+#### 13.10.4 与 `iot-smart-medicine-box` 字段映射（存储视角）
+
+| companion 表/字段 | `iot-smart-medicine-box` 对应（只读核对 main `6d6d080`） | 映射/说明 |
+|---|---|---|
+| `boxes.box_id` ↔ `boxes.device_id` | `device_id`（云端分库键、`medbox/<device_id>/...` 主题） | 配对时绑定 1:1；命名规则与是否允许兜底待确认（E-02） |
+| `events.type` / `ts` / `compartment` / `medicine` / `detail_json` | `events_<device_id>.db`.`events`：`id/type/ts/compartment/medicine/detail/received_at` | 云端口径 `type` 建议：`reminder/triggered`→`reminded`；`pill_taken`/`button_pressed`→`taken`；`refill`/其他映射到扩展 `type` 或 `other` + `detail_json.rawEvent`；`missed` 生成规则待确认（E-12）；未识别事件不丢，保留 `raw_event`。`detail_json` 同步时序列化为 JSON 字符串写入云端 `detail TEXT`（兼容既有列），建议云端扩展独立列 |
+| `events.msg_id` / `event_id` / `version` / `seq` | 云端 `events` 无对应列 | 需云端扩展 `msg_id`/`event_id`（唯一索引 `device_id + msg_id` 等）与 `detail` 结构化字段；`version`/`seq` 可存 `detail` 或扩展列（E-06） |
+| `events.received_at` / `remote_received_at` | 云端 `received_at` | 本地接收时间仅审计/排序；`ts` 保留药盒原始时间（C-1 药盒为数据源） |
+| `reminders` | 云端无独立表 | 本地闭环视图；`reminded`/`taken`/`missed` 通过 `events` 同步；提醒回执 `reminder/result` 默认仅本地记录（是否需要上云待确认） |
+| `plans` / `plan_versions` | `/api/med/confirmed` 输出 `name/dosage/instructions/times`；`drafts.status='confirmed'` | 映射：`drug_name`↔`medName`、`dose`↔`doseText`、`method`↔`instructions`、`times`↔`schedules[].time`（默认 `daysOfWeek=[1..7]`）；`draft_id` 生成稳定 `scheduleId`（候选 `s-<draft_id>`，待确认）；`slot`/`compartment`、`planVersion`、`updatedAt` 需云端扩展（E-02/E-03） |
+| `drafts.*` | `med_<device_id>.db`.`drafts`（`id/device_id/drug_name/raw_ocr/orders/method/times/frequency/dose/contraindications/disclaimer/status/confirmed_by/created_at/confirmed_at/kb_ref`） | 字段对齐；`status='pending'` 仅草稿、不得作为计划生效；人工确认闸门保留在云端 `/med/<id>/confirm`；`raw_ocr` 是否缓存待确认 |
+| `drugs.*` | `knowledge.db`.`drugs` | 只读参考；默认不同步（E-04） |
+| OCR 原图/说明书图片 | `POST /med/upload` multipart | companion 不代理原图；云端可达时由药盒/手机直传；离线缓存策略待确认（E-04/E-09） |
+
+#### 13.10.5 保留期、备份、加密与清除（基础已定 + 待细化）
+
+| 项 | 阶段 1 基础规格（已定） | 待细化/待确认（见 13.15） |
+|---|---|---|
+| 权限 | 目录 `0700`、DB/备份/导出文件 `0600`；WAL/SHM 受目录保护 | 属主/运行用户核对部署步骤 |
+| 保留期 | 按 `XIAOYAO_MEDICINE_RETENTION_DAYS`（建议默认 **90 天**明细）按 `ts`/`updated_at` 清理过期明细；**云同步启用时 `sync_state` 非 `synced` 的行（`pending/syncing/error/conflict`）不自动清理**，积压达阈值记告警；云同步关闭时可清理超保留期的已闭环明细；冲突日志按独立保留期清理 | 默认天数、是否保留长期聚合统计、积压告警阈值（D-05/E-05） |
+| 加密 | 一期：依赖操作系统磁盘加密 + 目录/文件权限 + 数据最小化（不存原图/凭据/原始 payload）；日志脱敏 | 是否启用应用层字段加密（如 `cryptography`，需新增依赖与密钥管理）或 SQLCipher（E-05/D-05） |
+| 备份 | 支持 SQLite 在线备份 API（`sqlite3.Connection.backup`）生成一致性备份到同目录/指定备份路径（`0600`）；备份不含任何凭据（数据库本身不存）；恢复后执行 `PRAGMA integrity_check`（运维） | 备份周期/保留份数/是否纳入 Jetson 既有备份策略（D-05） |
+| 清除/导出 | 提供本地函数/后续运维命令按 `boxId`/日期导出 JSONL（`0600`）与按 `boxId`/全部清除（需显式操作）；**不通过 `/api/v1` 暴露**（C-9） | 是否提供本地 HTTP 接口与鉴权（后续阶段，E-11） |
+| 故障安全 | 写满/磁盘满：拒绝新写、不 ack 补传、不删除未同步数据、告警并降级；WAL 定期 checkpoint；损坏时降级不崩溃 | 配额与告警方式（E-05） |
+
+---
+
+### 13.11 同步协议与状态机（companion 本地 ↔ 阿里云双向同步）
+
+> **状态**：v1.x 演进设计（阶段 1 规格草案，**待审核/待确认**）。同步引擎作为 companion 内模块运行（C-6），默认关闭（`XIAOYAO_MEDICINE_SYNC_ENABLE`），依赖本地存储启用。
+
+#### 13.11.1 角色、原则与同步对象
+
+- **角色**：阿里云 `iot-smart-medicine-box` 后端为长期汇聚库；companion 本地为离线副本/本地云端与待同步队列；**药盒为数据源**（C-1）——事件以药盒原始 `ts`/版本为准，接收时间不覆盖原始时间。
+- **方向**：companion 本地 ↔ 阿里云**双向同步**（C-1）；正常独立模式下药盒直连阿里云，companion 经增量拉取镜像；故障转移期间药盒→companion 本地存储，恢复后由 companion 推送云端；恢复回切后再次以幂等键汇聚去重。
+
+| 数据类 | 方向（双向已确认） | 本地表 | 云端对象 | 触发 | 幂等键 |
+|---|---|---|---|---|---|
+| 服药/提醒/设备事件 | 本地 → 云（推送待同步）；云 → 本地（增量拉取镜像） | `events` | `events_<device_id>.db`.`events`（扩展 `msg_id`/`event_id`/`updated_at` 等） | 事件驱动（入库后异步唤醒）+ 周期兜底 + 启动/恢复联网立即 + 手动 | `(device_id, msg_id)` 主幂等 + `(device_id, event_id)` 补充（C-5） |
+| 已确认计划 | 云 → 本地为主（镜像 `drafts.status='confirmed'` 生成 `plans`）；本地 → 云仅在允许本地计划变更时（待确认 E-03） | `plans` / `plan_versions` | `drafts` + `/api/med/confirmed`（扩展 `slot`/`compartment`/`planVersion`/`updatedAt`/`scheduleId`） | 人工确认后拉取（周期/事件）+ 变更上行 | `(box_id, plan_version)` / `draft_id` + `content_hash` |
+| OCR 草稿 | 云 → 本地镜像（可选，默认仅结构化字段，不缓存原图/`raw_ocr` 待确认）；本地 → 云默认不启用（companion 不代传原图） | `drafts` | `med_<device_id>.db`.`drafts`、`POST /med/upload`、`POST /med/<id>/confirm` | 周期增量拉取；人工确认闸门不变 | `(box_id, cloud_draft_id)` |
+| 药品知识库 | 默认不同步（只读参考，待确认 E-04） | `drugs`（预留） | `knowledge.db`.`drugs` | — | `drugs.id` |
+| 设备状态/电量 | 可选（以各端点实时状态为准；非阶段 2 重点） | `boxes`（最新快照） | 云端状态（现有 MQTT bridge 内存态） | 状态变化/心跳 | 最新状态覆盖（非事件幂等） |
+| 脱敏冲突日志 | 仅本地（是否上报云端审计待确认） | `conflicts` | — | 冲突发生时 | 本地自增 |
+
+#### 13.11.2 冲突裁决（最新 `ts` 取胜 + tie-breaker 建议 + 脱敏日志）
+
+- **主规则（已确认 C-1）**：同一业务键（`msg_id`/`event_id`；计划为 `plan_version`/`draft_id`）出现内容不同（`content_hash` 不同）的双方记录时，**按最新 `ts` 取胜（Last-Write-Wins）**：将双方原始 `ts` 解析为 UTC 毫秒时间比较，较大者胜；`ts` 相等进入 tie-breaker。依赖 NTP / `time/sync` 保持时间一致。
+- **`ts` 相等 tie-breaker（阶段 1 建议，待主人确认，E-01）**：按以下顺序取第一个可判定项，保证两端独立裁决结果一致、避免同步后反复翻转：
+  1. `version`：数据版本（整型）大者胜（双方均提供时比较；缺省按 `1`）；
+  2. `seq`：药盒/来源递增序号大者胜；
+  3. 来源优先级：`box`（药盒原始上报/补传） > `local`（companion 本地产生） > `cloud`（云端补录/历史迁移）（体现药盒为数据源）；
+  4. 规范化 `content_hash`（SHA-256 十六进制）字典序大者胜（确定性保底）；
+  5. 以上全部相同视为内容一致（幂等重复，不记冲突）。
+- **`tsSource="unsynced"` 注意**：保留原始 `ts` 与 `ts_source`；未校时事件时间可能回跳，LWW 比较仍先按 C-1 规则，但建议 `ts_source='unsynced'` 时 tie-breaker 优先 `seq` 并以接收时间辅助判定；是否改为未校时事件以 `seq`/`received_at` 参与 LWW 裁决**待确认**（E-01/E-12）。
+- **冲突落盘与日志（脱敏）**：每次内容冲突在 `conflicts` 表记录一行（字段见 13.10.3(9)：仅 `box_id`/`business_key`/双方 `ts`/`version`/`seq`/`hash`/`winner`/`tie_break`/时间），并输出一条脱敏应用日志（不含药名/剂量/`detail`/OCR 原文/凭据）；胜出方内容被保留，败方不静默覆盖。保留期默认 90 天（待确认）。
+- **计划冲突**：`updated_ts` 比较按同一 LWW+tie-breaker 规则；仍保留人工确认闸门（`pending` 不生效）；已生效计划冲突除脱敏日志外记告警，不静默覆盖（E-03）。
+- **事件类（append-only）**：正常同键同内容按幂等成功（`duplicate`），不重复入库/不重复提醒；同键不同内容才进入冲突裁决并留痕。
+
+#### 13.11.3 幂等、游标与断点续传
+
+- **推送幂等**：每条事件携带 `msg_id`/`event_id`；云端按 `(device_id, msg_id)`（及 `(device_id, event_id)`）唯一约束幂等；重复返回 `status="duplicate"` + 既有 `remoteId`，companion 标记 `synced`。批次外层带稳定 `batchId`（重试保持同一 `batchId`）作请求级幂等。
+- **拉取游标**：云端按**云端写入/更新时间**（`updated_at` + `id`）提供稳定全序增量分页（`cursor`/`next_cursor`/`has_more`），**不用原始 `ts` 作游标**——补传/迟到的旧时间戳事件在云端有新的 `received_at`/`updated_at`，必须能被增量拉到；companion 在本地事务提交后才推进 `sync_state.cursor`，进程崩溃后从上次已提交游标续传。
+- **本地推送状态游标**：`sync_state(peer='cloud', stream='events_push')` 记录 `last_push_at`/`pending_count`/`fail_count`/`next_retry_at`；待推送集合由 `events.sync_state='pending'` 且 `next_retry_at <= now` 按 `id` 升序分批选出；本地序号/水位仅辅助观测，不替代云端口径。
+- **批量上限**：推送/拉取单批默认 ≤100 条（可配 `XIAOYAO_MEDICINE_SYNC_BATCH_SIZE`，1~200）且请求体建议 ≤256 KB（待确认）；单条按 4.2 校验。
+- **失败重试/退避**：网络错误/超时/5xx/429 → 指数退避（1/2/4/8/16/32/60…封顶 `XIAOYAO_MEDICINE_SYNC_BACKOFF_MAX_SEC`，默认 300s，加抖动），行保持 `pending`（`sync_attempts++`、`next_retry_at` 记录）；401/403 → 进入 `degraded`，限频告警（如每 60s 至多 1 条），退避重试，不刷屏；4xx 业务校验失败（如 400/422）→ 单条 `error`（`last_error` 脱敏错误码），不无限重试，待配置/数据修复后手动重置为 `pending`；409 冲突 → 按 13.11.2 裁决。
+- **离线暂存**：云端不可达时 companion 本地照常接收/存储/播报，事件保持 `pending` 排队；恢复联网后立即触发补同步，从游标/待推送队列续传，不丢不重。
+
+#### 13.11.4 状态机
+
+**（1）本地事件行 `events.sync_state`**
+
+| 当前状态 | 触发 | 下一状态 | 说明 |
+|---|---|---|---|
+| `pending` | 同步 worker 选中并发出批次 | `syncing` | 标记 `syncing`；启动恢复时超过租约（如 120s）的 `syncing` 回退 `pending` 重发（幂等） |
+| `syncing` | 云端逐条返回 `accepted`/`duplicate` | `synced` | 写入 `remote_id`/`remote_received_at`/`synced_at`，清 `last_error` |
+| `syncing` | 网络超时/5xx/429 | `pending` | `sync_attempts++`、`next_retry_at` 退避；数据保留本地 |
+| `syncing` | 云端返回同键内容冲突 | `conflict` → 裁决后 `synced` 或 `pending` | 按 13.11.2 LWW+tie-breaker 写 `conflicts`；远端胜则更新本地内容并 `synced`；本地胜则保持本地并回 `pending` 待推（或直接以胜出内容重推） |
+| `syncing` | 4xx 业务校验失败（非冲突/非鉴权） | `error` | 记脱敏 `last_error`；不自动无限重试；人工/修复后重置 `pending` |
+| `error` | 人工重置或周期性对账重置 | `pending` | 需日志告警可查 |
+| `conflict` | 裁决完成 | `synced` / `pending` / `error` | 裁决结果落库并留脱敏日志 |
+| （新记录） | 云端增量拉取插入 | `synced` | `source='cloud_sync'`，写 `remote_id` |
+| （新记录） | 药盒实时/补传入库 | `pending` | 云同步启用时待推送；云同步关闭时保持 `pending` 但仅本地使用（不重试） |
+
+**（2）同步引擎/对端状态（`cloud` 对端）**
+
+| 状态 | 含义 | 进入/退出 |
+|---|---|---|
+| `disabled` | `SYNC_ENABLE≠1` 或前置配置缺失 | 启动时判定；配置齐全需重启/重载 |
+| `idle` | 已启用，等待下次触发 | 一轮同步完成且无待处理 → `idle` |
+| `syncing` | 正在执行一轮 push/pull（单实例互斥，不并发多轮） | 由触发进入；结束按结果转 `idle`/`backoff` |
+| `backoff` | 上轮失败/限流，等待 `next_retry_at` | 退避到期触发下一轮 |
+| `degraded` | 云端不可用/不支持扩展接口（404）/鉴权失败/本地存储不可用；继续本地工作并限频告警 | 恢复成功后回 `idle`/`syncing` |
+| `stopped` | 服务停止/关机 | 停止线程并 checkpoint/关闭数据库 |
+
+**触发方式**：① 启动（存储打开且配置有效）→ 立即一轮（若网络不可达进入 `backoff`/`degraded`）；② 本地新事件入库 → 唤醒 worker（异步、非阻塞 MQTT 回调，可加短防抖如 ≤1s，不阻塞播报/回执）；③ 定时兜底 `XIAOYAO_MEDICINE_SYNC_INTERVAL_SEC`（默认 300s，30~3600 可配，待确认）；④ 恢复联网/云端恢复 → 退避重试成功或下一轮立即补同步；⑤ 手动/运维触发（本地函数或运维命令，不新增 HTTP 接口，C-9）。
+
+#### 13.11.5 与阿里云后端接口映射草案（现有 vs 扩展）
+
+> 现状基于只读核对 `liyong0310/iot-smart-medicine-box` main `6d6d080` 的 `server/app.py` 等。**不记录任何生产地址与凭据**；与云端联调以双方确认版本为准。分类图例：**现有可复用** / **需云端扩展** / **需药盒端配合** / **待主人确认**。
+
+| 能力/接口 | 云端现状（只读核对） | 阶段 1 建议 | 分类 |
+|---|---|---|---|
+| `POST /events`（设备事件上报） | 明文 HTTP、无鉴权、无幂等键；body `device_id/type/ts/compartment/medicine/detail`；重复 POST 会重复插入 | **保留给旧客户端/药盒独立模式直报，不改语义**；companion 同步不用它直接写（缺幂等/鉴权），避免重复 | 现有可复用（兼容保留）；companion 不使用 |
+| `GET /api/events?device=&date=` | 仅按日期或最近 100 条，无游标/分页/增量 | 保留；companion 增量同步不使用 | 现有可复用（兼容保留） |
+| `GET /api/med`（全部草稿） | 返回全部草稿 JSON（含 `raw_ocr` 等），无增量游标 | 仅作云端未扩展时的只读降级来源（最小模式，需主人确认是否接受降级） | 现有可复用（降级备选）；待主人确认 |
+| `GET /api/med/confirmed?device=` | 返回 `[{name,dosage,instructions,times}]`；无 `compartment/slot/planVersion/updatedAt/scheduleId` | 保留旧输出向后兼容；**扩展可选新字段**或由新同步端点返回完整计划映射 | 需云端扩展（向后兼容） |
+| `POST /med/upload`、`GET /med/<id>`、`POST /med/<id>/confirm` | 说明书上传 OCR/DeepSeek → `pending` 草稿 → 网页人工确认 `confirmed` | 保留现有链路与人工确认闸门；companion 默认不代理原图上传 | 现有可复用 |
+| **新增** `POST /api/sync/v1/events` | 无 | companion 批量推送事件：Bearer 鉴权、`batchId` 幂等、逐条结果（`accepted`/`duplicate`/`conflict`/`rejected`/`error`）、返回 `remoteId`/`remoteReceivedAt`；兼容旧客户端 | 需云端扩展 + 需药盒端配合（直报时也带 `msgId`/`eventId` 统一幂等）+ 待主人确认（跨仓归属/排期） |
+| **新增** `GET /api/sync/v1/events?device_id=&cursor=&limit=` | 无 | companion 增量拉取：稳定序 `(updated_at, id)`，返回 `events`/`next_cursor`/`has_more`；含 `msgId`/`eventId`/`type`/`ts`/`tsSource`/`compartment`/`medicine`/`detail`/`version`/`receivedAt`/`updatedAt` | 需云端扩展 + 待主人确认 |
+| **新增** `GET /api/sync/v1/plans?device_id=&cursor=&limit=`（或 `drafts` 增量端点） | 无 | 返回已确认计划/草稿增量（含 `draft_id`/`status`/`confirmed_by`/`confirmed_at`/`updated_at`、`drug_name`/`dose`/`method`/`times` 及扩展 `scheduleId`/`slot`/`compartment`/`planVersion`） | 需云端扩展 + 待主人确认 |
+| **新增** `POST /api/sync/v1/plans`（可选） | 无 | 仅当允许 companion 本地修改计划时启用：`base_version`/`plan_version` 乐观并发 + LWW 冲突返回 409；保留人工确认闸门（`pending` 不可作计划上行） | 待主人确认（E-03；阶段 2 可先只读镜像不上行） |
+| `GET /api/status?device=` 或新增 `GET /api/sync/v1/health` | `/api/status` 现有 | 用于连通性/鉴权探测（现有可探测可达性；新端点可校验 token 与同步能力）；可选 | 现有可复用 / 需云端扩展（可选） |
+| 云 MQTT `medbox/<device_id>/{status,heartbeat,event}` | 现有 bridge 仅内存状态 + SSE + 通知，无持久化/无鉴权细节 | 阶段 2 companion 同步**优先 HTTP**（幂等/游标/批量/错误处理清晰）；云 MQTT 实时通知可选二期，不复用药盒设备账号 | 现有可复用（暂不接）；待主人确认（如需实时云侧推送） |
+| 鉴权/TLS/限流/审计 | 现有 Flask 明文 HTTP、无鉴权中间件 | 云端增加 Bearer token（设备/同步账号分角色、最小权限）、HTTPS/TLS、限流与脱敏审计日志；兼容旧药盒客户端过渡期 | 需云端扩展 + 待主人确认（D-06/E-06） |
+
+**请求/响应示例（草案，占位数据）**：
+
+批量推送 `POST /api/sync/v1/events`（`Authorization: Bearer <token>`，`Idempotency-Key: <batchId>`）：
+
+```json
+{
+  "batchId": "cmp-batch-20270102-0001",
+  "deviceId": "medbox",
+  "boxId": "box01",
+  "client": {"name": "xiaoyao-companion", "version": "0.1.0"},
+  "events": [
+    {
+      "msgId": "b01-rem-202701020800-s1",
+      "eventId": "evt-20270102-0800-s1",
+      "type": "reminded",
+      "ts": "2027-01-02T08:00:02Z",
+      "tsSource": "synced",
+      "compartment": 1,
+      "medicine": "演示药名A",
+      "detail": "{\"doseText\":\"1片\",\"reminderId\":\"box01-20270102-0800-s1\",\"scheduleId\":\"s1\",\"source\":\"local_plan\",\"localAlert\":true,\"rawEvent\":\"reminder.triggered\",\"schemaVersion\":1}",
+      "contentHash": "0000000000000000000000000000000000000000000000000000000000000000",
+      "version": 1,
+      "seq": 42
+    }
+  ]
+}
+```
+
+> 注：`detail` 按云端现有 `events.detail TEXT` 兼容为 **JSON 字符串**（内容为结构化 JSON）；`contentHash` 示例为全 0 占位；真实内容哈希由规范化字段计算。药名/剂量为演示占位。
+
+推送响应（逐条结果）：
+
+```json
+{
+  "batchId": "cmp-batch-20270102-0001",
+  "results": [
+    {
+      "msgId": "b01-rem-202701020800-s1",
+      "status": "accepted",
+      "remoteId": 1234,
+      "remoteReceivedAt": "2027-01-02T08:00:05Z",
+      "ts": "2027-01-02T08:00:02Z"
+    }
+  ],
+  "serverTime": "2027-01-02T08:00:05Z"
+}
+```
+
+冲突结果示例（同键内容冲突；云端返回裁决所需元数据，companion 按 13.11.2 复核并落 `conflicts`）：
+
+```json
+{
+  "batchId": "cmp-batch-20270102-0002",
+  "results": [
+    {
+      "msgId": "b01-evt-0042",
+      "status": "conflict",
+      "winner": "server",
+      "serverTs": "2027-01-02T08:03:15Z",
+      "serverVersion": 2,
+      "serverSeq": 42,
+      "serverHash": "1111111111111111111111111111111111111111111111111111111111111111",
+      "remoteId": 1235
+    }
+  ],
+  "serverTime": "2027-01-02T08:05:00Z"
+}
+```
+
+增量拉取 `GET /api/sync/v1/events?device_id=medbox&cursor=cursor-0001&limit=100` 响应：
+
+```json
+{
+  "deviceId": "medbox",
+  "events": [
+    {
+      "remoteId": 1234,
+      "msgId": "b01-rem-202701020800-s1",
+      "eventId": "evt-20270102-0800-s1",
+      "type": "reminded",
+      "ts": "2027-01-02T08:00:02Z",
+      "tsSource": "synced",
+      "compartment": 1,
+      "medicine": "演示药名A",
+      "detail": "{\"doseText\":\"1片\",\"reminderId\":\"box01-20270102-0800-s1\",\"scheduleId\":\"s1\",\"source\":\"local_plan\",\"localAlert\":true,\"rawEvent\":\"reminder.triggered\",\"schemaVersion\":1}",
+      "version": 1,
+      "receivedAt": "2027-01-02T08:00:05Z",
+      "updatedAt": "2027-01-02T08:00:05Z"
+    }
+  ],
+  "nextCursor": "cursor-0002",
+  "hasMore": false
+}
+```
+
+#### 13.11.6 鉴权、凭据与跨仓库边界
+
+- **凭据来源**：云端同步 token 只从环境变量 `XIAOYAO_MEDICINE_CLOUD_TOKEN` 或 `0600` 本地文件（`XIAOYAO_MEDICINE_CLOUD_TOKEN_FILE`，建议默认 `~/.config/xiaoyao/medicine-cloud.token`，待确认）读取；**不硬编码、不写入数据库、不写入日志/错误消息/命令行**；文件权限过宽（如 group/other 可读）拒绝加载并记错误（待确认）。
+- **传输**：`XIAOYAO_MEDICINE_CLOUD_BASE_URL` 默认要求 `https://` 并校验证书/主机名（使用系统 CA，不提供跳过校验开关）；仅显式 `XIAOYAO_MEDICINE_CLOUD_ALLOW_INSECURE=1` 且仅限本地联调/可信网络时可用于 `http://` 并在启动日志给出显著告警（待确认）；请求超时 `XIAOYAO_MEDICINE_SYNC_TIMEOUT_SEC`（默认 10s，1~60）。
+- **角色最小权限**：companion 使用独立同步账号/token，权限限于同步所需读写（与药盒设备凭据、网页确认权限分离）；云端按 token 限流与审计；token 轮换由部署侧本地更新文件/环境变量并重启。
+- **跨仓库边界**：云端 Flask/MQTT 后端位于 `iot-smart-medicine-box` 仓库；companion **仅调用约定 HTTP 接口**，不直接读写云端 SQLite/文件；云端扩展（鉴权/TLS/幂等/增量/批量/计划字段/冲突留痕）由该仓库配套 PR 实现，**修改归属与排期待主人确认**（E-06/D-06）；两仓协议口径变更需同步更新文档并双仓评审。
+- **云端未扩展时的降级**：同步引擎检测到 404/不可用/鉴权失败时进入 `degraded`：本地存储/补传继续、待同步事件保留 `pending` 不丢；是否允许「仅拉取现有 `/api/med` + `/api/med/confirmed` 最小只读降级」或「仅本地 + 人工导出」待主人确认（13.15）；**不对旧 `/events` 做无幂等重试推送**，避免重复数据。
+
+---
+
+### 13.12 离线补传/增量同步（药盒 → companion 接收侧）
+
+> **状态**：v1.x 演进设计（阶段 1 规格草案，**待审核/待确认**）。遵循 C-5：药盒离线缓存 ≥7 天事件、FIFO 顺序、按 `msgId` 幂等去重、连上陪伴机器人即增量补传、不丢数据。v1 既有主题与字段不变；本节新增 `sync/*` 子主题为兼容扩展（待确认）。
+
+#### 13.12.1 主题扩展与 ACL
+
+| 主题（`xiaoyao/medicine/<boxId>/...`） | 方向 | 用途 | QoS | Retained | 状态 |
+|---|---|---|---|---|---|
+| `sync/hello` | 药盒→companion | 补传握手：声明缓存范围/待补传数量/批次能力/时间源 | 1 | 否 | 演进新增（待确认） |
+| `sync/batch` | 药盒→companion | 批量补传事件（FIFO，按 `cacheSeq` 升序） | 1 | 否 | 演进新增（待确认） |
+| `sync/ack` | companion→药盒 | 批次确认、逐条结果与连续确认水位（`ackedSeq`） | 1 | 否 | 演进新增（待确认） |
+| `sync/request` | companion→药盒 | 可选：请求从指定 `cacheSeq` 范围重传（本地库恢复/发现缺口时） | 1 | 否 | 演进新增（可选，待确认） |
+
+- **版本与兼容**：沿用 `xiaoyao/medicine/<boxId>/...` 命名空间与 `schemaVersion: 1`；新主题为独立频道，**不修改 v1 既有主题的任何字段/语义**；旧 companion 不订阅 `sync/*` 不受影响。所有消息仍受 4.1 公共字段、4.2 校验、4.3 版本兼容与 2.6 载荷上限（单条 JSON ≤4096 字节）约束；`type` 取值 `sync.hello`、`sync.batch`、`sync.ack`、`sync.request`。若未来需改动既有主题语义，再升 `schemaVersion: 2` / 启用 `xiaoyao/medicine/v2/...` 双命名空间（13.8）。
+- **订阅关系扩展**：当 `MQTT_ENABLE=1` 且 `STORE_ENABLE=1` 时，companion 额外订阅 `xiaoyao/medicine/+/sync/hello`、`+/sync/batch`，允许发布 `+/sync/ack`、`+/sync/request`；`STORE_ENABLE≠1` 不订阅上述主题（v1 行为）。
+- **ACL 扩展（部署时更新，占位示例）**：
+
+```text
+# 在 10.3 节 ACL 基础上新增（仅启用本地云端/补传时）
+# companion 账号：
+topic read  xiaoyao/medicine/+/sync/hello
+topic read  xiaoyao/medicine/+/sync/batch
+topic write xiaoyao/medicine/+/sync/ack
+topic write xiaoyao/medicine/+/sync/request
+# 药盒 box01 账号：
+topic write xiaoyao/medicine/box01/sync/hello
+topic write xiaoyao/medicine/box01/sync/batch
+topic read  xiaoyao/medicine/box01/sync/ack
+topic read  xiaoyao/medicine/box01/sync/request
+```
+
+#### 13.12.2 `sync/hello`（药盒→companion，QoS1，不 retained）
+
+```json
+{
+  "schemaVersion": 1,
+  "msgId": "b01-synchello-0001",
+  "type": "sync.hello",
+  "boxId": "box01",
+  "ts": "2027-01-02T09:00:00Z",
+  "deviceId": "medbox",
+  "fwVersion": "0.1.0",
+  "protocolVersion": "1",
+  "tsSource": "synced",
+  "cache": {
+    "fromSeq": 1,
+    "toSeq": 128,
+    "pendingCount": 42,
+    "oldestTs": "2026-12-26T08:00:00Z",
+    "newestTs": "2027-01-02T08:00:00Z"
+  },
+  "maxBatchItems": 20,
+  "maxPayloadBytes": 4096,
+  "channels": ["event", "reminder/triggered"]
+}
+```
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `deviceId` | string | 是 | 云端 `device_id`（须与 `boxes` 映射一致；不一致丢弃并告警） |
+| `fwVersion` / `protocolVersion` | string | 否 | 药盒固件/协议版本 |
+| `tsSource` | string | 否 | `synced`/`unsynced` |
+| `cache` | object | 是 | `fromSeq`/`toSeq`（药盒本地缓存序号范围）、`pendingCount`（未同步 companion 的条数）、`oldestTs`/`newestTs`（最早/最新事件原始 `ts`） |
+| `maxBatchItems` | int | 否 | 药盒单批最大条数（默认/上限建议 20，≤50） |
+| `maxPayloadBytes` | int | 否 | 药盒单条消息载荷上限，默认 4096（沿用 v1） |
+| `channels` | string[] | 否 | 补传包含的频道类型（`event`、`reminder/triggered`） |
+
+- **语义**：药盒连接备端点并完成 `status online` 与 `time/sync` 校时后发布 `sync/hello`；companion 记录 `boxes` 最新状态/缓存范围并输出脱敏日志（仅 `boxId`/数量/范围/时间），**无需单独 hello 应答**，药盒发送后即可进入 `sync/batch` 发送；若 companion 本地有缺口（`sync_state(peer='box:<boxId>', stream='box_catchup').last_acked_seq` 与 `fromSeq` 不衔接），可发送 `sync/request` 指定补传范围（可选）。
+
+#### 13.12.3 `sync/batch`（药盒→companion，QoS1，不 retained）
+
+```json
+{
+  "schemaVersion": 1,
+  "msgId": "b01-syncbatch-0001",
+  "type": "sync.batch",
+  "boxId": "box01",
+  "ts": "2027-01-02T09:00:01Z",
+  "batchId": "box01-20270102T090000-0001",
+  "deviceId": "medbox",
+  "fromSeq": 1,
+  "toSeq": 2,
+  "count": 2,
+  "items": [
+    {
+      "cacheSeq": 1,
+      "channel": "reminder/triggered",
+      "payload": {
+        "schemaVersion": 1,
+        "msgId": "b01-rem-202701020800-s1",
+        "type": "reminder.triggered",
+        "boxId": "box01",
+        "ts": "2027-01-02T08:00:02Z",
+        "reminderId": "box01-20270102-0800-s1",
+        "scheduleId": "s1",
+        "slot": 1,
+        "medName": "演示药名A",
+        "doseText": "1片",
+        "scheduledTs": "2027-01-02T08:00:00Z",
+        "lateSec": 2,
+        "source": "local_plan",
+        "localAlert": true
+      }
+    },
+    {
+      "cacheSeq": 2,
+      "channel": "event",
+      "payload": {
+        "schemaVersion": 1,
+        "msgId": "b01-evt-0042",
+        "type": "event",
+        "boxId": "box01",
+        "ts": "2027-01-02T08:03:15Z",
+        "eventId": "evt-20270102-0042",
+        "event": "pill_taken",
+        "slot": 1,
+        "detail": {
+          "source": "sensor",
+          "reminderId": "box01-20270102-0800-s1"
+        },
+        "seq": 42
+      }
+    }
+  ]
+}
+```
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `batchId` | string | 是 | 批次幂等/关联键（1~64 字符，规则同 `msgId`）；**同一批次应用层重试保持 `batchId` 不变**，外层 `msgId` 可每次发布不同（QoS1 重投可相同） |
+| `deviceId` | string | 是 | 云端 `device_id`，与 `boxes` 映射一致 |
+| `fromSeq` / `toSeq` | int | 是 | 本批 `cacheSeq` 范围（FIFO 升序；`fromSeq <= toSeq`） |
+| `count` | int | 是 | `items` 条数，须等于 `fromSeq..toSeq` 条数且 ≤ companion/药盒上限（默认建议 ≤20，≤50；整包 ≤4096 字节，超限药盒自动分包） |
+| `items[].cacheSeq` | int | 是 | 药盒本地缓存自增序号（FIFO 补传顺序依据，不受未校时 `ts` 回跳影响） |
+| `items[].channel` | string | 是 | 原 v1 频道：`event` / `reminder/triggered` |
+| `items[].payload` | object | 是 | **原 v1 频道消息载荷（原样）**，含自身 `msgId`/`eventId`/`reminderId`/`ts`/`tsSource`/`seq`/`slot`/`detail` 等；companion 对每个 item 复用与实时消息相同的校验/归一化/幂等路径，按 item `payload.msgId` 幂等去重（C-5） |
+
+- **FIFO 与顺序**：按药盒本地入队顺序 `cacheSeq` 升序补传（FIFO，C-5），**不以原始 `ts` 排序**（未校时可能回跳）；companion 存储保留原始 `ts`、`ts_source`、`seq` 与 `cacheSeq`（写入 `detail_json.cacheSeq` 或扩展列，待确认）；查询/展示按 `ts` 排序并保留来源时间语义。
+- **补传与新事件并存**：补传期间药盒可同时在 v1 `event`/`reminder/triggered` 主题发布新事件（实时链路不中断）；两条路径都按 `msgId`/`eventId` 幂等去重，重复到达即 `duplicate`，不重复入库、不重复提醒；跨路径不依赖到达顺序。
+- **接收处理语义**：
+  1. **校验**：外层按 4.1/4.2 校验（`boxId` 主题一致+白名单、`type`/`schemaVersion`、`count`/范围/条数/4096 字节上限）；外层非法直接丢弃并脱敏告警，不推进游标；items 超上限/结构非法整批 `rejected`（药盒按错误修正后重发）。
+  2. **逐项处理**：每个 item 按其 `channel` 走原 v1 校验（`event`/`reminder.triggered`）；`payload.boxId` 与主题不一致等外层/关键标识失败 → 该项 `rejected`；业务字段失败 → 该项 `rejected`（保留脱敏 `reason`，如 `invalid_business_fields`）；未知 `channel`/未知事件类型 → 不崩溃，按未知忽略/计 `rejected` 并告警（不静默丢弃）。
+  3. **历史提醒不重播**：**补传的历史 `reminder/triggered` 默认只入库（`events` `type=reminded` 与 `reminders` 历史记录），不触发实时语音播报、不发布 `reminder/result`**，避免恢复后集中重播离线期间的旧提醒；是否对极近期（如 ≤N 分钟）未播报提醒补播待确认。实时 `reminder/triggered` 仍按 v1 播报/回执链路处理。
+  4. **先落盘事务提交再 ack**：对每个 item 在单个事务内完成幂等入库（新记录 `pending`；同 `msgId` 同内容 `duplicate`；同 `msgId` 不同内容按 13.11.2 冲突裁决并写 `conflicts`，终态 `conflict` 并保留胜出内容）→ 事务提交成功后才累计 `ackedSeq`；事务失败/磁盘满/存储不可用 → **不 ack**（或 `sync/ack` 返回 `status="error"` 且不推进 `ackedSeq`），药盒退避重发，不丢数据。
+  5. **连续水位 `ackedSeq`**：本批已到终态（`accepted`/`duplicate`/`conflict`/`rejected` 终态处理）的连续最大 `cacheSeq`；若某项为可重试 `error`（暂存失败等），`ackedSeq` 停在该项之前，后续项结果仍可在 `results` 中报告但水位不越过，药盒从缺口重传（幂等）。
+  6. **无数据丢失**：未收到成功 ack 的条目药盒必须保留在本地缓存；companion 未提交成功不得推进水位；重复批次幂等返回相同 `results`/水位；`sync_state(peer='box:<boxId>', stream='box_catchup').last_acked_seq` 随事务更新。
+- **≥7 天缓存接收语义**：药盒离线缓存义务为至少 7 天事件（C-5）；companion 对补传事件**不按原始 `ts` 年龄拒绝**（即使 `ts` 早于 7 天仍接收并尽力入库，受本地磁盘/保留期策略约束）；超过保留期的历史事件仍会入库后按保留期规则处理（未同步云端前不自动清理，13.10.5）；若持续积压超阈值记告警/限流背压（不静默丢弃）。
+
+#### 13.12.4 `sync/ack`（companion→药盒，QoS1，不 retained）
+
+```json
+{
+  "schemaVersion": 1,
+  "msgId": "cmp-syncack-0001",
+  "type": "sync.ack",
+  "boxId": "box01",
+  "ts": "2027-01-02T09:00:02Z",
+  "batchId": "box01-20270102T090000-0001",
+  "ackedSeq": 2,
+  "nextSeq": 3,
+  "acceptedCount": 1,
+  "duplicateCount": 1,
+  "conflictCount": 0,
+  "rejectedCount": 0,
+  "errorCount": 0,
+  "results": [
+    {"cacheSeq": 1, "channel": "reminder/triggered", "msgId": "b01-rem-202701020800-s1", "status": "accepted"},
+    {"cacheSeq": 2, "channel": "event", "msgId": "b01-evt-0042", "status": "duplicate"}
+  ]
+}
+```
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `batchId` | string | 是 | 对应 `sync/batch.batchId`（幂等关联） |
+| `ackedSeq` | int | 是 | 连续确认水位（0 表示无推进）；药盒据此标记本地缓存项已同步并推进发送游标 |
+| `nextSeq` | int | 否 | 建议下次发送起点（`ackedSeq+1` 或首个 `error` 的 `cacheSeq`） |
+| `acceptedCount` / `duplicateCount` / `conflictCount` / `rejectedCount` / `errorCount` | int | 是 | 汇总计数（脱敏观测） |
+| `results[]` | object[] | 是 | 逐项：`cacheSeq`、`channel`、`msgId`、`status`（`accepted`/`duplicate`/`conflict`/`rejected`/`error`）、可选 `reason`（脱敏错误码，不含药名/原文） |
+| `retryAfterMs` | int | 否 | `error` 时建议重试延迟（毫秒） |
+
+- 药盒收到 `sync/ack` 后：按 `ackedSeq` 推进补传游标、重发 `error` 或缺口部分；收到 `batchId` 重复 ack 幂等忽略；超时未收到 ack 按指数退避重发同一 `batchId`；`rejected` 项标记终态并本地告警（是否允许人工重传待确认），不无限重试；**本地缓存仅在收到 ack 且满足保留期策略后清理**（未同步项不删除，满时告警优先保留未同步数据，C-5/E-09）。
+- `sync/request`（可选，companion→药盒，QoS1 不 retained）：外层带 `cmdId`、`fromSeq`、`toSeq`、可选 `validUntil`、`reason`（如 `gap_detected`/`db_restored`）；药盒按命令规则（忽略 `retain=1`、`cmdId` 去重、过期拒绝）从指定 `cacheSeq` 起补传，无法满足时回 `ack`（`cmd: "sync.request"`、`result: "unsupported"` 等，沿用 5.6 通用 `ack`）。
+
+#### 13.12.5 载体取舍（待确认，E-09/D-09）
+
+- **阶段 1 建议**：轻量事件/提醒补传**优先沿用 MQTT `sync/*` 新主题**（复用现有 broker、TLS、ACL、鉴权与 paho 客户端，零新增服务端口）；单条仍受 4096 字节上限，药盒按 `maxBatchItems`/字节上限分包。
+- **候选二**：companion 内模块提供**本地 HTTP 批量补传/查询接口**（适合大批次/OCR 图片/断点续传），需独立 Token/角色、TLS 或可信局域网限制、限流与请求体上限，且不改变 `/api/v1` 契约（C-9）；作为后续可选扩展（E-09/E-11），阶段 2 不默认启用。
+
+---
+
+### 13.13 自动故障转移配合（companion 作为备端点）
+
+> **状态**：v1.x 演进设计（阶段 1 规格草案，**待审核/待确认**）。自动故障转移由**药盒端发起并执行**（C-2/C-3），companion 仅作为备端点提供数据面与配合，**不主动修改药盒模式**。
+
+#### 13.13.1 companion 备端点就绪条件
+
+| 序号 | 就绪条件 | 未满足时行为/状态 |
+|---|---|---|
+| R-1 | Jetson 本地 `mosquitto` 系统服务运行，监听 **TLS 8883**（对局域网可达，建议绑定局域网接口并配防火墙仅允许可信网段；联调明文 1883 仅可信局域网并显著告警） | 不可用：companion 无法承接备端点；本地告警，重连退避 |
+| R-2 | `password_file` + `acl_file` 生效：`xiaoyao-companion` 与每盒 `box-<boxId>` 独立账号，含 13.12.1 `sync/*` 主题 ACL 扩展；禁止匿名与 `#` 通配 | ACL/账号缺失：药盒连接失败或无法发布补传，记录脱敏错误，限频告警 |
+| R-3 | companion MQTT 客户端已连接本地 broker（`connected()==True`），已订阅 `xiaoyao/medicine/+/...` 及（启用时）`+/sync/hello`、`+/sync/batch`，并可发布 `time/sync`、`reminder/result`、`sync/ack`、`sync/request` | 未连接：记录 `not_ready`，不宣称备端点就绪；重连后重新订阅并读取 retained `status` |
+| R-4 | `XIAOYAO_MEDICINE_MQTT_ENABLE=1` 且 `XIAOYAO_MEDICINE_STORE_ENABLE=1`（本地云端角色需要持久化承接补传/本地查询）；存储打开成功、磁盘可写、schema 校验通过 | 仅 MQTT 启用但存储关闭：为 `degraded`/v1-only（可播报/回执，但不承诺补传落盘/本地云端），启动日志告警；存储失败：降级 v1 并告警 |
+| R-5 | 配对与映射已完成：`boxId ↔ device_id` 绑定（`boxes` 表/`XIAOYAO_MEDICINE_BOX_DEVICE_MAP`）、备端点地址/CA/账号已下发药盒（E-10 待细化） | 未配对/映射缺失：拒绝对应 `boxId` 的补传/同步（白名单校验），日志告警 |
+| R-6 | 时间同步可用：`time/sync` 命令路径正常（v1 已有）；药盒未校时不发计划触发（v1 规则） | 时间同步失败：记录告警，按 v1 降级，不触发提醒播报误判 |
+| R-7 | 可选：云端同步配置齐全且健康（不阻塞备端点就绪；仅影响「恢复后上云」速度） | 云端不可达：本地继续存储/播报，事件 `pending` 排队（C-4） |
+
+> companion 可输出脱敏就绪状态日志（`ready` / `degraded` / `unavailable`，仅元数据，不写 `/api/v1/status`，C-9）。
+
+#### 13.13.2 药盒侧故障转移参数（已完成确认 + 待细化）
+
+| 参数 | 状态/值 | 说明 |
+|---|---|---|
+| 连续失败阈值 | **已确认（C-2）**：默认 `3` 次（可配） | 连续心跳/请求失败达到阈值判定主端点失联；单次抖动不切换 |
+| 请求/心跳超时 | **已确认（C-2）**：约 **10~30 秒**范围（可配）；默认取值按联调确定（建议默认 15s，待确认 E-08） | 超时计数与失败次数共同判定 |
+| 主端点探测方式 | 待细化（E-08）：MQTT 连接/keepalive/PINGRESP/重连结果 + HTTP 健康探测（如 `/api/status`）或业务请求失败；主 MQTT 可用但 HTTP 不可达时的判定待确认 | 由药盒执行；companion 不参与判定 |
+| 切换冷却/防抖 | 待细化（E-08）：建议切换冷却 ≥30~60s、指数退避、避免主备频繁来回；Wi-Fi 断线先等网络恢复不盲目切换 | 由药盒执行 |
+| 回切探测与滞回 | **已确认恢复后自动回切（C-3）**；细化项（E-08）：主端点恢复探测周期、连续成功阈值（建议 2~3 次）、回切冷却/滞回（建议 30~60s）、回切前待补传/游标确认策略 | 由药盒执行；companion 不争抢主端点 |
+| 主备均不可达 | 继续本地缓存（≥7 天，C-5）与本地提醒；告警/指示；恢复任一可达端点后按游标补传/回切 | 药盒本地执行 |
+
+#### 13.13.3 切换与回切流程中 companion 的职责
+
+```text
+[主端点失联（药盒连续 3 次失败/超时）]
+  └─ 药盒自动切到备端点（Jetson 本地 broker）                 ◀── 药盒发起；companion 不主动改模式
+       ├─ 连接 8883（TLS+账号+ACL）→ 注册 LWT → 发布 retained status online
+       ├─ companion 读取 retained status，记录 boxes.mode=secondary/last_seen（仅记录）
+       ├─ companion 按需发送 time/sync（v1：连接后一次 + unsynced/time_skew 按需 + 周期）
+       ├─ 药盒完成校时 → 发布 sync/hello（缓存范围/数量）
+       ├─ companion 记录缓存范围；若有缺口可选发送 sync/request（不阻塞等待）
+       ├─ 药盒 FIFO 发送 sync/batch（可并行实时 event/reminder/triggered）
+       ├─ companion 校验 → 幂等入库/冲突裁决 → 事务提交 → 发布 sync/ack（先落盘再 ack）
+       ├─ 实时 reminder/triggered：按 v1 播报 + reminder/result（不阻塞 MQTT 回调）
+       └─ 本地新事件入库后唤醒云同步 worker：云端可达则异步推送；不可达则 pending 排队（不阻塞接收/播报）
+[主端点恢复（药盒探测连续成功达阈值）]
+  └─ 药盒自动回切主端点（C-3）；companion 不阻止、不争抢
+       ├─ 药盒断开备端点 → 本地 broker 出现 LWT/offline retained status
+       ├─ companion 记录 boxes.status=offline（不推断已回切/不修改药盒配置）
+       ├─ 药盒在独立模式直报云端的事件 → companion 经增量拉取（游标）获知并去重镜像
+       ├─ companion 尚未推送的本地事件（故障期间产生）→ 恢复后继续推送云端（幂等）
+       └─ 同一事件可能经「药盒直报云端 + companion 补传/推送」重复到达 → 按 msgId/eventId 幂等汇聚
+```
+
+- **companion 职责清单**：
+  1. **就绪与承接**：满足 13.13.1 就绪条件；接收药盒备端点连接、status/heartbeat/event/reminder/ack 与 `sync/*` 补传；保留 v1 retained `status`/LWT/心跳/时间同步语义。
+  2. **先落盘再 ack**：补传批次事务提交后回 `sync/ack`；存储不可用/磁盘满时不 ack 并告警，药盒保留缓存重试（不丢数据）。
+  3. **不阻塞**：MQTT 回调只做校验/入队/异步提交；TTS 播报、SQLite 事务、云同步均在 worker/线程中限时执行，不阻塞药盒接收与 v1 回执。
+  4. **不主动改药盒模式**：不发布切换/回切命令；不替代药盒健康判定；不改药盒主/备配置（配对/配置管理除外，E-10）。
+  5. **恢复后继续云同步**：故障期间 companion 本地存储的事件保持 `pending`；云端恢复（或药盒回切后云端可达）时按 13.11 游标/队列继续推送；与药盒直报云端的事件经幂等键去重汇聚。
+  6. **状态与日志**：记录 `boxes.mode/status/last_seen`（供本地查询/运维）、补传批次计数/水位/积压（脱敏）；不写 `/api/v1/status`（C-9）。
+  7. **回切滞留数据**：回切瞬间未完成的 ack/补传由药盒重试或回切前完成待补传确认（药盒侧策略 E-08）；未确认数据药盒不清理；companion 侧数据保留并按需与云端对齐。
+
+#### 13.13.4 局域网安全、配对与凭据（配合 13.7）
+
+- **局域网明文限制**：备端点默认 v1 安全基线——自签 CA 单向 TLS 8883 + 用户名密码 + 按 `boxId` ACL；`XIAOYAO_MEDICINE_MQTT_TLS=0` 明文 1883 **仅限可信局域网临时联调**且启动显著告警，上线前必须恢复 TLS；禁止把 broker/本地服务暴露到公网或不可信网络；mTLS 可选二期（E-10）。
+- **凭据/配对**：备端点账号 `box-<boxId>`、CA、地址、`boxId ↔ device_id` 映射通过配对流程下发（一次性配对码/QR + 物理按键/管理员确认，E-10 待细化）；与阿里云主端点凭据**完全独立**、各自轮换；不入库、不打印日志、不进命令行；支持解绑/吊销。
+- **ACL 最小权限**：每药盒仅能读写自己 `boxId` 下 v1 主题与 `sync/*` 主题；companion 账号仅读写约定主题；均禁止 `xiaoyao/power`/`xiaoyao/power/#` 与 `#` 通配；详见 13.12.1 扩展。
+- **本地 HTTP（若未来启用）**：独立 Token/角色、TLS 或仅可信网段、限流、请求体上限，不改变 `/api/v1` 契约（C-9/E-11）。
+
+---
+
+### 13.14 本地云端模块结构与环境变量
+
+> **状态**：v1.x 演进设计（阶段 1 规格草案，**待审核/待确认**）。阶段 2 预计仅用 Python 标准库 `sqlite3` + 标准库 HTTP 客户端（`urllib.request`/`ssl`），**尽量不新增第三方依赖**；不改 `/api/v1` 与 `mobile/`（C-9）。
+
+#### 13.14.1 模块划分（阶段 2 实施建议）
+
+| 模块 | 状态 | 职责 | 依赖/约束 |
+|---|---|---|---|
+| `companion/medicine.py` | 现有入口（保持） | 药盒 MQTT 客户端与入口 `start_medicine_service`；保留 v1 校验/去重/播报/回执/time-sync；启用存储时额外订阅 `sync/hello`、`sync/batch`，发布 `sync/ack`/`sync/request`；调用存储层落盘与冲突处理；按开关启动/停止存储与同步模块 | 延续现有延迟导入 `paho-mqtt>=2.0`、默认关闭、失败降级、回调不阻塞 |
+| `companion/medicine_store.py` | 新增（阶段 2） | SQLite 打开/迁移/建表/索引、CRUD（events/reminders/plans/plan_versions/drafts/boxes/sync_state/conflicts/time_sync/meta）、幂等去重、冲突日志写入、保留期清理、在线备份/导出/清除、权限与降级处理 | 仅标准库 `sqlite3`；不依赖 paho/网络；可离线单测；线程安全封装（单写 worker/锁） |
+| `companion/medicine_sync.py` | 新增（阶段 2） | companion ↔ 阿里云同步引擎：待推送批次、增量拉取、游标、幂等、冲突裁决、退避重试、对端状态机、token 加载与 HTTPS 校验、脱敏日志 | 标准库 `urllib.request`/`ssl` + 存储层 API；后台线程默认关闭；可注入假时钟/fake HTTP 做离线单测 |
+| `companion/main.py` / `companion/remote.py` / `companion/tts.py` | 现有（不改契约） | 仅沿用现有 `_start_medicine` 启动路径；不修改 `/api/v1`、`/status` 字段与 TTS 链路 | 不新增端口/常驻进程（C-6/C-9） |
+
+- **生命周期**：沿用 6.1 启动模式（`--wake` / `--mic` 启动；文字模式不启动；`--no-voice` 可启动并落盘）；启动顺序：现有远程服务 → 药盒 MQTT（v1）→ 存储打开/迁移（若启用）→ 订阅 `sync/*`（若启用）→ 启动同步线程（若启用）。任一阶段失败仅记录脱敏错误并降级，**不影响主程序、唤醒/远程服务与关机流程**。
+- **关闭**：先置停止事件并等待同步线程退出（有超时上限，如 ≤5s）→ 停止 MQTT/worker → SQLite `wal_checkpoint(TRUNCATE)` 并关闭连接；有界耗时，不阻塞关机窗口（关机中提醒仍按 v1 `skipped(shutting_down)` 处理）。
+- **不新增本地监听端口**：阶段 2 不提供本地 HTTP 查询/补传接口（本地查询为内部函数/后续阶段扩展，E-11/C-9）；不新增独立常驻服务进程（C-6）。
+
+#### 13.14.2 新增环境变量（建议名与默认值；全部默认关闭/最小暴露）
+
+> 现有 v1.0 环境变量（第 8 节：`XIAOYAO_MEDICINE_MQTT_*`、`BOX_IDS`、`REMINDER_TTL_SEC`、`TTS_TEMPLATE`、`PLAYED_RECEIPT`、`LOG_REDACT`、`TIME_SYNC_INTERVAL_SEC`）语义**不变**。新增变量非法值一律告警并回落默认（或保持关闭），不崩溃主程序；凭据不写日志/错误消息/命令行。
+
+| 环境变量 | 默认值 | 说明与非法值回落 |
+|---|---|---|
+| `XIAOYAO_MEDICINE_STORE_ENABLE` | 空（关闭） | 仅值 `1` 启用本地存储；其他非空值告警并保持关闭；需 `MQTT_ENABLE=1` 才实际启用 |
+| `XIAOYAO_MEDICINE_DB_PATH` | `~/.local/share/xiaoyao/medicine/medicine.db` | SQLite 文件路径（展开 `~`）；目录自动创建 `0700`、文件 `0600`；为空回落默认；不可写/打开失败则存储停用并降级告警，主程序继续 |
+| `XIAOYAO_MEDICINE_RETENTION_DAYS` | `90`（建议，待确认） | 本地明细保留天数，1~3650 整数；非法回落 `90` |
+| `XIAOYAO_MEDICINE_CONFLICT_RETENTION_DAYS` | `90`（建议，待确认） | 脱敏冲突日志保留天数，1~3650 整数；非法回落 `90` |
+| `XIAOYAO_MEDICINE_SYNC_ENABLE` | 空（关闭） | 仅值 `1` 启用云同步；需 `STORE_ENABLE=1` 且云配置齐全，否则告警并保持关闭/降级 |
+| `XIAOYAO_MEDICINE_CLOUD_BASE_URL` | 空 | 阿里云后端基址（占位，不含真实 IP）；同步启用时必填，为空/非法（含 userinfo/query 等）则同步停用并告警；默认要求 `https://` |
+| `XIAOYAO_MEDICINE_CLOUD_TOKEN` | 空 | 云同步 Bearer token（与 `_TOKEN_FILE` 二选一；同时配置时优先 `_TOKEN_FILE` 或报错建议 `_TOKEN_FILE` 优先并告警，待确认）；**永不打印**；缺失则同步停用告警 |
+| `XIAOYAO_MEDICINE_CLOUD_TOKEN_FILE` | 空（建议本地路径如 `~/.config/xiaoyao/medicine-cloud.token`，待确认） | token 文件路径（`0600`/`0400`，属主本人）；权限过宽/不可读则拒绝加载并记错误；不写日志 |
+| `XIAOYAO_MEDICINE_CLOUD_ALLOW_INSECURE` | 空 | 仅值 `1` 允许 `http://` 联调（可信网络/本机，启动显著告警）；仅 `1` 生效，其他值告警并忽略（默认拒绝明文） |
+| `XIAOYAO_MEDICINE_BOX_DEVICE_MAP` | 空 | `boxId:device_id` 逗号列表（如 `box01:medbox`，占位）；未配置时是否以 `boxId==device_id` 兜底告警待确认（E-02） |
+| `XIAOYAO_MEDICINE_SYNC_INTERVAL_SEC` | `300`（建议，待确认） | 周期兜底同步间隔，30~3600 整数；非法回落 `300` |
+| `XIAOYAO_MEDICINE_SYNC_BATCH_SIZE` | `100`（建议，待确认） | 单次推送/拉取最大条数，1~200 整数；非法回落 `100` |
+| `XIAOYAO_MEDICINE_SYNC_TIMEOUT_SEC` | `10`（建议，待确认） | 云 HTTP 请求超时秒数，1~60 整数；非法回落 `10` |
+| `XIAOYAO_MEDICINE_SYNC_BACKOFF_MAX_SEC` | `300`（建议，待确认） | 同步失败指数退避上限，10~3600 整数；非法回落 `300` |
+| `XIAOYAO_MEDICINE_CATCHUP_MAX_ITEMS` | `20`（建议，待确认） | companion 接受的 `sync/batch` 单批最大 `items` 数，1~50 整数；超限整批 `rejected`；非法回落 `20`（单条载荷仍 ≤4096 字节） |
+
+- 既有 `XIAOYAO_MEDICINE_LOG_REDACT` 默认 `1` 同样作用于存储/同步/补传模块；冲突日志始终脱敏（即使 `REDACT=0` 也不记录药名/剂量/原文进 `conflicts`）。`REDACT=0` 仅排障时临时用于应用日志。
+
+#### 13.14.3 失败降级与主程序解耦
+
+| 故障场景 | 行为 |
+|---|---|
+| 未安装 `paho-mqtt` / broker 不可达 | 与 v1 一致：清晰日志，主程序继续；存储/同步不启动 |
+| 存储打开/迁移失败/磁盘满 | 存储停用并降级为 v1（不落盘、不订阅 `sync/*`、不 ack 补传）；同步停用；主程序/播报/回执不受影响 |
+| 云同步配置缺失/token 无效/云端不可达/接口 404 | 本地存储与补传继续；同步进入 `disabled`/`degraded`/`backoff`，待同步事件 `pending` 排队不丢，限频脱敏告警 |
+| 云端鉴权失败（401/403） | `degraded` 退避重试，限频告警（不刷屏），不打印 token |
+| 本地数据库损坏 | 启动校验失败则降级 v1 并告警（不删除文件）；运行期 SQLite 异常捕获后降级，不 ack 未落盘补传 |
+| 关机/停止 | 有界超时停止同步线程、checkpoint/关闭数据库；关机窗口提醒仍按 v1 `skipped(shutting_down)` 立即回执不阻塞 |
+
+---
+
+### 13.15 待细化/待确认项清单（阶段 1 汇总）
+
+> 已确认原则 C-1~C-9 与 2027-01-02 已确认 5 项不再列为待确认；下表汇总阶段 1 草案中的建议默认值及仍需主人/联调确认的细节，关联评估清单 D-01~D-15（评估报告 `medicine-dual-mode-assessment.md`，仓库外只读）与本节 E-01~E-13。
+
+#### 13.15.1 已确认（不再重复确认）
+
+| 项 | 确认内容 | 对应 |
+|---|---|---|
+| 双向同步与冲突 | 陪伴机器人服药数据与阿里云双向同步；药盒为数据源；原始时间戳/版本为准；冲突按最新 `ts` 取胜并记录脱敏冲突日志；`ts` 相等 tie-breaker 与日志保留期待细化 | C-1、五项决策① |
+| 自动回切 | 恢复联网后自动回切阿里云主端点 | C-3、五项决策② |
+| 自动故障转移 | 连续 3 次心跳/请求失败或约 10~30 秒超时可配（药盒端发起） | C-2、五项决策③ |
+| 离线缓存/补传 | 药盒至少 7 天事件、FIFO 顺序、按 `msgId` 幂等去重、连上陪伴机器人即增量补传、不丢数据 | C-5、五项决策④ |
+| 本地云端形态 | companion 内模块（与 `companion/medicine` 集成），不新增独立常驻服务进程 | C-6、五项决策⑤ |
+| 数据模型路线 | 优先复用/对齐 `iot-smart-medicine-box` Flask+MQTT（events/drugs/drafts/confirmed/OCR）；手机端 v1 暂不改（不改 `/api/v1` 与 `/status`）；主备端点=局域网 Wi-Fi（主阿里云 MQTT/HTTP，备 Jetson 本地） | C-7/C-8/C-9 |
+
+#### 13.15.2 待细化/待主人确认项（阶段 1 建议 + 状态）
+
+| 编号 | 待细化/待确认项 | 阶段 1 建议（草案） | 状态 | 关联 D/E |
+|---|---|---|---|---|
+| T-01 | `ts` 相等 tie-breaker | 依次 `version` → `seq` → 来源优先级（药盒 > 本地 > 云端）→ 规范化 `content_hash` 字典序；两端确定性一致；未校时事件是否改以 `seq`/`received_at` 优先 | **待主人确认** | E-01 / D-01 |
+| T-02 | 冲突日志保留期与位置 | 本地 SQLite `conflicts` 表 + 脱敏应用日志；建议默认 90 天（`XIAOYAO_MEDICINE_CONFLICT_RETENTION_DAYS`）；是否上报云端审计 | **待确认** | E-01 / D-05、C-1 |
+| T-03 | 本地保留期/加密/备份/清除 | 建议默认 90 天明细（`XIAOYAO_MEDICINE_RETENTION_DAYS`）；未同步不清理；OS 磁盘加密 + `0700/0600` 一期，应用层加密（需依赖/密钥管理）待定；SQLite 在线备份与周期待定；本地导出/清除需显式操作 | **待细化/待确认** | E-05 / D-05 |
+| T-04 | 云端 API 扩展与跨仓库归属 | 新增 `/api/sync/v1/events`（推/拉）、`/api/sync/v1/plans`（拉/可选推）、健康探测；保留旧 `/events`、`/api/events`、`/api/med*` 兼容；`iot-smart-medicine-box` 仓库 `server/` 改造归属与排期 | **待主人确认** | E-06 / D-06 |
+| T-05 | 云同步鉴权与 token 管理 | Bearer token 独立同步账号/最小权限；token 仅环境变量或 `0600` 文件；强制 HTTPS（`ALLOW_INSECURE` 仅联调）；轮换/吊销/限流/审计；`_TOKEN` 与 `_TOKEN_FILE` 优先级 | **待细化/待确认** | E-06 / D-06 |
+| T-06 | 回切滞回/参数默认值 | 已确认阈值 3 次/10~30s 可配；建议超时默认 15s、回切连续成功 2~3 次、冷却/滞回 30~60s、探测周期；主 MQTT 与 HTTP 单通判定；回切前待补传确认策略 | **待联调确认** | E-08 / D-08 |
+| T-07 | OCR 原图/草稿文本是否上云或缓存 | companion 默认不存原图、不代理 `/med/upload`；`raw_ocr` 文本/草稿缓存范围；离线期间药盒 OCR 队列与配额 | **待主人确认** | E-04 / D-04 |
+| T-08 | 漏服 `missed` 判定与 `taken` 映射 | `missed` 生成方（药盒/companion/云端）、提醒后确认时限；`taken` 映射传感器/按键/称重；`refill`/其他扩展 `type` | **待主人/业务确认** | E-12 / D-12 |
+| T-09 | `boxId ↔ device_id`、`slot ↔ compartment` 映射与命名 | 配对时绑定 1:1 显式映射（`XIAOYAO_MEDICINE_BOX_DEVICE_MAP`）；未配置是否允许 `boxId==device_id` 兜底；云端扩展 `compartment`/虚拟药格规则 | **待确认** | E-02 / D-02 |
+| T-10 | `plan/set`/`plan/state` 启用与计划权威/版本 | 保留云端人工确认闸门与 LWW；`planVersion/baseVersion` 辅助；companion 阶段 2 默认只读镜像计划，是否允许本地改计划上行 `POST /api/sync/v1/plans`；`scheduleId` 生成规则（候选 `s-<draft_id>`） | **待主人确认** | E-03 / D-03 |
+| T-11 | 补传载体与批次细节 | 阶段 2 默认 MQTT `sync/*` 新主题（≤4096 字节分包，默认 ≤20 条/批）；本地 HTTP 批量接口作为后续可选；`sync/hello` 是否需应答、`sync/request` 是否启用；`rejected` 项终态处理与人工重传 | **待细化/待确认** | E-09 / D-09 |
+| T-12 | 补传历史提醒是否补播 | 默认补传历史 `reminder/triggered` 仅入库不重播；是否对极近期（如 ≤N 分钟）未播报提醒补播 | **待确认** | E-09 / C-5 |
+| T-13 | 云端未扩展时的降级模式 | 仅本地存储 + 待同步排队；是否允许只读拉取现有 `/api/med`、`/api/med/confirmed` 最小镜像；禁止向旧 `/events` 无幂等推送 | **待主人确认** | E-06 / D-06 |
+| T-14 | 配对/端点下发/是否 mTLS/解绑吊销/凭据轮换 | 一次性配对码/QR + 物理或管理员确认；备端点账号独立；mTLS 可选二期；ACL 扩展部署流程 | **待细化/待确认** | E-10 / D-10 |
+| T-15 | 药盒硬件/缓存容量/固件归属 | 药盒端缓存介质（≥7 天基线外上限）、TLS/RTC/闪存能力、补传固件归属与排期 | **待药盒成型确认** | E-07 / D-07 |
+| T-16 | 时间口径与时区 | 统一 UTC 存储/传输、展示按 `Asia/Shanghai`；未校时事件 LWW 处理；跨时区/多家庭是否涉及 | **待细化** | E-12 / D-13 |
+| T-17 | 本地查询接口与手机端后续 | 阶段 2 仅内部查询函数、不新增端口/不改 `/api/v1` 与 `mobile/`；后续 `API v2/medicine` 或独立端口 + 独立 token 另开协议与 PR | **v1 暂不做（已确认 C-9）**；后续待细化 | E-11 / D-11 |
+| T-18 | 验收标准 | 断网/断云/断 Jetson 场景不丢不重、提醒准时、恢复后一致、切换耗时上限、补传积压/冲突日志核对；阶段 2 离线单测覆盖存储/同步/补传幂等与降级 | **待细化（联调前补充）** | E-13 / D-15 |
+
+#### 13.15.3 阶段 2 实现边界（本阶段不做）
+
+- 本阶段（PR）**仅修改 `docs/protocol-medicine.md`**，不修改任何代码、测试、`requirements.txt`、`docs/protocol.md`、`mobile/` 或其他文件。
+- 阶段 2 预计实现范围（另开 PR，待本规格审核确认后）：`companion/medicine_store.py`、`companion/medicine_sync.py`、`companion/medicine.py` 扩展（补传接收/存储/同步启动集成）、对应离线 `pytest` 测试；仅用标准库 `sqlite3` + 标准库 HTTP 客户端；不改 `/api/v1`、`/status` 与手机端。
+- 云端扩展（`iot-smart-medicine-box` 仓库 `server/`）与药盒双端点/离线缓存固件属跨仓库后续 PR，归属与排期待主人确认（T-04/T-15）。
+
 ---
 
 ## 14. 变更记录
@@ -1077,3 +1975,4 @@ log_type notice
 | v1.0（审核修订） | 2027-01-02 | 自洽性与部署修订：修正 `time/sync` 示例 `epochMs` 与 `ts` 一致；明确 `played` 仅在播报正常完成后发送、异常/取消回 `failed` 不发 `played`；区分外层/关键标识校验失败直接丢弃不回执与业务字段失败回 `skipped(rejected)`；`heartbeat` 补 `tsSource` 并明确校时后回 `ack` + 新 `status` 更新 `tsSource`；部署脚本将 CA 私钥移至独立 root 目录、修正 broker 读取文件属主/权限并补 X.509 v3 扩展；收敛 `PORT` 默认值、`USERNAME`/`PASSWORD` 必填校验、忙碌判定优先级、`event` 特有字段入 `detail`、通配符 `#` 与 `per_listener_settings` 说明。 |
 | v1.0（演进说明） | 2027-01-02 | 新增第 13 节「双模式与同步（演进 / 待确认）」：记录阿里云↔陪伴机器人服药数据同步、药盒主/备端点与失联自动故障转移、companion 替代云端角色与云同步桥接、药盒离线缓存/补传/增量同步、数据模型对齐 `iot-smart-medicine-box` 现有 Flask+MQTT 后端的映射草案与待确认设计点（E-01~E-13）。**该节为演进草案，不改变 v1.0 已定稿字段/主题/语义**；v1.0 基线内容保持不变。 |
 | v1.0（演进决策对齐） | 2027-01-02 | 按主人 2027-01-02 确认决策修订第 13 节并分层标注「v1.0 基线 / 已确认演进原则（C-1~C-9）/ 待细化工程细节（13.9）」：写入双向同步（药盒为数据源、冲突按最新 `ts` 取胜并记录脱敏冲突日志）、自动故障转移（连续 3 次心跳/请求失败或约 10~30 秒超时可配）、恢复联网后自动回切阿里云主端点、药盒离线缓存至少 7 天事件/FIFO/按 `msgId` 幂等去重/连上陪伴机器人即增量补传、本地云端为 companion 内模块（与 `companion/medicine` 集成）、数据模型对齐 `iot-smart-medicine-box`、手机端 v1 暂不改；收窄 E-01/E-03/E-08/E-09/E-11 为待细化项；第 11 节补第 13 节交叉引用；第 1~12 节 v1.0 基线不变。 |
+| v1.x 演进设计·阶段 1（待审核/待确认） | 2027-01-02 | 新增 13.10~13.15「阶段 1 设计与协议对齐规格草案」：13.10 companion 侧 SQLite 本地存储模型（schema_version=1、表/字段/索引、boxId↔device_id 与 events/drugs/drafts/confirmed/OCR 映射、权限/保留期/备份/加密/脱敏冲突日志表）；13.11 companion ↔ 阿里云双向同步协议与状态机（LWW + tie-breaker 建议、游标/幂等/退避、云端现有接口复用与 `/api/sync/v1/*` 扩展映射、鉴权/跨仓库边界）；13.12 药盒→companion 离线补传与增量同步接收侧（`sync/hello`、`sync/batch`、`sync/ack`、可选 `sync/request`、`cacheSeq` FIFO、`msgId` 幂等、先落盘再 ack、历史提醒不重播）；13.13 companion 备端点就绪条件与故障转移/自动回切配合；13.14 模块划分（`medicine_store.py`/`medicine_sync.py` 建议）与环境变量/失败降级；13.15 已确认项与待确认项汇总（T-01~T-18，关联 D/E 清单）及阶段 2 边界。**仅文档设计规格，不改实现代码；第 1~12 节 v1.0 基线与 C-1~C-9 不变**。 |
