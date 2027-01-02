@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 import hashlib
+import ipaddress
 import json
 import logging
 import math
@@ -32,7 +33,6 @@ import urllib.request
 
 from .medicine_store import (
     APP_VERSION,
-    DEVICE_ID_RE,
     EventInput,
     MedicineStoreError,
     canonical_detail,
@@ -71,6 +71,9 @@ MIN_SYNC_BACKOFF_MAX_SEC = 10
 MAX_SYNC_BACKOFF_MAX_SEC = 3600
 
 MAX_SYNC_REQUEST_BYTES = 256 * 1024
+MAX_SYNC_RESPONSE_BYTES = 4 * 1024 * 1024
+MAX_PUSH_BATCHES_PER_ROUND = 50
+MAX_CONFLICT_PUSH_RETRIES = 5
 PUSH_LEASE_SEC = 120
 MAX_PULL_PAGES = 100
 AUTH_WARN_THROTTLE_SEC = 60.0
@@ -78,6 +81,7 @@ STOP_TIMEOUT_SEC = 5.0
 CLIENT_NAME = "xiaoyao-companion"
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_DNS_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
 
 
 # ---------------------------------------------------------------------------
@@ -125,20 +129,43 @@ def _parse_int(env, name: str, default: int, min_value: int, max_value: int) -> 
 def _load_token_file(path: str) -> str | None:
     expanded = os.path.expanduser(path)
     try:
-        if not os.path.isfile(expanded):
-            logger.error("云同步 token 文件不存在或不可读，云同步未启用")
-            return None
-        if os.name != "nt":
-            st = os.stat(expanded)
-            if stat.S_IMODE(st.st_mode) & 0o077:
-                logger.error(
-                    "云同步 token 文件权限过宽（要求仅属主可读写），拒绝加载"
-                )
-                return None
-        with open(expanded, "r", encoding="utf-8") as handle:
-            token = handle.read().strip()
+        # 先打开再对同一 fd 做 fstat 校验，避免 stat -> open TOCTOU
+        with open(expanded, "rb") as handle:
+            if os.name != "nt":
+                st = os.fstat(handle.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    logger.error(
+                        "云同步 token 路径不是普通文件，拒绝加载"
+                    )
+                    return None
+                if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+                    logger.error(
+                        "云同步 token 文件属主非当前运行用户，拒绝加载"
+                    )
+                    return None
+                # 仅允许 0600/0400（拒绝 group/other 与任何执行位）
+                if stat.S_IMODE(st.st_mode) & 0o177:
+                    logger.error(
+                        "云同步 token 文件权限过宽（要求仅属主可读写 0600/0400），拒绝加载"
+                    )
+                    return None
+            raw = handle.read(4097)
+    except IsADirectoryError:
+        logger.error("云同步 token 路径不是普通文件，云同步未启用")
+        return None
+    except FileNotFoundError:
+        logger.error("云同步 token 文件不存在或不可读，云同步未启用")
+        return None
     except OSError:
         logger.error("云同步 token 文件读取失败，云同步未启用")
+        return None
+    if len(raw) > 4096:
+        logger.error("云同步 token 文件内容过长，云同步未启用")
+        return None
+    try:
+        token = raw.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        logger.error("云同步 token 文件编码无效，云同步未启用")
         return None
     if not token or _CONTROL_RE.search(token):
         logger.error("云同步 token 文件内容无效，云同步未启用")
@@ -172,6 +199,27 @@ def _resolve_token(env) -> str | None:
         CLOUD_TOKEN_FILE_ENV,
     )
     return None
+
+
+def _valid_hostname(host: str) -> bool:
+    """校验域名/IPv4/IPv6 字面量（允许 localhost 等单标签主机名）。"""
+    if not host or len(host) > 253 or "%" in host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    candidate = host[:-1] if host.endswith(".") else host
+    if not candidate or len(candidate) > 253:
+        return False
+    labels = candidate.split(".")
+    if any(not _DNS_LABEL_RE.fullmatch(label) for label in labels):
+        return False
+    # 纯数字点分（如 999.999.999.999）不是合法 IPv4，也不是合法域名
+    if all(label.isdigit() for label in labels):
+        return False
+    return True
 
 
 def _validate_base_url(
@@ -211,10 +259,16 @@ def _validate_base_url(
             CLOUD_BASE_URL_ENV,
         )
         return None
-    if not parts.hostname or not DEVICE_ID_RE.fullmatch(parts.hostname):
+    try:
+        host = parts.hostname
+        port = parts.port
+    except ValueError:
+        logger.error("云同步 %s 端口或主机非法，云同步未启用", CLOUD_BASE_URL_ENV)
+        return None
+    if not host or not _valid_hostname(host):
         logger.error("云同步 %s 主机名非法，云同步未启用", CLOUD_BASE_URL_ENV)
         return None
-    if parts.port is not None and not (1 <= parts.port <= 65535):
+    if port is not None and not (1 <= port <= 65535):
         logger.error("云同步 %s 端口非法，云同步未启用", CLOUD_BASE_URL_ENV)
         return None
     path = parts.path.rstrip("/")
@@ -355,6 +409,13 @@ class CloudClient:
         raise NotImplementedError
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """禁用自动重定向（防止 HTTPS 降级/SSRF）：3xx 交由错误处理。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: D102
+        return None
+
+
 class HttpCloudClient(CloudClient):
     """标准库 urllib HTTP 客户端；Bearer token 只放在请求头，不写日志。"""
 
@@ -371,12 +432,17 @@ class HttpCloudClient(CloudClient):
         self._token = token
         self.timeout_sec = float(timeout_sec)
         self._opener = opener or self._default_opener
-        self._ssl_context = ssl_context
+        self._ssl_context = ssl_context or ssl.create_default_context()
         self._closed = False
+        self._url_opener = urllib.request.build_opener(
+            _NoRedirectHandler(),
+            urllib.request.HTTPSHandler(context=self._ssl_context),
+        )
 
     def _default_opener(self, req, timeout, context):
-        ctx = context or ssl.create_default_context()
-        return urllib.request.urlopen(req, timeout=timeout, context=ctx)
+        # context 已在 build_opener 时绑定到 HTTPSHandler（OpenerDirector.open
+        # 不接受 context 关键字参数）
+        return self._url_opener.open(req, timeout=timeout)
 
     def _request(
         self,
@@ -419,11 +485,18 @@ class HttpCloudClient(CloudClient):
                 status = getattr(response, "status", None)
                 if status is None:
                     status = response.getcode()
-                raw = response.read()
+                try:
+                    raw = response.read(MAX_SYNC_RESPONSE_BYTES + 1)
+                except TypeError:
+                    raw = response.read()
+        except CloudError:
+            raise
         except urllib.error.HTTPError as exc:
             self._raise_http_error(exc.code)
         except (urllib.error.URLError, TimeoutError, OSError):
             raise CloudError("network_error", retryable=True) from None
+        if len(raw) > MAX_SYNC_RESPONSE_BYTES:
+            raise CloudError("response_too_large", retryable=False)
         if status and int(status) >= 400:
             self._raise_http_error(int(status))
         try:
@@ -436,6 +509,8 @@ class HttpCloudClient(CloudClient):
 
     @staticmethod
     def _raise_http_error(status: int) -> None:
+        if 300 <= status < 400:
+            raise CloudError("redirect_blocked", status=status, retryable=False)
         if status in (401, 403):
             raise CloudError(
                 "auth_failed", status=status, retryable=True, auth=True
@@ -787,6 +862,15 @@ class MedicineSyncEngine:
     @staticmethod
     def _batch_id(device_id: str, rows: list[dict]) -> str:
         raw = device_id + ":" + ",".join(str(row["id"]) for row in rows)
+        # 冲突本地胜出重推时带重试轮次，避免复用相同 Idempotency-Key 返回缓存冲突；
+        # 网络失败等普通重试仍保持同一 batchId（请求级幂等）。
+        conflict_attempts = [
+            int(row.get("sync_attempts") or 0)
+            for row in rows
+            if row.get("last_error") == "conflict_local_wins"
+        ]
+        if conflict_attempts:
+            raw += f":c{max(conflict_attempts)}"
         digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
         return f"cmp-batch-{digest}"
 
@@ -826,6 +910,46 @@ class MedicineSyncEngine:
             "events": [self._event_to_push(row) for row in rows],
         }
 
+    def _release_claimed_rows(
+        self,
+        box_id: str,
+        claimed: list[dict],
+        error_code: str,
+        *,
+        retryable: bool,
+        now_dt: datetime,
+    ) -> None:
+        """把仍处于 syncing 的已认领行回退（避免等待 120s 租约）。"""
+        for row in claimed:
+            try:
+                current = self.store.get_event_by_msg(
+                    row.get("box_id") or box_id, row["msg_id"]
+                )
+            except MedicineStoreError:
+                logger.debug("查询已认领事件状态失败", exc_info=True)
+                continue
+            if current is None or current.get("sync_state") != "syncing":
+                continue
+            if retryable:
+                attempts = int(current.get("sync_attempts") or 0) + 1
+                delay = compute_backoff_delay(
+                    attempts, self.config.backoff_max_sec, self._rng
+                )
+                self.store.mark_event_retry(
+                    row.get("box_id") or box_id,
+                    row["msg_id"],
+                    error_code,
+                    next_retry_at=self._retry_at(now_dt, delay),
+                    now=now_dt,
+                )
+            else:
+                self.store.mark_event_error(
+                    row.get("box_id") or box_id,
+                    row["msg_id"],
+                    error_code,
+                    now=now_dt,
+                )
+
     def _push_for_box(
         self,
         box_id: str,
@@ -833,70 +957,70 @@ class MedicineSyncEngine:
         now_dt: datetime,
         result: SyncRoundResult,
     ) -> None:
-        pending = self.store.list_pending_events(
-            device_id=device_id,
-            box_id=box_id,
-            now=now_dt,
-            limit=self.config.batch_size,
-        )
-        if not pending:
-            return
-        selected: list[dict] = []
-        for row in pending:
-            candidate = selected + [row]
-            batch_id = self._batch_id(device_id, candidate)
+        """有界循环推送该盒到期 pending 批次，避免大积压每轮只推 1 批。"""
+        for _batch_index in range(MAX_PUSH_BATCHES_PER_ROUND):
+            if self._stop.is_set():
+                return
+            pending = self.store.list_pending_events(
+                device_id=device_id,
+                box_id=box_id,
+                now=now_dt,
+                limit=self.config.batch_size,
+            )
+            if not pending:
+                return
+            selected: list[dict] = []
+            for row in pending:
+                candidate = selected + [row]
+                batch_id = self._batch_id(device_id, candidate)
+                request = self._build_push_request(
+                    box_id, device_id, batch_id, candidate
+                )
+                size = len(
+                    json.dumps(
+                        request, ensure_ascii=False, separators=(",", ":")
+                    ).encode("utf-8")
+                )
+                if selected and size > MAX_SYNC_REQUEST_BYTES:
+                    break
+                selected = candidate
+            if not selected:
+                return
+            batch_id = self._batch_id(device_id, selected)
+            claimed = self.store.claim_events_syncing(
+                [row["id"] for row in selected], now=now_dt
+            )
+            if not claimed:
+                return
             request = self._build_push_request(
-                box_id, device_id, batch_id, candidate
+                box_id, device_id, batch_id, claimed
             )
-            size = len(
-                json.dumps(
-                    request, ensure_ascii=False, separators=(",", ":")
-                ).encode("utf-8")
+            try:
+                response = self._client.push_events(request)
+                if not isinstance(response, dict):
+                    raise CloudError("invalid_response", retryable=True)
+                self._apply_push_response(
+                    box_id, claimed, response, now_dt, result
+                )
+            except CloudError as exc:
+                self._release_claimed_rows(
+                    box_id,
+                    claimed,
+                    exc.code,
+                    retryable=exc.retryable,
+                    now_dt=now_dt,
+                )
+                raise
+            self.stats["push_batches"] += 1
+            result.pushed += len(claimed)
+            self.store.update_sync_state(
+                "cloud",
+                "events_push",
+                last_push_at=format_utc(now_dt),
+                last_sync_at=format_utc(now_dt),
+                last_error=None,
+                pending_count=self.store.count_pending_events(device_id),
             )
-            if selected and size > MAX_SYNC_REQUEST_BYTES:
-                break
-            selected = candidate
-        batch_id = self._batch_id(device_id, selected)
-        claimed = self.store.claim_events_syncing(
-            [row["id"] for row in selected], now=now_dt
-        )
-        if not claimed:
-            return
-        request = self._build_push_request(box_id, device_id, batch_id, claimed)
-        try:
-            response = self._client.push_events(request)
-        except CloudError as exc:
-            for row in claimed:
-                if exc.retryable:
-                    attempts = int(row.get("sync_attempts") or 0) + 1
-                    delay = compute_backoff_delay(
-                        attempts, self.config.backoff_max_sec, self._rng
-                    )
-                    self.store.mark_event_retry(
-                        box_id,
-                        row["msg_id"],
-                        exc.code,
-                        next_retry_at=self._retry_at(now_dt, delay),
-                        now=now_dt,
-                    )
-                else:
-                    self.store.mark_event_error(
-                        box_id, row["msg_id"], exc.code, now=now_dt
-                    )
-            raise
-        self.stats["push_batches"] += 1
-        result.pushed += len(claimed)
-        self._apply_push_response(
-            box_id, claimed, response, now_dt, result
-        )
-        self.store.update_sync_state(
-            "cloud",
-            "events_push",
-            last_push_at=format_utc(now_dt),
-            last_sync_at=format_utc(now_dt),
-            last_error=None,
-            pending_count=self.store.count_pending_events(device_id),
-        )
 
     def _apply_push_response(
         self,
@@ -987,6 +1111,51 @@ class MedicineSyncEngine:
                     now=now_dt,
                 )
 
+    @staticmethod
+    def _extract_server_event_fields(entry: dict) -> dict | None:
+        """从冲突响应中提取远端完整事件内容（若有）；仅元数据时返回 None。"""
+        nested = entry.get("serverEvent")
+        if not isinstance(nested, dict):
+            nested = (
+                entry.get("event")
+                if isinstance(entry.get("event"), dict)
+                else None
+            )
+        if nested is not None:
+            source = nested
+        else:
+            if "detail" not in entry and "medicine" not in entry:
+                return None
+            if "type" not in entry and "ts" not in entry:
+                return None
+            source = entry
+        detail_raw = source.get(
+            "detail", entry.get("detail") if nested is not None else None
+        )
+        detail = canonical_detail(detail_raw) if detail_raw is not None else {}
+        fields = {
+            "type": source.get("type", entry.get("serverType") or entry.get("type")),
+            "ts": source.get("ts") or entry.get("serverTs"),
+            "ts_source": source.get("tsSource") or detail.get("tsSource"),
+            "compartment": source.get(
+                "compartment",
+                source.get("slot", entry.get("compartment")),
+            ),
+            "medicine": source.get("medicine", entry.get("medicine")),
+            "detail": detail,
+            "reminder_id": source.get("reminderId") or detail.get("reminderId"),
+            "schedule_id": source.get("scheduleId") or detail.get("scheduleId"),
+            "seq": source.get("seq", entry.get("serverSeq")),
+            "version": source.get("version", entry.get("serverVersion")),
+            "event_id": source.get("eventId") or entry.get("eventId"),
+            "raw_event": source.get("rawEvent") or detail.get("rawEvent"),
+        }
+        if not isinstance(fields["type"], str) or not fields["type"]:
+            return None
+        if parse_utc(fields["ts"]) is None:
+            return None
+        return fields
+
     def _apply_push_conflict(
         self,
         box_id: str,
@@ -1027,7 +1196,7 @@ class MedicineSyncEngine:
             else:
                 winner = "remote"
         winner_label = "local" if winner == "local" else "remote"
-        self.store.record_conflict(
+        conflict_logged = self.store.record_conflict(
             box_id=box_id,
             device_id=row.get("device_id"),
             entity="event",
@@ -1044,28 +1213,71 @@ class MedicineSyncEngine:
             tie_break=tie_break,
             now=now_dt,
         )
-        self.stats["conflicts"] += 1
+        if conflict_logged:
+            self.stats["conflicts"] += 1
         result.conflict += 1
         if winner == "local":
-            # 本地胜出：保持本地内容并留在 pending，待下轮以胜出内容重推
-            self.store.mark_event_error(
+            # 本地胜出：退避重推（递增 attempts、新 batchId），达上限转 error 防无限刷库
+            attempts = int(row.get("sync_attempts") or 0) + 1
+            if attempts >= MAX_CONFLICT_PUSH_RETRIES:
+                self.store.mark_event_error(
+                    box_id,
+                    row["msg_id"],
+                    "conflict_unresolved",
+                    sync_state="error",
+                    now=now_dt,
+                )
+                self._log_throttled(
+                    "conflict_unresolved",
+                    logging.WARNING,
+                    "推送冲突本地胜出重试达上限，事件已转 error 待人工处理（boxId=%s）",
+                    box_id,
+                )
+            else:
+                delay = compute_backoff_delay(
+                    attempts, self.config.backoff_max_sec, self._rng
+                )
+                self.store.mark_event_retry(
+                    box_id,
+                    row["msg_id"],
+                    "conflict_local_wins",
+                    next_retry_at=self._retry_at(now_dt, delay),
+                    now=now_dt,
+                )
+            return
+        # 远端胜出：响应带完整内容则应用到本地并 synced；仅元数据则标记待对账
+        server_fields = self._extract_server_event_fields(entry)
+        applied = False
+        if server_fields is not None:
+            applied = self.store.apply_remote_event_win(
                 box_id,
                 row["msg_id"],
-                "conflict_local_wins",
-                sync_state="pending",
+                fields=server_fields,
+                remote_id=remote_id,
+                remote_received_at=remote_received,
                 now=now_dt,
             )
-        else:
-            # 远端胜出：冲突响应仅含元数据，标记 synced（完整内容可在后续拉取对齐）
-            self.store.mark_event_synced(
+        if not applied:
+            self.store.mark_event_remote_reconcile(
                 box_id,
                 row["msg_id"],
                 remote_id=remote_id,
                 remote_received_at=remote_received,
                 now=now_dt,
             )
+            self._log_throttled(
+                "remote_reconcile",
+                logging.WARNING,
+                "推送冲突远端胜出但响应不含完整事件内容，已标记待对账（boxId=%s）",
+                box_id,
+            )
 
     # ---- 拉取 ----
+    @staticmethod
+    def _pull_stream(prefix: str, device_id: str) -> str:
+        """按 device_id 隔离拉取游标（多盒互不覆盖）。"""
+        return f"{prefix}:{device_id}"
+
     def _pull_for_box(
         self,
         box_id: str,
@@ -1073,7 +1285,8 @@ class MedicineSyncEngine:
         now_dt: datetime,
         result: SyncRoundResult,
     ) -> None:
-        state = self.store.get_sync_state("cloud", "events_pull")
+        stream = self._pull_stream("events_pull", device_id)
+        state = self.store.get_sync_state("cloud", stream)
         cursor = state["cursor"] if state else None
         pages = 0
         while pages < MAX_PULL_PAGES:
@@ -1111,7 +1324,7 @@ class MedicineSyncEngine:
             new_cursor = next_cursor if isinstance(next_cursor, str) else cursor
             self.store.update_sync_state(
                 "cloud",
-                "events_pull",
+                stream,
                 cursor=new_cursor,
                 last_pull_at=format_utc(now_dt),
                 last_sync_at=format_utc(now_dt),
@@ -1136,6 +1349,7 @@ class MedicineSyncEngine:
     ) -> EventInput:
         if not isinstance(remote, dict):
             raise CloudError("invalid_response", retryable=True)
+        detail = canonical_detail(remote.get("detail"))
         remote_id = remote.get("remoteId")
         if remote_id is None:
             remote_id = remote.get("id")
@@ -1154,31 +1368,65 @@ class MedicineSyncEngine:
             event_id = None
         ts_source = remote.get("tsSource")
         if ts_source not in ("synced", "unsynced"):
-            ts_source = "unsynced"
+            detail_ts_source = detail.get("tsSource")
+            ts_source = (
+                detail_ts_source
+                if detail_ts_source in ("synced", "unsynced")
+                else "unsynced"
+            )
         compartment = remote.get("compartment")
         if not isinstance(compartment, int) or isinstance(compartment, bool):
-            compartment = None
+            detail_slot = detail.get("slot")
+            compartment = (
+                detail_slot
+                if isinstance(detail_slot, int)
+                and not isinstance(detail_slot, bool)
+                else None
+            )
         seq = remote.get("seq")
         if not isinstance(seq, int) or isinstance(seq, bool):
-            seq = None
+            detail_seq = detail.get("seq")
+            seq = (
+                detail_seq
+                if isinstance(detail_seq, int)
+                and not isinstance(detail_seq, bool)
+                else None
+            )
         version = remote.get("version")
         if not isinstance(version, int) or isinstance(version, bool) or version < 1:
             version = 1
         event_type = remote.get("type")
         if not isinstance(event_type, str) or not event_type:
             event_type = "other"
+        # 13.11.5 云端响应可将 rawEvent/reminderId/scheduleId 放在 detail JSON 内：
+        # 顶层缺失时从 detail 回退提取，保证与本地入库 content_hash 一致。
         raw_event = remote.get("rawEvent")
-        if not isinstance(raw_event, str):
-            raw_event = event_type
+        if not isinstance(raw_event, str) or not raw_event:
+            detail_raw_event = detail.get("rawEvent")
+            raw_event = (
+                detail_raw_event
+                if isinstance(detail_raw_event, str) and detail_raw_event
+                else event_type
+            )
         medicine = remote.get("medicine")
         if not isinstance(medicine, str):
             medicine = None
         reminder_id = remote.get("reminderId")
-        if not isinstance(reminder_id, str):
-            reminder_id = None
+        if not isinstance(reminder_id, str) or not reminder_id:
+            detail_reminder_id = detail.get("reminderId")
+            reminder_id = (
+                detail_reminder_id
+                if isinstance(detail_reminder_id, str) and detail_reminder_id
+                else None
+            )
         schedule_id = remote.get("scheduleId")
-        if not isinstance(schedule_id, str):
-            schedule_id = None
+        if not isinstance(schedule_id, str) or not schedule_id:
+            detail_schedule_id = detail.get("scheduleId")
+            schedule_id = (
+                detail_schedule_id
+                if isinstance(detail_schedule_id, str) and detail_schedule_id
+                else None
+            )
         received_at = remote.get("receivedAt")
         if not isinstance(received_at, str):
             received_at = remote.get("updatedAt")
@@ -1196,7 +1444,7 @@ class MedicineSyncEngine:
             ts_source=ts_source,
             compartment=compartment,
             medicine=medicine,
-            detail=canonical_detail(remote.get("detail")),
+            detail=detail,
             reminder_id=reminder_id,
             schedule_id=schedule_id,
             seq=seq,
@@ -1210,6 +1458,164 @@ class MedicineSyncEngine:
         )
 
     # ---- 计划只读镜像（云 → 本地，保留人工确认闸门） ----
+    @staticmethod
+    def _plan_draft_id(item: dict) -> int | None:
+        raw = item.get("draft_id", item.get("id"))
+        if isinstance(raw, int) and not isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str) and raw.strip().isdigit():
+            return int(raw.strip())
+        return None
+
+    @staticmethod
+    def _later_ts(first: str | None, second: str | None) -> str | None:
+        first_dt = parse_utc(first) if isinstance(first, str) else None
+        second_dt = parse_utc(second) if isinstance(second, str) else None
+        if first_dt is None:
+            return second if second_dt is not None else None
+        if second_dt is None:
+            return first
+        return first if first_dt >= second_dt else second
+
+    @staticmethod
+    def _schedule_belongs_to_draft(
+        schedule_id: Any, draft_id: int | None, current_ids: set[str]
+    ) -> bool:
+        if not isinstance(schedule_id, str):
+            return False
+        if schedule_id in current_ids:
+            return True
+        if draft_id is None:
+            return False
+        prefix = f"s-{draft_id}"
+        return schedule_id == prefix or schedule_id.startswith(prefix + "-")
+
+    @staticmethod
+    def _draft_fields_from_schedules(
+        item: dict, schedules: list[dict]
+    ) -> tuple[str | None, str | None, str | None, list[str]]:
+        times = [
+            entry["time"]
+            for entry in schedules
+            if isinstance(entry.get("time"), str)
+        ]
+        first = schedules[0] if schedules else {}
+        drug_name = (
+            first.get("medName")
+            or item.get("name")
+            or item.get("drug_name")
+        )
+        dose = (
+            first.get("doseText")
+            or item.get("dose")
+            or item.get("dosage")
+        )
+        method = (
+            first.get("instructions")
+            or item.get("method")
+            or item.get("instructions")
+        )
+        return (
+            drug_name if isinstance(drug_name, str) else None,
+            dose if isinstance(dose, str) else None,
+            method if isinstance(method, str) else None,
+            times,
+        )
+
+    @staticmethod
+    def _parse_plan_times(item: dict) -> list[str]:
+        times = item.get("times")
+        if isinstance(times, str):
+            try:
+                times = json.loads(times)
+            except ValueError:
+                times = None
+        if not isinstance(times, list):
+            return []
+        return [value for value in times if isinstance(value, str)]
+
+    def _persist_plan_snapshot(
+        self,
+        box_id: str,
+        device_id: str,
+        *,
+        item: dict,
+        schedules: list[dict],
+        updated_ts: str,
+        plan_version: int,
+        timezone: str,
+        now_dt: datetime,
+        force: bool = False,
+    ) -> None:
+        existing = self.store.get_plan(box_id)
+        existing_payload: dict = {}
+        if existing is not None:
+            try:
+                loaded = json.loads(existing["payload_json"])
+                if isinstance(loaded, dict):
+                    existing_payload = loaded
+            except (TypeError, ValueError):
+                existing_payload = {}
+        existing_schedules = existing_payload.get("schedules")
+        if not isinstance(existing_schedules, list):
+            existing_schedules = []
+        draft_id = self._plan_draft_id(item)
+        current_ids = {
+            entry["scheduleId"]
+            for entry in schedules
+            if isinstance(entry.get("scheduleId"), str)
+        }
+        kept = [
+            entry
+            for entry in existing_schedules
+            if isinstance(entry, dict)
+            and not self._schedule_belongs_to_draft(
+                entry.get("scheduleId"), draft_id, current_ids
+            )
+        ]
+        merged = kept + schedules
+        existing_payload_timezone = existing_payload.get("timezone")
+        if (
+            not isinstance(existing_payload_timezone, str)
+            or not existing_payload_timezone
+        ):
+            existing_payload_timezone = timezone
+        agg_timezone = existing_payload_timezone if kept else timezone
+        agg_updated_ts = self._later_ts(
+            existing["updated_ts"] if existing is not None else None,
+            updated_ts,
+        ) or updated_ts
+        agg_plan_version = max(
+            plan_version,
+            int(existing["plan_version"]) if existing is not None else 0,
+        )
+        payload = {"timezone": agg_timezone, "schedules": merged}
+        remote_id = item.get("draft_id")
+        if remote_id is None:
+            remote_id = item.get("id")
+        base_version = item.get("baseVersion")
+        self.store.upsert_plan(
+            box_id,
+            plan_version=agg_plan_version,
+            payload=payload,
+            updated_ts=agg_updated_ts,
+            timezone=agg_timezone,
+            source="cloud_confirmed",
+            base_version=base_version
+            if isinstance(base_version, int) and not isinstance(base_version, bool)
+            else None,
+            confirmed_by=item.get("confirmed_by")
+            if isinstance(item.get("confirmed_by"), str)
+            else (existing["confirmed_by"] if existing is not None else None),
+            confirmed_at=item.get("confirmed_at")
+            if isinstance(item.get("confirmed_at"), str)
+            else (existing["confirmed_at"] if existing is not None else None),
+            device_id=device_id,
+            remote_id=str(remote_id) if remote_id is not None else None,
+            cloud_mirror=True,
+            now=now_dt,
+        )
+
     def _pull_plans_for_box(
         self,
         box_id: str,
@@ -1217,7 +1623,8 @@ class MedicineSyncEngine:
         now_dt: datetime,
         result: SyncRoundResult,
     ) -> None:
-        state = self.store.get_sync_state("cloud", "plans_pull")
+        stream = self._pull_stream("plans_pull", device_id)
+        state = self.store.get_sync_state("cloud", stream)
         cursor = state["cursor"] if state else None
         pages = 0
         while pages < MAX_PULL_PAGES:
@@ -1246,11 +1653,7 @@ class MedicineSyncEngine:
                 if not isinstance(item, dict):
                     continue
                 status = item.get("status", "confirmed")
-                if status != "confirmed":
-                    # 保留人工确认闸门：pending 草稿不生效、不进入 plans
-                    continue
-                schedules = self._normalize_plan_item(item)
-                if schedules is None:
+                if status not in ("pending", "confirmed"):
                     continue
                 updated_ts = item.get("updatedAt") or item.get("updated_at")
                 if not isinstance(updated_ts, str) or parse_utc(updated_ts) is None:
@@ -1273,27 +1676,119 @@ class MedicineSyncEngine:
                 timezone = item.get("timezone")
                 if not isinstance(timezone, str) or not timezone:
                     timezone = "Asia/Shanghai"
-                remote_id = item.get("draft_id")
-                if remote_id is None:
-                    remote_id = item.get("id")
-                payload = {"timezone": timezone, "schedules": schedules}
-                self.store.upsert_plan(
+                draft_id = self._plan_draft_id(item)
+                schedules = self._normalize_plan_item(item)
+
+                # 先把草稿写入 drafts 表（pending 保留人工确认闸门；不写 raw_ocr）
+                if draft_id is not None:
+                    if schedules is not None:
+                        (
+                            drug_name,
+                            dose,
+                            method,
+                            times,
+                        ) = self._draft_fields_from_schedules(item, schedules)
+                    else:
+                        drug_name = (
+                            item.get("name") or item.get("drug_name")
+                        )
+                        dose = item.get("dose") or item.get("dosage")
+                        method = item.get("method") or item.get("instructions")
+                        times = self._parse_plan_times(item)
+                    self.store.upsert_draft(
+                        box_id,
+                        device_id=device_id,
+                        cloud_draft_id=draft_id,
+                        drug_name=drug_name
+                        if isinstance(drug_name, str)
+                        else None,
+                        method=method if isinstance(method, str) else None,
+                        times=times,
+                        dose=dose if isinstance(dose, str) else None,
+                        status=status,
+                        confirmed_by=item.get("confirmed_by")
+                        if isinstance(item.get("confirmed_by"), str)
+                        else None,
+                        created_at=item.get("created_at")
+                        if isinstance(item.get("created_at"), str)
+                        else (
+                            item.get("createdAt")
+                            if isinstance(item.get("createdAt"), str)
+                            else None
+                        ),
+                        confirmed_at=item.get("confirmed_at")
+                        if isinstance(item.get("confirmed_at"), str)
+                        else (
+                            item.get("confirmedAt")
+                            if isinstance(item.get("confirmedAt"), str)
+                            else None
+                        ),
+                        kb_ref=item.get("kb_ref")
+                        if isinstance(item.get("kb_ref"), str)
+                        else None,
+                        updated_ts=updated_ts,
+                        sync_state="synced",
+                        remote_received_at=format_utc(now_dt),
+                        now=now_dt,
+                    )
+
+                if status != "confirmed":
+                    # 保留人工确认闸门：pending 草稿不进入 plans 快照
+                    # 若之前已生效的同一草稿变为 pending，则从快照移除其 schedules
+                    existing = self.store.get_plan(box_id)
+                    if existing is not None and draft_id is not None:
+                        try:
+                            loaded = json.loads(existing["payload_json"])
+                        except (TypeError, ValueError):
+                            loaded = {}
+                        old = (
+                            loaded.get("schedules")
+                            if isinstance(loaded, dict)
+                            else []
+                        )
+                        if isinstance(old, list):
+                            kept = [
+                                entry
+                                for entry in old
+                                if isinstance(entry, dict)
+                                and not self._schedule_belongs_to_draft(
+                                    entry.get("scheduleId"), draft_id, set()
+                                )
+                            ]
+                            if len(kept) != len(old):
+                                self.store.upsert_plan(
+                                    box_id,
+                                    plan_version=int(existing["plan_version"]),
+                                    payload={
+                                        "timezone": (
+                                            loaded.get("timezone")
+                                            if isinstance(loaded, dict)
+                                            and isinstance(
+                                                loaded.get("timezone"), str
+                                            )
+                                            else timezone
+                                        ),
+                                        "schedules": kept,
+                                    },
+                                    updated_ts=updated_ts,
+                                    timezone=timezone,
+                                    source="cloud_confirmed",
+                                    device_id=device_id,
+                                    cloud_mirror=True,
+                                    now=now_dt,
+                                )
+                    continue
+                if schedules is None:
+                    continue
+                self._persist_plan_snapshot(
                     box_id,
-                    plan_version=plan_version,
-                    payload=payload,
+                    device_id,
+                    item=item,
+                    schedules=schedules,
                     updated_ts=updated_ts,
+                    plan_version=plan_version,
                     timezone=timezone,
-                    source="cloud_confirmed",
-                    base_version=item.get("baseVersion")
-                    if isinstance(item.get("baseVersion"), int)
-                    else None,
-                    confirmed_by=item.get("confirmed_by"),
-                    confirmed_at=item.get("confirmed_at")
-                    if isinstance(item.get("confirmed_at"), str)
-                    else None,
-                    device_id=device_id,
-                    remote_id=str(remote_id) if remote_id is not None else None,
-                    now=now_dt,
+                    now_dt=now_dt,
                 )
                 result.pull_plans += 1
             next_cursor = response.get("nextCursor")
@@ -1305,7 +1800,7 @@ class MedicineSyncEngine:
             new_cursor = next_cursor if isinstance(next_cursor, str) else cursor
             self.store.update_sync_state(
                 "cloud",
-                "plans_pull",
+                stream,
                 cursor=new_cursor,
                 last_pull_at=format_utc(now_dt),
                 last_sync_at=format_utc(now_dt),

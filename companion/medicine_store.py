@@ -671,6 +671,49 @@ def harden_permissions(path: str, mode: int) -> None:
         logger.debug("收紧数据路径权限失败", exc_info=True)
 
 
+def _ensure_private_dir(dir_path: str | None) -> None:
+    """创建目录并收紧到 0700（避免默认 umask 的权限窗口）。"""
+    if not dir_path:
+        return
+    os.makedirs(dir_path, mode=0o700, exist_ok=True)
+    harden_permissions(dir_path, 0o700)
+
+
+def _precreate_private_file(path: str) -> None:
+    """以 0600 权限预建/截断文件，消除创建瞬间的宽权限窗口。"""
+    _ensure_private_dir(os.path.dirname(path))
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+    finally:
+        os.close(fd)
+    harden_permissions(path, 0o600)
+
+
+def _open_private_text_file(path: str):
+    """以 0600 创建并打开文本文件（写入前权限即已收紧）。"""
+    _ensure_private_dir(os.path.dirname(path))
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        if os.name != "nt" and hasattr(os, "fchmod"):
+            try:
+                os.fchmod(fd, 0o600)
+            except OSError:
+                pass
+    except Exception:
+        os.close(fd)
+        raise
+    try:
+        return os.fdopen(fd, "w", encoding="utf-8")
+    except Exception:
+        os.close(fd)
+        raise
+
+
 class MedicineStore:
     """线程安全 SQLite 封装（单连接 + RLock；写操作走 BEGIN IMMEDIATE）。"""
 
@@ -719,6 +762,12 @@ class MedicineStore:
                 conn.execute("PRAGMA synchronous=NORMAL")
                 self._conn = conn
                 self._migrate()
+                check = conn.execute("PRAGMA quick_check(1)").fetchone()
+                if check is None or str(check[0]).lower() != "ok":
+                    logger.error(
+                        "本地数据库完整性检查失败，已降级并拒绝打开"
+                    )
+                    raise MedicineStoreError("store_corrupt")
             except Exception:
                 try:
                     conn.close()
@@ -763,6 +812,17 @@ class MedicineStore:
     def closed(self) -> bool:
         with self._lock:
             return self._closed
+
+    def wal_checkpoint_truncate(self) -> bool:
+        """显式执行 WAL checkpoint(TRUNCATE)（定期维护/关机共用）。"""
+        with self._lock:
+            conn = self._require_conn()
+            try:
+                conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                return True
+            except sqlite3.Error:
+                logger.debug("SQLite wal_checkpoint(TRUNCATE) 失败", exc_info=True)
+                return False
 
     def _require_conn(self) -> sqlite3.Connection:
         if self._conn is None or self._closed:
@@ -837,11 +897,23 @@ class MedicineStore:
                 row = conn.execute(
                     "SELECT value FROM meta WHERE key='schema_version'"
                 ).fetchone()
-                if row is not None:
-                    try:
-                        meta_version = int(row[0])
-                    except (TypeError, ValueError):
-                        meta_version = 0
+                if row is None:
+                    logger.error(
+                        "本地数据库 meta.schema_version 缺失，拒绝打开并降级"
+                    )
+                    raise StoreVersionError("schema_version_missing")
+                raw_version = row[0]
+                text_version = (
+                    raw_version.strip()
+                    if isinstance(raw_version, str)
+                    else ""
+                )
+                if not text_version.isdigit():
+                    logger.error(
+                        "本地数据库 meta.schema_version 非法，拒绝打开并降级"
+                    )
+                    raise MedicineStoreError("schema_version_invalid")
+                meta_version = int(text_version)
             current = max(user_version, meta_version)
             if current > SCHEMA_VERSION:
                 logger.error(
@@ -849,6 +921,10 @@ class MedicineStore:
                 )
                 raise StoreVersionError("schema_version_too_new")
             if current == SCHEMA_VERSION and meta_exists:
+                if user_version != SCHEMA_VERSION:
+                    conn.execute(
+                        f"PRAGMA user_version={int(SCHEMA_VERSION)}"
+                    )
                 return
             if current == 0:
                 self._create_schema(conn)
@@ -908,6 +984,7 @@ class MedicineStore:
                     os.unlink(dest_path)
                 except OSError:
                     pass
+            _precreate_private_file(dest_path)
             dest = sqlite3.connect(dest_path)
             try:
                 conn.backup(dest)
@@ -920,14 +997,12 @@ class MedicineStore:
 
     # ---- 备份/导出/清除/保留期 ----
     def backup(self, dest_path: str) -> str:
-        """SQLite 在线备份 API 生成一致性备份（0600）。"""
+        """SQLite 在线备份 API 生成一致性备份（0600，预建即 0600）。"""
         with self._lock:
             conn = self._require_conn()
             dest_abs = os.path.abspath(os.path.expanduser(dest_path))
             try:
-                parent = os.path.dirname(dest_abs)
-                if parent:
-                    os.makedirs(parent, exist_ok=True)
+                _precreate_private_file(dest_abs)
                 dest = sqlite3.connect(dest_abs)
                 try:
                     conn.backup(dest)
@@ -975,10 +1050,7 @@ class MedicineStore:
         )
         dest_abs = os.path.abspath(os.path.expanduser(dest_path))
         try:
-            parent = os.path.dirname(dest_abs)
-            if parent:
-                os.makedirs(parent, exist_ok=True)
-            with open(dest_abs, "w", encoding="utf-8") as handle:
+            with _open_private_text_file(dest_abs) as handle:
                 for row in rows:
                     handle.write(
                         json.dumps(
@@ -1097,7 +1169,11 @@ class MedicineStore:
     def resolve_device_id(
         self, box_id: str, reported_device_id: str | None = None
     ) -> str:
-        """解析 boxId→device_id；显式映射优先，未配置时告警兜底/按上报绑定。"""
+        """解析 boxId→device_id；显式映射优先，未配置时告警兜底/按上报绑定。
+
+        全部共享连接访问与可变集合读写均在 RLock 内完成（RLock 允许
+        ``_ensure_box_locked`` 在写事务中重入调用）。
+        """
         with self._lock:
             conn = self._require_conn()
             row = None
@@ -1107,58 +1183,57 @@ class MedicineStore:
                 ).fetchone()
             except sqlite3.Error as exc:
                 raise MedicineStoreError("store_read_failed") from exc
-        mapped = self._device_map.get(box_id)
-        if mapped is not None:
-            if reported_device_id and reported_device_id != mapped:
-                raise DeviceMismatchError("device_id_mismatch")
-            return mapped
-        if row is not None:
-            existing = row["device_id"]
-            if reported_device_id and reported_device_id != existing:
-                # 未配置显式映射时，允许以 hello/batch 上报的 deviceId
-                # 纠正此前按 boxId==deviceId 兜底写入的占位绑定
-                if (
-                    not self._device_map
-                    and existing == box_id
-                    and not self._device_bound_explicitly(box_id)
-                ):
-                    other = None
-                    try:
-                        conn = self._require_conn()
-                        other = conn.execute(
-                            "SELECT box_id FROM boxes WHERE device_id = ?",
-                            (reported_device_id,),
-                        ).fetchone()
-                    except sqlite3.Error as exc:
-                        raise MedicineStoreError("store_read_failed") from exc
-                    if other is not None and other["box_id"] != box_id:
-                        raise DeviceMismatchError("device_id_mismatch")
+            mapped = self._device_map.get(box_id)
+            if mapped is not None:
+                if reported_device_id and reported_device_id != mapped:
+                    raise DeviceMismatchError("device_id_mismatch")
+                return mapped
+            if row is not None:
+                existing = row["device_id"]
+                if reported_device_id and reported_device_id != existing:
+                    # 未配置显式映射时，允许以 hello/batch 上报的 deviceId
+                    # 纠正此前按 boxId==deviceId 兜底写入的占位绑定
+                    if (
+                        not self._device_map
+                        and existing == box_id
+                        and not self._device_bound_explicitly(box_id)
+                    ):
+                        other = None
+                        try:
+                            other = conn.execute(
+                                "SELECT box_id FROM boxes WHERE device_id = ?",
+                                (reported_device_id,),
+                            ).fetchone()
+                        except sqlite3.Error as exc:
+                            raise MedicineStoreError("store_read_failed") from exc
+                        if other is not None and other["box_id"] != box_id:
+                            raise DeviceMismatchError("device_id_mismatch")
+                        self._warned_fallback.add(box_id)
+                        logger.warning(
+                            "未配置 %s，已按药盒上报 deviceId 绑定 boxId",
+                            BOX_DEVICE_MAP_ENV,
+                        )
+                        return reported_device_id
+                    raise DeviceMismatchError("device_id_mismatch")
+                return existing
+            if self._device_map:
+                # 显式配置了映射表但缺少该 boxId：未配对，拒绝
+                raise UnknownBoxError("box_not_paired")
+            if reported_device_id:
+                if box_id not in self._warned_fallback:
                     self._warned_fallback.add(box_id)
                     logger.warning(
-                        "未配置 %s，已按药盒上报 deviceId 绑定 boxId",
+                        "未配置 %s，按上报 deviceId 绑定 boxId（建议显式配置映射）",
                         BOX_DEVICE_MAP_ENV,
                     )
-                    return reported_device_id
-                raise DeviceMismatchError("device_id_mismatch")
-            return existing
-        if self._device_map:
-            # 显式配置了映射表但缺少该 boxId：未配对，拒绝
-            raise UnknownBoxError("box_not_paired")
-        if reported_device_id:
+                return reported_device_id
             if box_id not in self._warned_fallback:
                 self._warned_fallback.add(box_id)
                 logger.warning(
-                    "未配置 %s，按上报 deviceId 绑定 boxId（建议显式配置映射）",
+                    "未配置 %s，按 boxId==deviceId 兜底（建议显式配置映射）",
                     BOX_DEVICE_MAP_ENV,
                 )
-            return reported_device_id
-        if box_id not in self._warned_fallback:
-            self._warned_fallback.add(box_id)
-            logger.warning(
-                "未配置 %s，按 boxId==deviceId 兜底（建议显式配置映射）",
-                BOX_DEVICE_MAP_ENV,
-            )
-        return box_id
+            return box_id
 
     def _device_bound_explicitly(self, box_id: str) -> bool:
         return box_id in self._device_map
@@ -1453,7 +1528,37 @@ class MedicineStore:
         tie_break: str | None,
         now: str,
         retention_until: str,
-    ) -> None:
+    ) -> bool:
+        """写入一条脱敏冲突记录；同键同双方哈希/胜出方重复时去重不再刷库。"""
+        local_hash = _row_get(local, "content_hash")
+        remote_hash = _row_get(remote, "content_hash")
+        existing = conn.execute(
+            """
+            SELECT 1 FROM conflicts
+            WHERE box_id = ? AND entity = ? AND business_key = ?
+              AND local_hash IS ? AND remote_hash IS ?
+              AND winner = ? AND tie_break IS ?
+            LIMIT 1
+            """,
+            (
+                box_id,
+                entity,
+                business_key,
+                local_hash,
+                remote_hash,
+                winner,
+                tie_break,
+            ),
+        ).fetchone()
+        if existing is not None:
+            logger.debug(
+                "重复内容冲突未重复入库（entity=%s, boxId=%s, businessKey=%s, winner=%s）",
+                entity,
+                box_id,
+                business_key,
+                winner,
+            )
+            return False
         conn.execute(
             """
             INSERT INTO conflicts(
@@ -1474,8 +1579,8 @@ class MedicineStore:
                 _row_get(remote, "version"),
                 _row_get(local, "seq"),
                 _row_get(remote, "seq"),
-                _row_get(local, "content_hash"),
-                _row_get(remote, "content_hash"),
+                local_hash,
+                remote_hash,
                 winner,
                 tie_break,
                 now,
@@ -1493,6 +1598,7 @@ class MedicineStore:
             _row_get(local, "ts"),
             _row_get(remote, "ts"),
         )
+        return True
 
     def _update_event_fields(
         self,
@@ -1568,7 +1674,7 @@ class MedicineStore:
                 event_row_id=existing["id"],
             )
         business_key = new_event_id or event.msg_id
-        self._record_conflict_locked(
+        conflict_logged = self._record_conflict_locked(
             conn,
             box_id=event.box_id,
             device_id=existing["device_id"],
@@ -1613,9 +1719,10 @@ class MedicineStore:
                 "remote_received_at": event.remote_received_at
                 if event.remote_received_at is not None
                 else existing["remote_received_at"],
+                # 新内容来自本地盒端时尚未上云：不得继承旧内容的 synced_at
                 "synced_at": synced_at
-                if synced_at is not None
-                else existing["synced_at"],
+                if event.source == "cloud_sync"
+                else None,
                 "sync_state": "synced"
                 if event.source == "cloud_sync"
                 else "pending",
@@ -1631,10 +1738,10 @@ class MedicineStore:
                 event_row_id=existing["id"],
                 winner="remote",
                 tie_break=tie_break,
-                conflict_logged=True,
+                conflict_logged=conflict_logged,
             )
 
-        # local 胜出：保留既有内容，补齐非空远端元数据
+        # local 胜出：保留既有内容，补齐非空远端元数据（不拷贝败出远程的 synced_at）
         fields = {"updated_at": now, "event_id": new_event_id}
         if existing["remote_id"] is None and event.remote_id is not None:
             fields["remote_id"] = event.remote_id
@@ -1643,8 +1750,6 @@ class MedicineStore:
             and event.remote_received_at is not None
         ):
             fields["remote_received_at"] = event.remote_received_at
-        if existing["synced_at"] is None and synced_at is not None:
-            fields["synced_at"] = synced_at
         final_synth = existing["msg_id_synth"]
         if existing["msg_id_synth"] == 1 and event.msg_id_synth == 0:
             final_synth = 0
@@ -1657,7 +1762,7 @@ class MedicineStore:
             event_row_id=existing["id"],
             winner="local",
             tie_break=tie_break,
-            conflict_logged=True,
+            conflict_logged=conflict_logged,
         )
 
     def _ingest_only_event_row(
@@ -1680,7 +1785,7 @@ class MedicineStore:
         new_event_id = existing["event_id"] or event.event_id
         business_key = new_event_id or event.msg_id
 
-        def base_remote_fields() -> dict[str, Any]:
+        def base_remote_fields(*, include_synced_at: bool = True) -> dict[str, Any]:
             fields: dict[str, Any] = {"updated_at": now}
             if new_event_id != existing["event_id"]:
                 fields["event_id"] = new_event_id
@@ -1691,7 +1796,11 @@ class MedicineStore:
                 and event.remote_received_at is not None
             ):
                 fields["remote_received_at"] = event.remote_received_at
-            if existing["synced_at"] is None and synced_at is not None:
+            if (
+                include_synced_at
+                and existing["synced_at"] is None
+                and synced_at is not None
+            ):
                 fields["synced_at"] = synced_at
             return fields
 
@@ -1738,7 +1847,7 @@ class MedicineStore:
                     identifier_completed=True,
                 )
             winner, tie_break = decide_lww(existing, incoming)
-            self._record_conflict_locked(
+            conflict_logged = self._record_conflict_locked(
                 conn,
                 box_id=event.box_id,
                 device_id=existing["device_id"],
@@ -1757,13 +1866,13 @@ class MedicineStore:
                 retention_until=retention_until,
             )
             if winner == "remote":
-                fields = base_remote_fields()
+                fields = base_remote_fields(include_synced_at=False)
                 fields.update(
                     content_fields_from_incoming(
                         msg_id=event.msg_id, msg_synth=0
                     )
                 )
-                # 保留既有远端元数据（非空优先）
+                # 保留既有远端元数据（非空优先）；synced_at 仅当新内容来自云端
                 fields["remote_id"] = (
                     existing["remote_id"]
                     if existing["remote_id"] is not None
@@ -1775,9 +1884,7 @@ class MedicineStore:
                     else event.remote_received_at
                 )
                 fields["synced_at"] = (
-                    existing["synced_at"]
-                    if existing["synced_at"] is not None
-                    else synced_at
+                    synced_at if event.source == "cloud_sync" else None
                 )
                 fields["sync_state"] = (
                     "synced" if event.source == "cloud_sync" else "pending"
@@ -1790,9 +1897,9 @@ class MedicineStore:
                     event_row_id=existing["id"],
                     winner="remote",
                     tie_break=tie_break,
-                    conflict_logged=True,
+                    conflict_logged=conflict_logged,
                 )
-            fields = base_remote_fields()
+            fields = base_remote_fields(include_synced_at=False)
             fields["msg_id"] = event.msg_id
             fields["msg_id_synth"] = 0
             self._update_event_fields(conn, existing["id"], fields)
@@ -1803,7 +1910,7 @@ class MedicineStore:
                 event_row_id=existing["id"],
                 winner="local",
                 tie_break=tie_break,
-                conflict_logged=True,
+                conflict_logged=conflict_logged,
             )
 
         # 组合 B：既有真实 + 新来合成（反向到达）
@@ -1823,7 +1930,7 @@ class MedicineStore:
                     event_row_id=existing["id"],
                 )
             winner, tie_break = decide_lww(existing, incoming)
-            self._record_conflict_locked(
+            conflict_logged = self._record_conflict_locked(
                 conn,
                 box_id=event.box_id,
                 device_id=existing["device_id"],
@@ -1841,16 +1948,19 @@ class MedicineStore:
                 now=now,
                 retention_until=retention_until,
             )
-            fields = base_remote_fields()
             if winner == "remote":
+                fields = base_remote_fields()
                 fields.update(
                     content_fields_from_incoming(
                         msg_id=existing["msg_id"], msg_synth=0
                     )
                 )
+                if synced_at is not None:
+                    fields["synced_at"] = synced_at
                 fields["sync_state"] = "synced"
                 self._update_event_fields(conn, existing["id"], fields)
             else:
+                fields = base_remote_fields(include_synced_at=False)
                 self._update_event_fields(conn, existing["id"], fields)
             return IngestOutcome(
                 status="conflict",
@@ -1859,7 +1969,7 @@ class MedicineStore:
                 event_row_id=existing["id"],
                 winner=winner,
                 tie_break=tie_break,
-                conflict_logged=True,
+                conflict_logged=conflict_logged,
             )
 
         # 组合 C/D：双方均真实或双方均合成（msg_id 不同）
@@ -1877,7 +1987,7 @@ class MedicineStore:
                 event_row_id=existing["id"],
             )
         winner, tie_break = decide_lww(existing, incoming)
-        self._record_conflict_locked(
+        conflict_logged = self._record_conflict_locked(
             conn,
             box_id=event.box_id,
             device_id=existing["device_id"],
@@ -1895,10 +2005,10 @@ class MedicineStore:
             now=now,
             retention_until=retention_until,
         )
-        fields = base_remote_fields()
         final_msg_id = existing["msg_id"]
         final_synth = existing["msg_id_synth"]
         if winner == "remote":
+            fields = base_remote_fields(include_synced_at=False)
             if exist_real and in_real:
                 # 真实+真实：胜出内容采用胜出记录的 msg_id（目标未被占用）
                 final_msg_id = event.msg_id
@@ -1909,11 +2019,15 @@ class MedicineStore:
                     msg_id=final_msg_id, msg_synth=final_synth
                 )
             )
+            fields["synced_at"] = (
+                synced_at if event.source == "cloud_sync" else None
+            )
             fields["sync_state"] = (
                 "synced" if event.source == "cloud_sync" else "pending"
             )
             self._update_event_fields(conn, existing["id"], fields)
         else:
+            fields = base_remote_fields(include_synced_at=False)
             if existing["source"] == "cloud_sync" or existing["synced_at"]:
                 fields["sync_state"] = "synced"
             self._update_event_fields(conn, existing["id"], fields)
@@ -1924,7 +2038,7 @@ class MedicineStore:
             event_row_id=existing["id"],
             winner=winner,
             tie_break=tie_break,
-            conflict_logged=True,
+            conflict_logged=conflict_logged,
         )
 
     def _merge_cross_rows(
@@ -1942,21 +2056,24 @@ class MedicineStore:
         synced_at: str | None,
         retention_until: str,
     ) -> IngestOutcome:
-        same_content = row_a["content_hash"] == row_b["content_hash"]
+        same_ab = row_a["content_hash"] == row_b["content_hash"]
         final_event_id = row_a["event_id"] or row_b["event_id"] or event.event_id
         business_key = final_event_id or row_a["msg_id"]
+        conflict_logged = False
+        base_row = row_a
         winner_label: str | None = None
         tie_break: str | None = None
-        win_row = row_a
-        if not same_content:
+
+        # 1) 先裁决既有行 A/B
+        if not same_ab:
             decided, tie_break = decide_lww(row_a, row_b)
             if decided == "remote":
-                win_row = row_b
+                base_row = row_b
                 winner_label = "remote"
             else:
-                win_row = row_a
+                base_row = row_a
                 winner_label = "local"
-            self._record_conflict_locked(
+            conflict_logged = self._record_conflict_locked(
                 conn,
                 box_id=event.box_id,
                 device_id=row_a["device_id"],
@@ -1968,7 +2085,47 @@ class MedicineStore:
                 tie_break=tie_break,
                 now=now,
                 retention_until=retention_until,
-            )
+            ) or conflict_logged
+
+        # 2) 再把本次新来事件与基准胜出记录比较（避免静默丢弃更新内容）
+        incoming_view = {
+            "ts": event.ts,
+            "version": incoming["version"],
+            "seq": event.seq,
+            "source": event.source,
+            "content_hash": content_hash,
+        }
+        incoming_wins = False
+        incoming_differs = content_hash != base_row["content_hash"]
+        incoming_matches_existing = content_hash in (
+            row_a["content_hash"],
+            row_b["content_hash"],
+        )
+        third_version = incoming_differs and not incoming_matches_existing
+        if incoming_differs:
+            decided_in, tie_in = decide_lww(base_row, incoming_view)
+            if third_version:
+                incoming_wins = decided_in == "remote"
+                incoming_winner = "remote" if incoming_wins else "local"
+                conflict_logged = self._record_conflict_locked(
+                    conn,
+                    box_id=event.box_id,
+                    device_id=row_a["device_id"],
+                    entity="event",
+                    business_key=business_key,
+                    local=base_row,
+                    remote=incoming_view,
+                    winner=incoming_winner,
+                    tie_break=tie_in,
+                    now=now,
+                    retention_until=retention_until,
+                ) or conflict_logged
+                winner_label = incoming_winner
+                tie_break = tie_in
+
+        had_conflict = (not same_ab) or third_version
+
+        # 3) 最终 msg_id / msg_id_synth（真实优先；同类型按胜出内容/同内容优先 B）
         a_real = row_a["msg_id_synth"] == 0
         b_real = row_b["msg_id_synth"] == 0
         if a_real and not b_real:
@@ -1977,77 +2134,113 @@ class MedicineStore:
         elif b_real and not a_real:
             final_msg_id = row_b["msg_id"]
             final_synth = 0
-        elif same_content:
+        elif incoming_wins:
+            final_msg_id = event.msg_id
+            final_synth = 0 if event.msg_id_synth == 0 else 1
+        elif content_hash == row_a["content_hash"] and content_hash == row_b["content_hash"]:
             final_msg_id = row_b["msg_id"]
             final_synth = row_b["msg_id_synth"]
         else:
-            final_msg_id = win_row["msg_id"]
-            final_synth = win_row["msg_id_synth"]
-        if same_content:
-            final_sync_state = (
-                "synced"
-                if (
+            final_msg_id = base_row["msg_id"]
+            final_synth = base_row["msg_id_synth"]
+
+        # 4) 最终内容与状态/时间字段（本地胜出不继承败出远程的 synced_at）
+        if incoming_wins:
+            final_content = {
+                "type": event.type,
+                "raw_channel": event.raw_channel,
+                "raw_event": event.raw_event,
+                "ts": event.ts,
+                "ts_source": event.ts_source,
+                "compartment": event.compartment,
+                "medicine": event.medicine,
+                "detail_json": detail_json,
+                "reminder_id": event.reminder_id,
+                "schedule_id": event.schedule_id,
+                "seq": event.seq,
+                "source": event.source,
+                "content_hash": content_hash,
+                "version": incoming["version"],
+            }
+            if event.source == "cloud_sync":
+                final_sync_state = "synced"
+                final_synced_at = synced_at or event.synced_at
+            else:
+                final_sync_state = "pending"
+                final_synced_at = None
+        else:
+            final_content = {
+                "type": base_row["type"],
+                "raw_channel": base_row["raw_channel"],
+                "raw_event": base_row["raw_event"],
+                "ts": base_row["ts"],
+                "ts_source": base_row["ts_source"],
+                "compartment": base_row["compartment"],
+                "medicine": base_row["medicine"],
+                "detail_json": base_row["detail_json"],
+                "reminder_id": base_row["reminder_id"],
+                "schedule_id": base_row["schedule_id"],
+                "seq": base_row["seq"],
+                "source": base_row["source"],
+                "content_hash": base_row["content_hash"],
+                "version": base_row["version"],
+            }
+            if same_ab:
+                synced_any = bool(
                     row_a["source"] == "cloud_sync"
                     or row_b["source"] == "cloud_sync"
                     or row_a["synced_at"]
                     or row_b["synced_at"]
                 )
-                else "pending"
-            )
-        else:
-            if win_row["source"] == "cloud_sync" or win_row["synced_at"]:
-                final_sync_state = "synced"
+                final_sync_state = "synced" if synced_any else "pending"
+                final_synced_at = (
+                    row_a["synced_at"] or row_b["synced_at"] or synced_at
+                ) if synced_any else None
             else:
-                final_sync_state = "pending"
-        merged_remote_id = row_a["remote_id"] or row_b["remote_id"] or event.remote_id
+                synced_base = bool(
+                    base_row["source"] == "cloud_sync"
+                    or base_row["synced_at"]
+                )
+                final_sync_state = "synced" if synced_base else "pending"
+                final_synced_at = (
+                    base_row["synced_at"]
+                    if synced_base
+                    else None
+                )
+
+        merged_remote_id = (
+            row_a["remote_id"] or row_b["remote_id"] or event.remote_id
+        )
         merged_remote_received = (
             row_a["remote_received_at"]
             or row_b["remote_received_at"]
             or event.remote_received_at
         )
-        merged_synced_at = row_a["synced_at"] or row_b["synced_at"] or synced_at
-        merged_source = row_a["source"] if same_content else win_row["source"]
 
+        fields = {
+            "msg_id": final_msg_id,
+            "msg_id_synth": final_synth,
+            "event_id": final_event_id,
+            **final_content,
+            "remote_id": merged_remote_id,
+            "remote_received_at": merged_remote_received,
+            "synced_at": final_synced_at,
+            "sync_state": final_sync_state,
+            "last_error": None,
+            "next_retry_at": None,
+            "updated_at": now,
+        }
         # 先 DELETE 被合并行（释放唯一键占用），再 UPDATE 保留行
         conn.execute("DELETE FROM events WHERE id = ?", (row_b["id"],))
-        self._update_event_fields(
-            conn,
-            row_a["id"],
-            {
-                "msg_id": final_msg_id,
-                "msg_id_synth": final_synth,
-                "event_id": final_event_id,
-                "type": win_row["type"],
-                "raw_channel": win_row["raw_channel"],
-                "raw_event": win_row["raw_event"],
-                "ts": win_row["ts"],
-                "ts_source": win_row["ts_source"],
-                "compartment": win_row["compartment"],
-                "medicine": win_row["medicine"],
-                "detail_json": win_row["detail_json"],
-                "reminder_id": win_row["reminder_id"],
-                "schedule_id": win_row["schedule_id"],
-                "seq": win_row["seq"],
-                "source": merged_source,
-                "content_hash": win_row["content_hash"],
-                "version": win_row["version"],
-                "remote_id": merged_remote_id,
-                "remote_received_at": merged_remote_received,
-                "synced_at": merged_synced_at,
-                "sync_state": final_sync_state,
-                "last_error": None,
-                "next_retry_at": None,
-                "updated_at": now,
-            },
-        )
+        self._update_event_fields(conn, row_a["id"], fields)
         return IngestOutcome(
-            status="conflict" if not same_content else "accepted",
+            status="conflict" if had_conflict else "accepted",
             msg_id=final_msg_id,
             msg_id_synth=final_synth,
             event_row_id=row_a["id"],
             winner=winner_label,
             tie_break=tie_break,
-            conflict_logged=not same_content,
+            conflict_logged=conflict_logged,
             merged=True,
         )
 
@@ -2249,6 +2442,141 @@ class MedicineStore:
                 (sync_state, error_code[:64], now_str, box_id, msg_id),
             )
 
+    def mark_event_remote_reconcile(
+        self,
+        box_id: str,
+        msg_id: str,
+        *,
+        remote_id: str | None,
+        remote_received_at: str | None,
+        error_code: str = "remote_wins_needs_reconcile",
+        now: datetime | None = None,
+    ) -> None:
+        """推送冲突远端胜出但响应不含完整内容：标记待对账（不静默标 synced）。"""
+        now_str = format_utc(now or self._now())
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                UPDATE events SET sync_state = 'conflict', last_error = ?,
+                  remote_id = COALESCE(?, remote_id),
+                  remote_received_at = COALESCE(?, remote_received_at),
+                  next_retry_at = NULL, updated_at = ?
+                WHERE box_id = ? AND msg_id = ?
+                """,
+                (
+                    error_code[:64],
+                    remote_id,
+                    remote_received_at,
+                    now_str,
+                    box_id,
+                    msg_id,
+                ),
+            )
+
+    def apply_remote_event_win(
+        self,
+        box_id: str,
+        msg_id: str,
+        *,
+        fields: dict,
+        remote_id: str | None = None,
+        remote_received_at: str | None = None,
+        now: datetime | None = None,
+    ) -> bool:
+        """推送冲突远端胜出且响应携带完整事件内容：更新本地内容并标 synced。"""
+        now_str = format_utc(now or self._now())
+        with self._write_tx() as conn:
+            existing = conn.execute(
+                "SELECT * FROM events WHERE box_id = ? AND msg_id = ?",
+                (box_id, msg_id),
+            ).fetchone()
+            if existing is None:
+                return False
+            detail = canonical_detail(
+                fields.get("detail", existing["detail_json"])
+            )
+            detail_json = canonical_json(detail)
+            event_type = fields.get("type") or existing["type"]
+            event_ts = fields.get("ts") or existing["ts"]
+            ts_source = fields.get("ts_source")
+            if ts_source not in ("synced", "unsynced"):
+                ts_source = existing["ts_source"]
+            compartment = fields.get("compartment", existing["compartment"])
+            if not isinstance(compartment, int) or isinstance(
+                compartment, bool
+            ):
+                compartment = None
+            medicine = fields.get("medicine", existing["medicine"])
+            if medicine is not None and not isinstance(medicine, str):
+                medicine = None
+            reminder_id = fields.get("reminder_id", existing["reminder_id"])
+            if reminder_id is not None and not isinstance(reminder_id, str):
+                reminder_id = None
+            schedule_id = fields.get("schedule_id", existing["schedule_id"])
+            if schedule_id is not None and not isinstance(schedule_id, str):
+                schedule_id = None
+            seq = fields.get("seq", existing["seq"])
+            if not isinstance(seq, int) or isinstance(seq, bool):
+                seq = None
+            event_id = fields.get("event_id")
+            if not isinstance(event_id, str) or not event_id:
+                event_id = existing["event_id"]
+            version = fields.get("version")
+            if (
+                not isinstance(version, int)
+                or isinstance(version, bool)
+                or version < 1
+            ):
+                version = existing["version"]
+            raw_event = fields.get("raw_event", existing["raw_event"])
+            if raw_event is not None and not isinstance(raw_event, str):
+                raw_event = existing["raw_event"]
+            content_hash = compute_event_content_hash(
+                event_id=event_id,
+                type=event_type,
+                ts=event_ts,
+                ts_source=ts_source,
+                compartment=compartment,
+                medicine=medicine,
+                detail=detail,
+                reminder_id=reminder_id,
+                schedule_id=schedule_id,
+                seq=seq,
+            )
+            self._update_event_fields(
+                conn,
+                existing["id"],
+                {
+                    "event_id": event_id,
+                    "type": event_type,
+                    "raw_event": raw_event,
+                    "raw_channel": "cloud",
+                    "ts": event_ts,
+                    "ts_source": ts_source,
+                    "compartment": compartment,
+                    "medicine": medicine,
+                    "detail_json": detail_json,
+                    "reminder_id": reminder_id,
+                    "schedule_id": schedule_id,
+                    "seq": seq,
+                    "source": "cloud_sync",
+                    "content_hash": content_hash,
+                    "version": version,
+                    "remote_id": remote_id
+                    if remote_id is not None
+                    else existing["remote_id"],
+                    "remote_received_at": remote_received_at
+                    if remote_received_at is not None
+                    else existing["remote_received_at"],
+                    "synced_at": now_str,
+                    "sync_state": "synced",
+                    "last_error": None,
+                    "next_retry_at": None,
+                    "updated_at": now_str,
+                },
+            )
+            return True
+
     def reset_error_events(self, *, box_id: str | None = None) -> int:
         with self._write_tx() as conn:
             if box_id is None:
@@ -2285,7 +2613,7 @@ class MedicineStore:
         winner: str,
         tie_break: str | None = None,
         now: datetime | None = None,
-    ) -> None:
+    ) -> bool:
         if entity not in ("event", "plan", "draft"):
             raise MedicineStoreError("invalid_conflict_entity")
         if winner not in CONFLICT_WINNERS:
@@ -2296,7 +2624,7 @@ class MedicineStore:
             moment + timedelta(days=self.config.conflict_retention_days)
         )
         with self._write_tx() as conn:
-            self._record_conflict_locked(
+            return self._record_conflict_locked(
                 conn,
                 box_id=box_id,
                 device_id=device_id,
@@ -2408,6 +2736,9 @@ class MedicineStore:
         pending_count: int | None = None,
         now: datetime | None = None,
     ) -> None:
+        if acked_seq <= 0:
+            # ackedSeq=0 表示无推进：不写 last_acked_seq、不写/清 last_error
+            return
         now_str = format_utc(now or self._now())
         self.update_sync_state(
             f"box:{box_id}",
@@ -2662,6 +2993,7 @@ class MedicineStore:
         sync_state: str = "synced",
         remote_id: str | None = None,
         device_id: str | None = None,
+        cloud_mirror: bool = False,
         now: datetime | None = None,
     ) -> IngestOutcome:
         if source not in ("cloud_confirmed", "local_box", "local_companion"):
@@ -2764,20 +3096,17 @@ class MedicineStore:
             }
             winner, tie_break = decide_lww(local_view, incoming)
             winner_label = "local" if winner == "local" else "remote"
-            self._record_conflict_locked(
-                conn,
-                box_id=box_id,
-                device_id=resolved_device,
-                entity="plan",
-                business_key=str(plan_version),
-                local=local_view,
-                remote=incoming,
-                winner=winner_label,
-                tie_break=tie_break,
-                now=now_str,
-                retention_until=retention_until,
+            both_cloud_synced = (
+                existing["source"] == "cloud_confirmed"
+                and existing["sync_state"] == "synced"
+                and source == "cloud_confirmed"
             )
-            if winner == "remote":
+            incoming_newer = (
+                parse_ts_ms(updated_ts) > parse_ts_ms(existing["updated_ts"])
+                or plan_version > existing["plan_version"]
+            )
+
+            def apply_plan_update() -> None:
                 conn.execute(
                     """
                     UPDATE plans SET plan_version = ?, base_version = ?,
@@ -2807,11 +3136,34 @@ class MedicineStore:
                         box_id,
                     ),
                 )
+
+            # 正常云端单向更新/版本升级：不记为冲突
+            if (cloud_mirror and both_cloud_synced) or (
+                both_cloud_synced and incoming_newer and winner == "remote"
+            ):
+                apply_plan_update()
+                return IngestOutcome(status="accepted", winner="remote")
+
+            conflict_logged = self._record_conflict_locked(
+                conn,
+                box_id=box_id,
+                device_id=resolved_device,
+                entity="plan",
+                business_key=str(plan_version),
+                local=local_view,
+                remote=incoming,
+                winner=winner_label,
+                tie_break=tie_break,
+                now=now_str,
+                retention_until=retention_until,
+            )
+            if winner == "remote":
+                apply_plan_update()
                 return IngestOutcome(
                     status="conflict",
                     winner="remote",
                     tie_break=tie_break,
-                    conflict_logged=True,
+                    conflict_logged=conflict_logged,
                 )
             conn.execute(
                 "UPDATE plans SET updated_at = ? WHERE box_id = ?",
@@ -2821,7 +3173,7 @@ class MedicineStore:
                 status="conflict",
                 winner="local",
                 tie_break=tie_break,
-                conflict_logged=True,
+                conflict_logged=conflict_logged,
             )
 
     def get_plan(self, box_id: str) -> dict | None:
@@ -2962,20 +3314,12 @@ class MedicineStore:
             }
             winner, tie_break = decide_lww(local_view, incoming)
             winner_label = "local" if winner == "local" else "remote"
-            self._record_conflict_locked(
-                conn,
-                box_id=box_id,
-                device_id=existing["device_id"],
-                entity="draft",
-                business_key=str(cloud_draft_id),
-                local=local_view,
-                remote=incoming,
-                winner=winner_label,
-                tie_break=tie_break,
-                now=now_str,
-                retention_until=retention_until,
+            incoming_newer = parse_ts_ms(updated_ts) > parse_ts_ms(
+                existing["updated_ts"]
             )
-            if winner == "remote":
+            existing_synced = existing["sync_state"] == "synced"
+
+            def apply_draft_update() -> None:
                 conn.execute(
                     """
                     UPDATE drafts SET drug_name = ?, raw_ocr = ?, orders = ?,
@@ -3011,12 +3355,36 @@ class MedicineStore:
                         existing["id"],
                     ),
                 )
+
+            # 正常云端单向更新（如 pending -> confirmed、同源更新时间戳更新）：不记冲突
+            if existing_synced and incoming_newer and winner == "remote":
+                apply_draft_update()
+                return IngestOutcome(
+                    status="accepted",
+                    event_row_id=existing["id"],
+                    winner="remote",
+                )
+            conflict_logged = self._record_conflict_locked(
+                conn,
+                box_id=box_id,
+                device_id=existing["device_id"],
+                entity="draft",
+                business_key=str(cloud_draft_id),
+                local=local_view,
+                remote=incoming,
+                winner=winner_label,
+                tie_break=tie_break,
+                now=now_str,
+                retention_until=retention_until,
+            )
+            if winner == "remote":
+                apply_draft_update()
                 return IngestOutcome(
                     status="conflict",
                     event_row_id=existing["id"],
                     winner="remote",
                     tie_break=tie_break,
-                    conflict_logged=True,
+                    conflict_logged=conflict_logged,
                 )
             conn.execute(
                 "UPDATE drafts SET local_updated_at = ? WHERE id = ?",
@@ -3027,7 +3395,7 @@ class MedicineStore:
                 event_row_id=existing["id"],
                 winner="local",
                 tie_break=tie_break,
-                conflict_logged=True,
+                conflict_logged=conflict_logged,
             )
 
     def list_drafts(

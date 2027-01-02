@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -52,6 +53,9 @@ class FakeClock:
 
     def __call__(self) -> float:
         return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
 
 
 class FakeMessage:
@@ -1338,6 +1342,499 @@ def test_catchup_max_items_env_invalid_fallback(caplog):
     assert cfg2.catchup_max_items == 10
     # 未配置/非法值回落默认 5；非 1 的直接构造
     assert make_config().catchup_max_items == 5
+
+
+# ---------------------------------------------------------------------------
+# 9. 审核回归：跨路径/重启去重、refill/missed、ack 4096、L1/L3/L4/L5
+# ---------------------------------------------------------------------------
+def test_catchup_then_realtime_same_reminder_no_replay(tmp_path, services):
+    wall = FakeWallClock()
+    store = make_store(tmp_path, wall_clock=wall)
+    try:
+        service, controller, client, wall = make_service(
+            services, store, wall=wall
+        )
+        item = reminder_item(1, reminder_id="box01-rt-1")
+        client.deliver(
+            "xiaoyao/medicine/box01/sync/batch",
+            batch_payload([item], batch_id="box01-batch-h3"),
+        )
+        assert controller.poll_command() is None
+        ack = client.payloads("sync/ack")[0]
+        assert ack["acceptedCount"] == 1
+        assert ack["ackedSeq"] == 1
+
+        # 同一 msgId 实时重投：不得再次播报
+        client.deliver(
+            "xiaoyao/medicine/box01/reminder/triggered",
+            item["payload"],
+        )
+        assert controller.poll_command() is None
+        results = client.payloads("reminder/result")
+        assert [r["result"] for r in results] == ["duplicate"]
+
+        # 同一 reminderId、不同 msgId 实时到达：仍按 reminderId 幂等不播报
+        second = json.loads(json.dumps(item["payload"]))
+        second["msgId"] = "b01-rem-rt-2"
+        client.deliver(
+            "xiaoyao/medicine/box01/reminder/triggered", second
+        )
+        assert controller.poll_command() is None
+        results = client.payloads("reminder/result")
+        assert [r["result"] for r in results] == ["duplicate", "duplicate"]
+        assert store.count_events() == 1
+        rem = store.get_reminder("box01-rt-1")
+        assert rem["result"] is None
+        assert rem["reason"] == "history_catchup"
+    finally:
+        store.close()
+
+
+def test_restart_redelivery_no_replay_for_played_and_history_reminder(
+    tmp_path, services
+):
+    db_path = tmp_path / "medicine.db"
+    wall = FakeWallClock()
+    store_cfg = StoreConfig(
+        enabled=True,
+        db_path=str(db_path),
+        box_device_map=(("box01", "medbox"),),
+    )
+    live_payload = {
+        "schemaVersion": 1,
+        "msgId": "b01-live-restart",
+        "type": "reminder.triggered",
+        "boxId": "box01",
+        "ts": "2027-01-02T08:00:02Z",
+        "reminderId": "box01-live-restart",
+        "scheduleId": "s1",
+        "slot": 1,
+        "medName": "阿司匹林",
+        "doseText": "1片",
+        "scheduledTs": "2027-01-02T08:00:00Z",
+        "lateSec": 2,
+    }
+    store1 = MedicineStore(store_cfg, wall_clock=wall)
+    service1, controller1, client1, _ = make_service(
+        services, store1, wall=wall
+    )
+    client1.deliver(
+        "xiaoyao/medicine/box01/reminder/triggered", live_payload
+    )
+    item = controller1.poll_command()
+    assert item is not None
+    speaker = RecordingSpeaker()
+    main._play_remote_announcement(item, speaker, controller1)
+    assert store1.get_reminder("box01-live-restart")["result"] == "played"
+
+    hist_item = reminder_item(2, reminder_id="box01-hist-restart")
+    client1.deliver(
+        "xiaoyao/medicine/box01/sync/batch",
+        batch_payload([hist_item], batch_id="box01-batch-hist"),
+    )
+    assert controller1.poll_command() is None
+    service1.stop()
+    assert store1.closed is True
+
+    # 重启：内存去重清空，依赖本地存储幂等避免重播
+    store2 = MedicineStore(store_cfg, wall_clock=wall)
+    try:
+        service2, controller2, client2, _ = make_service(
+            services, store2, wall=wall
+        )
+        # 重投已播报的实时提醒
+        client2.deliver(
+            "xiaoyao/medicine/box01/reminder/triggered", live_payload
+        )
+        assert controller2.poll_command() is None
+        results = client2.payloads("reminder/result")
+        assert [r["result"] for r in results] == ["duplicate"]
+        assert store2.get_reminder("box01-live-restart")["result"] == "played"
+
+        # 重投补传的历史提醒（以实时主题到达）
+        client2.deliver(
+            "xiaoyao/medicine/box01/reminder/triggered",
+            hist_item["payload"],
+        )
+        assert controller2.poll_command() is None
+        results = client2.payloads("reminder/result")
+        assert [r["result"] for r in results] == ["duplicate", "duplicate"]
+        assert store2.count_events() == 2
+        service2.stop()
+    finally:
+        if not store2.closed:
+            store2.close()
+
+
+def test_refill_and_missed_events_accepted_realtime_and_catchup(
+    tmp_path, services
+):
+    wall = FakeWallClock()
+    store = make_store(tmp_path, wall_clock=wall)
+    try:
+        service, controller, client, wall = make_service(
+            services, store, wall=wall
+        )
+        for event_name, msg_id, event_id in (
+            ("refill", "rt-refill", "evt-rt-refill"),
+            ("missed", "rt-missed", "evt-rt-missed"),
+        ):
+            payload = {
+                "schemaVersion": 1,
+                "msgId": msg_id,
+                "type": "event",
+                "boxId": "box01",
+                "ts": "2027-01-02T08:00:00Z",
+                "eventId": event_id,
+                "event": event_name,
+                "slot": 1,
+                "detail": {"source": "sensor"},
+            }
+            client.deliver("xiaoyao/medicine/box01/event", payload)
+            row = store.get_event_by_msg("box01", msg_id)
+            assert row is not None
+            assert row["type"] == event_name
+        assert service.stats["unknown_events"] == 0
+
+        items = [
+            event_item(1, event="refill", event_id="evt-catch-refill"),
+            event_item(2, event="missed", event_id="evt-catch-missed"),
+        ]
+        client.deliver(
+            "xiaoyao/medicine/box01/sync/batch",
+            batch_payload(items, batch_id="box01-batch-m1"),
+        )
+        ack = client.payloads("sync/ack")[-1]
+        assert ack["acceptedCount"] == 2
+        assert ack["rejectedCount"] == 0
+        assert ack["ackedSeq"] == 2
+        assert store.count_events() == 4
+        assert store.get_event_by_msg("box01", "b01-evt-1")["type"] == "refill"
+        assert store.get_event_by_msg("box01", "b01-evt-2")["type"] == "missed"
+    finally:
+        store.close()
+
+
+def test_too_many_items_ack_truncated_under_4096_and_published(
+    tmp_path, services
+):
+    wall = FakeWallClock()
+    store = make_store(tmp_path, wall_clock=wall)
+    try:
+        service, controller, client, wall = make_service(
+            services, store, wall=wall
+        )
+        items = [
+            {"cacheSeq": seq, "channel": "", "payload": {}}
+            for seq in range(1, 71)
+        ]
+        batch = batch_payload(items, batch_id="box01-batch-many")
+        raw_batch = json.dumps(
+            batch, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        assert len(raw_batch) <= MAX_PAYLOAD_BYTES
+        client.deliver(
+            "xiaoyao/medicine/box01/sync/batch", raw_batch
+        )
+        raw_acks = [
+            item
+            for item in client.published_messages()
+            if item["topic"].endswith("/sync/ack")
+        ]
+        assert len(raw_acks) == 1
+        assert len(raw_acks[0]["payload"]) <= MAX_PAYLOAD_BYTES
+        ack = json.loads(raw_acks[0]["payload"].decode("utf-8"))
+        assert ack["ackedSeq"] == 0
+        assert ack["rejectedCount"] == 70
+        assert 0 < len(ack["results"]) < 70
+        assert all(
+            r["status"] == "rejected" and r["reason"] == "too_many_items"
+            for r in ack["results"]
+        )
+        assert store.count_events() == 0
+    finally:
+        store.close()
+
+
+def test_batch_cache_seq_zero_rejected_and_all_error_no_zero_watermark(
+    tmp_path, services, monkeypatch
+):
+    wall = FakeWallClock()
+    store = make_store(tmp_path, wall_clock=wall)
+    try:
+        service, controller, client, wall = make_service(
+            services, store, wall=wall
+        )
+        # cacheSeq=0 非法（L1：正整数）
+        bad_item = event_item(1)
+        bad_item["cacheSeq"] = 0
+        bad_batch = batch_payload([bad_item], batch_id="box01-batch-zero")
+        bad_batch["fromSeq"] = 1
+        bad_batch["toSeq"] = 1
+        client.deliver("xiaoyao/medicine/box01/sync/batch", bad_batch)
+        ack = client.payloads("sync/ack")[-1]
+        assert ack["ackedSeq"] == 0
+        assert ack["rejectedCount"] == 1
+        assert ack["results"][0]["reason"] == "invalid_cache_seq"
+        assert store.count_events() == 0
+
+        # 全项 error：ackedSeq=0 且不写入 last_acked_seq=0
+        original = store.ingest_event
+
+        def boom(_event):
+            raise ms.MedicineStoreError("store_write_failed")
+
+        store.ingest_event = boom
+        client.deliver(
+            "xiaoyao/medicine/box01/sync/batch",
+            batch_payload(
+                [event_item(5)],
+                batch_id="box01-batch-error",
+                fromSeq=5,
+                toSeq=5,
+            ),
+        )
+        ack_err = client.payloads("sync/ack")[-1]
+        assert ack_err["ackedSeq"] == 0
+        assert ack_err["errorCount"] == 1
+        assert ack_err["nextSeq"] == 5
+        assert store.get_sync_state("box:box01", "box_catchup") is None
+
+        # 恢复存储后从缺口 5 重传成功 -> 水位才推进到 5
+        store.ingest_event = original
+        client.deliver(
+            "xiaoyao/medicine/box01/sync/batch",
+            batch_payload(
+                [event_item(5)],
+                batch_id="box01-batch-error",
+                fromSeq=5,
+                toSeq=5,
+            ),
+        )
+        ack_ok = client.payloads("sync/ack")[-1]
+        assert ack_ok["ackedSeq"] == 5
+        assert ack_ok["acceptedCount"] == 1
+        assert (
+            store.get_sync_state("box:box01", "box_catchup")["last_acked_seq"]
+            == 5
+        )
+    finally:
+        store.close()
+
+
+def test_periodic_store_maintenance_cleanup_checkpoint_backlog(
+    tmp_path, services, monkeypatch, caplog
+):
+    caplog.set_level(logging.WARNING, logger="companion.medicine")
+    wall = FakeWallClock(datetime(2027, 4, 15, 0, 0, 0, tzinfo=timezone.utc))
+    clock = FakeClock()
+    store = make_store(tmp_path, wall_clock=wall)
+    try:
+        store.ingest_event(
+            ms.EventInput(
+                box_id="box01",
+                msg_id="old-synced",
+                event_id="e-old",
+                type="taken",
+                raw_channel="cloud",
+                raw_event="taken",
+                ts="2026-12-01T00:00:00Z",
+                ts_source="synced",
+                detail={},
+                source="cloud_sync",
+                device_id="medbox",
+            )
+        )
+        for index in range(2):
+            store.ingest_event(
+                ms.EventInput(
+                    box_id="box01",
+                    msg_id=f"new-{index}",
+                    event_id=f"e-new-{index}",
+                    type="taken",
+                    raw_channel="event",
+                    raw_event="pill_taken",
+                    ts="2027-04-14T00:00:00Z",
+                    ts_source="synced",
+                    detail={},
+                    source="box_mqtt",
+                    device_id="medbox",
+                )
+            )
+        cleanup_calls = []
+        original_cleanup = store.cleanup_retention
+
+        def recording_cleanup(*args, **kwargs):
+            cleanup_calls.append(kwargs.get("sync_enabled"))
+            return original_cleanup(*args, **kwargs)
+
+        store.cleanup_retention = recording_cleanup
+        checkpoint_calls = []
+        original_checkpoint = store.wal_checkpoint_truncate
+
+        def recording_checkpoint():
+            checkpoint_calls.append(1)
+            return original_checkpoint()
+
+        store.wal_checkpoint_truncate = recording_checkpoint
+        monkeypatch.setattr(medicine, "PENDING_BACKLOG_WARN_THRESHOLD", 2)
+        sync_engine = RecordingSyncEngine()
+        service, controller, client, wall = make_service(
+            services,
+            store,
+            wall=wall,
+            sync_engine=sync_engine,
+            config=make_config(time_sync_interval_sec=0),
+        )
+        # 构造服务时 clock=1000；维护周期 24h 后触发一次 tick
+        clock.advance(medicine.STORE_MAINTENANCE_INTERVAL_SEC + 1)
+        service._clock = clock
+        service._tick()
+        assert cleanup_calls == [True]  # 配置了同步引擎 -> 同步启用语义
+        assert checkpoint_calls == [1]
+        remaining = {row["msg_id"] for row in store.list_events()}
+        assert remaining == {"new-0", "new-1"}
+        assert "积压" in caplog.text
+        # 未到下一个维护周期不重复执行
+        service._tick()
+        assert cleanup_calls == [True]
+    finally:
+        store.close()
+
+
+def test_shutdown_total_budget_bounds_sync_and_threads(
+    tmp_path, services, monkeypatch
+):
+    monkeypatch.setattr(medicine, "SHUTDOWN_TOTAL_BUDGET_SEC", 0.4)
+    monkeypatch.setattr(medicine, "SYNC_STOP_BUDGET_SEC", 0.25)
+    wall = FakeWallClock()
+    store = make_store(tmp_path, wall_clock=wall)
+    sync_timeouts = []
+
+    class SlowSyncEngine:
+        def notify(self):
+            pass
+
+        def start(self):
+            return True
+
+        def stop(self, timeout=5.0):
+            sync_timeouts.append(timeout)
+            time.sleep(0.15)
+
+    class HangClient(FakeClient):
+        def loop_forever(self, timeout=1.0, retry_first_connection=False):
+            self._stop_loop.wait(5.0)
+
+    client = HangClient()
+    controller = RemoteController(
+        microphone_ready=lambda: True, speaker_ready=lambda: True
+    )
+    service = MedicineMqttService(
+        make_config(),
+        controller,
+        client,
+        clock=FakeClock(),
+        wall_clock=wall,
+        worker_interval=60.0,
+        store=store,
+        sync_engine=SlowSyncEngine(),
+    )
+    services.append(service)
+    service.start()
+    client.simulate_connect()
+    started = time.monotonic()
+    service.stop()
+    elapsed = time.monotonic() - started
+    assert sync_timeouts and 0 < sync_timeouts[0] <= 0.25 + 1e-6
+    assert elapsed < 1.2
+    client._stop_loop.set()
+    if service._loop_thread is not None:
+        service._loop_thread.join(timeout=1.0)
+
+
+def test_start_service_invalid_sync_flag_warns_with_store_enabled(
+    tmp_path, caplog
+):
+    caplog.set_level(logging.WARNING, logger="companion.medicine")
+    env = _enabled_env(
+        {
+            ms.STORE_ENABLE_ENV: "1",
+            ms.DB_PATH_ENV: str(tmp_path / "medicine.db"),
+            ms.BOX_DEVICE_MAP_ENV: "box01:medbox",
+            medicine.SYNC_ENABLE_ENV: "true",
+        }
+    )
+    controller = RemoteController(speaker_ready=lambda: True)
+    svc = start_medicine_service(
+        controller,
+        env,
+        client_factory=lambda cfg: FakeClient(cfg),
+        worker_interval=60.0,
+    )
+    assert svc is not None
+    try:
+        assert svc._store is not None
+        assert svc._sync_engine is None
+        assert "配置值无效" in caplog.text
+        assert "云同步保持关闭" in caplog.text
+    finally:
+        svc.stop()
+
+
+def test_build_event_input_preserves_payload_version():
+    payload = {
+        "schemaVersion": 1,
+        "msgId": "m-ver",
+        "type": "event",
+        "boxId": "box01",
+        "ts": "2027-01-02T08:00:00Z",
+        "eventId": "evt-ver",
+        "event": "pill_taken",
+        "slot": 1,
+        "version": 3,
+    }
+    msg = medicine.validate_message(
+        payload, topic_box_id="box01", channel="event"
+    )
+    assert medicine.build_event_input_from_message(msg).version == 3
+    for bad_version in (0, -1, True, "3", 1.5, None):
+        payload_bad = dict(payload, version=bad_version)
+        msg_bad = medicine.validate_message(
+            payload_bad, topic_box_id="box01", channel="event"
+        )
+        assert medicine.build_event_input_from_message(msg_bad).version == 1
+
+
+def test_invalid_sync_messages_log_single_warning(tmp_path, services, caplog):
+    caplog.set_level(logging.WARNING, logger="companion.medicine")
+    wall = FakeWallClock()
+    store = make_store(tmp_path, wall_clock=wall)
+    try:
+        service, controller, client, wall = make_service(
+            services, store, wall=wall
+        )
+        mismatch = hello_payload(msg_id="h-type")
+        mismatch["type"] = "sync.batch"
+        client.deliver("xiaoyao/medicine/box01/sync/hello", mismatch)
+        assert caplog.text.count("丢弃无效药盒消息") == 1
+        assert "丢弃无效补传消息" not in caplog.text
+
+        caplog.clear()
+        bad_batch = batch_payload([event_item(1)])
+        bad_batch.pop("deviceId")
+        client.deliver("xiaoyao/medicine/box01/sync/batch", bad_batch)
+        assert caplog.text.count("丢弃无效药盒消息") == 1
+        assert "丢弃无效补传批次" not in caplog.text
+
+        caplog.clear()
+        empty_batch = batch_payload([event_item(1)])
+        empty_batch["items"] = []
+        empty_batch["count"] = 0
+        client.deliver("xiaoyao/medicine/box01/sync/batch", empty_batch)
+        assert caplog.text.count("丢弃无效药盒消息") == 1
+    finally:
+        store.close()
 
 
 def _enabled_env(overrides: dict | None = None) -> dict:

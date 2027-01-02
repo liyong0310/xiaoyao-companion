@@ -342,8 +342,10 @@ class FakeResponse:
     def getcode(self):
         return self.status
 
-    def read(self):
-        return self._body
+    def read(self, size=-1):
+        if size is None or size < 0:
+            return self._body
+        return self._body[:size]
 
 
 def test_http_client_headers_url_and_query():
@@ -530,11 +532,15 @@ def test_push_result_statuses_and_conflicts(tmp_path, caplog):
         assert store.get_event_by_msg("box01", "m1")["remote_id"] == "101"
         assert store.get_event_by_msg("box01", "m2")["sync_state"] == "synced"
         m3 = store.get_event_by_msg("box01", "m3")
-        # 本地 ts 更新 -> 本地胜，留在 pending 待重推
+        # 本地 ts 更新 -> 本地胜，退避待重推（递增 attempts、不无限立即重试）
         assert m3["sync_state"] == "pending"
-        assert m3["sync_attempts"] == 0
+        assert m3["sync_attempts"] == 1
+        assert m3["last_error"] == "conflict_local_wins"
+        assert m3["next_retry_at"] is not None
         m7 = store.get_event_by_msg("box01", "m7")
-        assert m7["sync_state"] == "synced"
+        # 远端胜但响应仅元数据：不静默标 synced，标记待对账
+        assert m7["sync_state"] == "conflict"
+        assert m7["last_error"] == "remote_wins_needs_reconcile"
         assert m7["remote_id"] == "107"
         assert store.get_event_by_msg("box01", "m4")["sync_state"] == "error"
         assert (
@@ -809,7 +815,7 @@ def test_pull_ingest_cursor_commit_and_resume(tmp_path, caplog):
         assert conflicts[0]["business_key"] == "evt-1"
         assert secret not in json.dumps(conflicts, ensure_ascii=False)
         assert secret not in caplog.text
-        state = store.get_sync_state("cloud", "events_pull")
+        state = store.get_sync_state("cloud", "events_pull:medbox")
         assert state["cursor"] == "cursor-2"
         assert client.pull_calls[0] == ("medbox", None, 100)
         assert client.pull_calls[1] == ("medbox", "cursor-1", 100)
@@ -948,13 +954,26 @@ def test_pull_plans_confirmed_gate_and_optional_404(tmp_path, caplog):
         plan = store.get_plan("box01")
         assert plan["plan_version"] == 4
         payload = json.loads(plan["payload_json"])
-        assert payload["schedules"][0]["medName"] == "药B"
-        assert payload["schedules"][0]["slot"] == 2
+        schedules = payload["schedules"]
+        # 多条单药计划合并为整盒快照，不互相覆盖
+        med_names = [entry["medName"] for entry in schedules]
+        assert med_names.count("药A") == 2
+        assert med_names.count("药B") == 1
+        drug_b = next(entry for entry in schedules if entry["medName"] == "药B")
+        assert drug_b["slot"] == 2
         versions = store.list_plan_versions("box01")
         assert [v["plan_version"] for v in versions] == [3, 4]
-        assert store.get_sync_state("cloud", "plans_pull")["cursor"] == "plans-cursor-1"
-        # pending 草稿绝不进入 plans（人工确认闸门）
-        assert "草稿不应生效" not in json.dumps(versions, ensure_ascii=False)
+        assert (
+            store.get_sync_state("cloud", "plans_pull:medbox")["cursor"]
+            == "plans-cursor-1"
+        )
+        # 草稿表镜像：pending/confirmed 均落 drafts，但 pending 不进入 plans
+        drafts = {d["cloud_draft_id"]: d for d in store.list_drafts("box01")}
+        assert drafts[1]["status"] == "pending"
+        assert drafts[2]["status"] == "confirmed"
+        assert drafts[3]["status"] == "confirmed"
+        assert "草稿不应生效" not in json.dumps(schedules, ensure_ascii=False)
+        assert store.list_conflicts("box01") == []
 
         # 云端未提供 plans 接口（404）不影响事件同步
         client2 = FakeCloudClient()
@@ -1042,5 +1061,619 @@ def test_sync_round_exception_does_not_leak_and_worker_keeps_alive(
         time.sleep(0.15)
         assert engine.started is True
         engine.stop()
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. 审核回归：多盒游标隔离 / 推拉往返哈希一致 / 冲突退避与远端内容 / HTTP 加固
+# ---------------------------------------------------------------------------
+def test_multi_box_pull_cursors_isolated_per_device(tmp_path):
+    wall = FakeWallClock()
+    store = MedicineStore(
+        StoreConfig(
+            enabled=True,
+            db_path=str(tmp_path / "medicine.db"),
+            box_device_map=(("box01", "dev1"), ("box02", "dev2")),
+        ),
+        wall_clock=wall,
+    )
+    try:
+        client = FakeCloudClient()
+
+        def remote_event(remote_id, msg_id, ts):
+            return {
+                "remoteId": remote_id,
+                "msgId": msg_id,
+                "eventId": f"evt-{msg_id}",
+                "type": "taken",
+                "ts": ts,
+                "tsSource": "synced",
+                "medicine": "药A",
+                "detail": "{}",
+                "version": 1,
+            }
+
+        client.pull_outcomes.extend(
+            [
+                {
+                    "events": [remote_event(1, "m-dev1", "2027-01-02T08:00:00Z")],
+                    "nextCursor": "dev1-c1",
+                    "hasMore": False,
+                },
+                {
+                    "events": [remote_event(2, "m-dev2", "2027-01-02T08:01:00Z")],
+                    "nextCursor": "dev2-c1",
+                    "hasMore": False,
+                },
+            ]
+        )
+        client.plans_outcomes.extend(
+            [
+                {"plans": [], "nextCursor": "plan-dev1", "hasMore": False},
+                {"plans": [], "nextCursor": "plan-dev2", "hasMore": False},
+            ]
+        )
+        engine = make_engine(store, client=client, wall_clock=wall)
+        result = engine.sync_once()
+        assert result.status == "idle"
+        assert client.pull_calls == [
+            ("dev1", None, 100),
+            ("dev2", None, 100),
+        ]
+        assert (
+            store.get_sync_state("cloud", "events_pull:dev1")["cursor"]
+            == "dev1-c1"
+        )
+        assert (
+            store.get_sync_state("cloud", "events_pull:dev2")["cursor"]
+            == "dev2-c1"
+        )
+        assert (
+            store.get_sync_state("cloud", "plans_pull:dev1")["cursor"]
+            == "plan-dev1"
+        )
+        assert (
+            store.get_sync_state("cloud", "plans_pull:dev2")["cursor"]
+            == "plan-dev2"
+        )
+        assert store.get_event_by_msg("box01", "m-dev1")["device_id"] == "dev1"
+        assert store.get_event_by_msg("box02", "m-dev2")["device_id"] == "dev2"
+        assert store.get_event_by_msg("box01", "m-dev1") is not None
+        assert store.get_event_by_msg("box01", "m-dev2") is None
+        # 现有 events_pull 全局键不再被写入
+        assert store.get_sync_state("cloud", "events_pull") is None
+
+        # 下一轮各盒从各自游标续传，互不覆盖
+        client2 = FakeCloudClient()
+        engine2 = make_engine(store, client=client2, wall_clock=wall)
+        engine2.sync_once()
+        assert client2.pull_calls[:2] == [
+            ("dev1", "dev1-c1", 100),
+            ("dev2", "dev2-c1", 100),
+        ]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("channel", ["reminder/triggered", "event"])
+def test_push_then_pull_roundtrip_no_false_conflict(tmp_path, channel):
+    from companion import medicine
+
+    wall = FakeWallClock()
+    store = make_store(tmp_path, clock=wall)
+    try:
+        if channel == "reminder/triggered":
+            payload = {
+                "schemaVersion": 1,
+                "msgId": "b01-rem-rt",
+                "type": "reminder.triggered",
+                "boxId": "box01",
+                "ts": "2027-01-02T08:00:02Z",
+                "reminderId": "box01-rt-1",
+                "scheduleId": "s-rt",
+                "slot": 1,
+                "medName": "药A",
+                "doseText": "1片",
+                "scheduledTs": "2027-01-02T08:00:00Z",
+                "lateSec": 2,
+                "source": "local_plan",
+                "localAlert": True,
+            }
+            expected_reminder = "box01-rt-1"
+            expected_schedule = "s-rt"
+        else:
+            payload = {
+                "schemaVersion": 1,
+                "msgId": "b01-evt-rt",
+                "type": "event",
+                "boxId": "box01",
+                "ts": "2027-01-02T08:03:15Z",
+                "eventId": "evt-rt-1",
+                "event": "pill_taken",
+                "slot": 1,
+                "detail": {"source": "sensor", "reminderId": "r-in-detail"},
+                "seq": 42,
+            }
+            expected_reminder = "r-in-detail"
+            expected_schedule = None
+        message = medicine.validate_message(
+            payload, topic_box_id="box01", channel=channel
+        )
+        event_input = medicine.build_event_input_from_message(message)
+        store.ingest_event(event_input)
+        row = store.get_event_by_msg("box01", payload["msgId"])
+        assert row["reminder_id"] == expected_reminder
+        assert row["schedule_id"] == expected_schedule
+
+        # 模拟云端按 13.11.5 返回：reminderId/scheduleId/rawEvent 仅在 detail JSON 内
+        pushed = MedicineSyncEngine._event_to_push(row)
+        echo = {
+            "remoteId": 501,
+            "msgId": pushed["msgId"],
+            "eventId": pushed.get("eventId"),
+            "type": pushed["type"],
+            "ts": pushed["ts"],
+            "tsSource": pushed["tsSource"],
+            "compartment": pushed.get("compartment"),
+            "medicine": pushed.get("medicine"),
+            "detail": pushed["detail"],
+            "version": pushed["version"],
+            "receivedAt": "2027-01-02T08:04:00Z",
+        }
+        if "seq" in pushed:
+            echo["seq"] = pushed["seq"]
+        client = FakeCloudClient()
+        client.pull_outcomes.append(
+            {
+                "events": [echo],
+                "nextCursor": "c-rt",
+                "hasMore": False,
+            }
+        )
+        engine = make_engine(store, client=client, wall_clock=wall)
+        result = engine.sync_once()
+        assert result.status == "idle"
+        assert result.accepted == 1
+        assert result.pull_events == 1
+        assert result.pull_duplicates == 1
+        assert result.pull_conflicts == 0
+        assert store.list_conflicts("box01") == []
+        assert store.count_events() == 1
+        row_after = store.get_event_by_msg("box01", payload["msgId"])
+        assert row_after["sync_state"] == "synced"
+        assert row_after["reminder_id"] == expected_reminder
+    finally:
+        store.close()
+
+
+def test_push_conflict_local_wins_backoff_new_batch_id_and_cap(tmp_path):
+    wall = FakeWallClock()
+    store = make_store(tmp_path, clock=wall)
+    try:
+        store.ingest_event(
+            event_input(
+                "m1",
+                event_id="e1",
+                ts="2027-01-02T10:00:00Z",
+                medicine="本地",
+            )
+        )
+        client = FakeCloudClient()
+        conflict_response = {
+            "results": [
+                {
+                    "msgId": "m1",
+                    "status": "conflict",
+                    "winner": "client",
+                    "serverTs": "2027-01-02T08:00:00Z",
+                    "serverVersion": 1,
+                    "serverSeq": 7,
+                    "serverHash": "0" * 64,
+                    "remoteId": 900,
+                }
+            ]
+        }
+        client.push_outcomes.extend(
+            [json.loads(json.dumps(conflict_response)) for _ in range(5)]
+        )
+        engine = make_engine(
+            store,
+            config=make_config(backoff_max_sec=10.0),
+            client=client,
+            wall_clock=wall,
+            rng=random.Random(2),
+        )
+        for round_index in range(5):
+            result = engine.sync_once()
+            assert result.status == "idle"
+            assert result.conflict == 1
+            row = store.get_event_by_msg("box01", "m1")
+            if round_index < 4:
+                assert row["sync_state"] == "pending"
+                assert row["sync_attempts"] == round_index + 1
+                assert row["last_error"] == "conflict_local_wins"
+                assert row["next_retry_at"] is not None
+                wall.advance(15)
+            else:
+                # 达最大冲突重试上限 -> error 待人工处理，不再无限刷库
+                assert row["sync_state"] == "error"
+                assert row["last_error"] == "conflict_unresolved"
+                assert row["next_retry_at"] is None
+        assert len(client.push_calls) == 5
+        batch_ids = [call["batchId"] for call in client.push_calls]
+        assert len(set(batch_ids)) == 5  # 每次本地胜出冲突重试生成新 batchId
+        # 同键同双方哈希冲突去重：conflicts 仅一行
+        conflicts = store.list_conflicts("box01")
+        assert len(conflicts) == 1
+        assert conflicts[0]["winner"] == "local"
+        # 不再被待推送队列选出
+        assert store.list_pending_events(now=wall()) == []
+    finally:
+        store.close()
+
+
+def test_push_conflict_remote_win_applies_server_content(tmp_path):
+    wall = FakeWallClock()
+    store = make_store(tmp_path, clock=wall)
+    try:
+        store.ingest_event(
+            event_input(
+                "m1",
+                event_id="e1",
+                ts="2027-01-02T08:00:00Z",
+                medicine="本地旧",
+                detail={"doseText": "1片"},
+            )
+        )
+        client = FakeCloudClient()
+        client.push_outcomes.append(
+            {
+                "results": [
+                    {
+                        "msgId": "m1",
+                        "status": "conflict",
+                        "winner": "server",
+                        "serverTs": "2027-01-02T09:00:00Z",
+                        "serverVersion": 2,
+                        "serverSeq": 9,
+                        "serverHash": "server-hash",
+                        "remoteId": 501,
+                        "remoteReceivedAt": "2027-01-02T09:00:05Z",
+                        "serverEvent": {
+                            "msgId": "m1",
+                            "eventId": "e1",
+                            "type": "reminded",
+                            "ts": "2027-01-02T09:00:00Z",
+                            "tsSource": "synced",
+                            "compartment": 2,
+                            "medicine": "云端新药",
+                            "detail": {
+                                "doseText": "2片",
+                                "reminderId": "r-srv",
+                                "scheduleId": "s-srv",
+                                "rawEvent": "reminder.triggered",
+                            },
+                            "version": 2,
+                            "seq": 9,
+                            "rawEvent": "reminder.triggered",
+                        },
+                    }
+                ]
+            }
+        )
+        engine = make_engine(store, client=client, wall_clock=wall)
+        result = engine.sync_once()
+        assert result.status == "idle"
+        assert result.conflict == 1
+        row = store.get_event_by_msg("box01", "m1")
+        assert row["medicine"] == "云端新药"
+        assert row["ts"] == "2027-01-02T09:00:00Z"
+        assert row["compartment"] == 2
+        assert row["reminder_id"] == "r-srv"
+        assert row["schedule_id"] == "s-srv"
+        assert row["version"] == 2
+        assert row["seq"] == 9
+        assert row["source"] == "cloud_sync"
+        assert row["sync_state"] == "synced"
+        assert row["synced_at"] is not None
+        assert row["remote_id"] == "501"
+        assert json.loads(row["detail_json"])["doseText"] == "2片"
+        conflicts = store.list_conflicts("box01")
+        assert len(conflicts) == 1
+        assert conflicts[0]["winner"] == "remote"
+    finally:
+        store.close()
+
+
+def test_push_malformed_response_releases_claimed_rows(tmp_path):
+    wall = FakeWallClock()
+    store = make_store(tmp_path, clock=wall)
+    try:
+        store.ingest_event(event_input("m1", event_id="e1"))
+        client = FakeCloudClient()
+        client.push_outcomes.append("not-a-dict")
+        engine = make_engine(
+            store,
+            config=make_config(backoff_max_sec=10.0),
+            client=client,
+            wall_clock=wall,
+        )
+        result = engine.sync_once()
+        assert result.status == "backoff"
+        assert result.error == "invalid_response"
+        row = store.get_event_by_msg("box01", "m1")
+        # 不滞留在 syncing（无需等待 120s 租约）
+        assert row["sync_state"] == "pending"
+        assert row["sync_attempts"] == 1
+        assert row["last_error"] == "invalid_response"
+        assert row["next_retry_at"] is not None
+    finally:
+        store.close()
+
+
+def test_push_drains_multiple_batches_per_round(tmp_path, monkeypatch):
+    wall = FakeWallClock()
+    store = make_store(tmp_path, clock=wall)
+    try:
+        for index in range(5):
+            store.ingest_event(
+                event_input(
+                    f"m{index}",
+                    event_id=f"e{index}",
+                    ts=f"2027-01-02T08:0{index}:00Z",
+                )
+            )
+        client = FakeCloudClient()
+        engine = make_engine(
+            store,
+            config=make_config(batch_size=2),
+            client=client,
+            wall_clock=wall,
+        )
+        result = engine.sync_once()
+        assert result.status == "idle"
+        assert result.accepted == 5
+        assert result.pushed == 5
+        assert len(client.push_calls) == 3
+        assert [len(call["events"]) for call in client.push_calls] == [2, 2, 1]
+        assert store.count_pending_events() == 0
+        for index in range(5):
+            assert (
+                store.get_event_by_msg("box01", f"m{index}")["sync_state"]
+                == "synced"
+            )
+
+        # 有界：每轮最多 MAX_PUSH_BATCHES_PER_ROUND 批
+        for index in range(5, 7):
+            store.ingest_event(
+                event_input(
+                    f"m{index}",
+                    event_id=f"e{index}",
+                    ts=f"2027-01-02T09:0{index}:00Z",
+                )
+            )
+        monkeypatch.setattr(sync, "MAX_PUSH_BATCHES_PER_ROUND", 1)
+        client2 = FakeCloudClient()
+        engine2 = make_engine(
+            store,
+            config=make_config(batch_size=1),
+            client=client2,
+            wall_clock=wall,
+        )
+        result2 = engine2.sync_once()
+        assert result2.accepted == 1
+        assert len(client2.push_calls) == 1
+        assert store.count_pending_events() == 1
+    finally:
+        store.close()
+
+
+def test_base_url_invalid_port_hosts_and_ipv6_long_domain(caplog):
+    caplog.set_level(logging.ERROR, logger="companion.medicine_sync")
+    base_env = {
+        sync.SYNC_ENABLE_ENV: "1",
+        sync.CLOUD_TOKEN_ENV: "secret-token",
+    }
+    for bad in (
+        "https://example.com:abc",
+        "https://example.com:99999",
+        "https://a..b.example",
+        "https://_bad.example.com",
+        "https://999.999.999.999",
+        "https://bad host.example",
+    ):
+        caplog.clear()
+        cfg = load_sync_config(
+            {**base_env, sync.CLOUD_BASE_URL_ENV: bad}
+        )
+        assert cfg.enabled is False, bad
+        assert "secret-token" not in caplog.text
+    # 超过 64 字符的合法长域名可用
+    long_host = "a" * 60 + ".example.com"
+    cfg_long = load_sync_config(
+        {
+            **base_env,
+            sync.CLOUD_BASE_URL_ENV: f"https://{long_host}:8443/api",
+        }
+    )
+    assert cfg_long.enabled is True
+    assert cfg_long.base_url == f"https://{long_host}:8443/api"
+    # IPv6 字面量与 localhost 可用
+    cfg_v6 = load_sync_config(
+        {**base_env, sync.CLOUD_BASE_URL_ENV: "https://[::1]:8443"}
+    )
+    assert cfg_v6.enabled is True
+    assert cfg_v6.base_url == "https://[::1]:8443"
+    cfg_local = load_sync_config(
+        {**base_env, sync.CLOUD_BASE_URL_ENV: "https://localhost:8443"}
+    )
+    assert cfg_local.enabled is True
+
+
+def test_http_client_blocks_redirects_and_limits_response_size(monkeypatch):
+    def opener(req, timeout, context):
+        raise urllib.error.HTTPError(req.full_url, 302, "Found", None, None)
+
+    client = HttpCloudClient(
+        "https://cloud.example.test", "secret-token", opener=opener
+    )
+    # 默认 opener 安装禁用重定向 handler
+    assert any(
+        isinstance(handler, sync._NoRedirectHandler)
+        for handler in client._url_opener.handlers
+    )
+    assert sync._NoRedirectHandler().redirect_request(
+        None, None, 302, "Found", {}, "http://evil.example"
+    ) is None
+    with pytest.raises(CloudError) as excinfo:
+        client.push_events({"batchId": "b1", "events": []})
+    assert excinfo.value.code == "redirect_blocked"
+    assert excinfo.value.retryable is False
+
+    # 响应体超上限报错
+    monkeypatch.setattr(sync, "MAX_SYNC_RESPONSE_BYTES", 64)
+    client2 = HttpCloudClient(
+        "https://cloud.example.test",
+        "secret-token",
+        opener=lambda req, timeout, context: FakeResponse(200, "x" * 100),
+    )
+    with pytest.raises(CloudError) as excinfo2:
+        client2.pull_events("medbox", None, 10)
+    assert excinfo2.value.code == "response_too_large"
+    assert "secret-token" not in str(excinfo2.value)
+
+    # 默认 opener 可用（不因 context 参数报 TypeError），连接失败映射为 network_error
+    default_client = HttpCloudClient(
+        "https://127.0.0.1:1", "secret-token", timeout_sec=0.5
+    )
+    with pytest.raises(CloudError) as excinfo3:
+        default_client.pull_events("medbox", None, 10)
+    assert excinfo3.value.code == "network_error"
+
+
+def test_token_file_owner_exec_bits_fstat_checks(tmp_path, caplog):
+    import os
+    from pathlib import Path
+
+    caplog.set_level(logging.ERROR, logger="companion.medicine_sync")
+    token_file = tmp_path / "cloud.token"
+    token_file.write_text("tok-value\n", encoding="utf-8")
+    base_env = {
+        sync.SYNC_ENABLE_ENV: "1",
+        sync.CLOUD_BASE_URL_ENV: "https://cloud.example.test",
+        sync.CLOUD_TOKEN_FILE_ENV: str(token_file),
+    }
+    if os.name != "nt":
+        os.chmod(token_file, 0o600)
+        os.chmod(token_file, 0o700)  # 含执行位 -> 拒绝
+        caplog.clear()
+        assert load_sync_config(dict(base_env)).enabled is False
+        assert "权限过宽" in caplog.text
+        os.chmod(token_file, 0o400)  # 0400 允许
+        assert load_sync_config(dict(base_env)).enabled is True
+        # 属主非当前用户 -> 拒绝（monkeypatch geteuid 模拟）
+        os.chmod(token_file, 0o600)
+        monkeypatch_euid = None
+        try:
+            monkeypatch_euid = os.geteuid
+            os.geteuid = lambda: monkeypatch_euid() + 1  # type: ignore[assignment]
+            caplog.clear()
+            assert load_sync_config(dict(base_env)).enabled is False
+            assert "属主" in caplog.text
+        finally:
+            if monkeypatch_euid is not None:
+                os.geteuid = monkeypatch_euid  # type: ignore[assignment]
+
+    # 目录路径不是普通文件
+    dir_path = tmp_path / "token_dir"
+    dir_path.mkdir()
+    caplog.clear()
+    cfg = load_sync_config(
+        {
+            sync.SYNC_ENABLE_ENV: "1",
+            sync.CLOUD_BASE_URL_ENV: "https://cloud.example.test",
+            sync.CLOUD_TOKEN_FILE_ENV: str(dir_path),
+        }
+    )
+    assert cfg.enabled is False
+    assert "普通文件" in caplog.text or "读取失败" in caplog.text
+
+
+def test_pull_plans_incremental_update_preserves_other_drugs(tmp_path):
+    wall = FakeWallClock()
+    store = make_store(tmp_path, clock=wall)
+    try:
+        first = FakeCloudClient()
+        first.plans_outcomes.append(
+            {
+                "plans": [
+                    {
+                        "draft_id": 2,
+                        "status": "confirmed",
+                        "name": "药A",
+                        "dosage": "1片",
+                        "times": ["08:00"],
+                        "planVersion": 1,
+                        "updatedAt": "2027-01-02T08:00:00Z",
+                    },
+                    {
+                        "draft_id": 3,
+                        "status": "confirmed",
+                        "name": "药B",
+                        "dosage": "2片",
+                        "times": ["12:00"],
+                        "planVersion": 1,
+                        "updatedAt": "2027-01-02T08:00:00Z",
+                    },
+                ],
+                "nextCursor": "p1",
+                "hasMore": False,
+            }
+        )
+        engine = make_engine(store, client=first, wall_clock=wall)
+        assert engine.sync_once().status == "idle"
+        schedules = json.loads(store.get_plan("box01")["payload_json"])[
+            "schedules"
+        ]
+        assert {s["medName"] for s in schedules} == {"药A", "药B"}
+        assert len(schedules) == 2
+        assert store.list_conflicts("box01") == []
+
+        # 增量更新药A（只返回药A变更）：药B 计划仍保留，不互相覆盖
+        wall.advance(60)
+        second = FakeCloudClient()
+        second.plans_outcomes.append(
+            {
+                "plans": [
+                    {
+                        "draft_id": 2,
+                        "status": "confirmed",
+                        "name": "药A",
+                        "dosage": "1片",
+                        "times": ["07:00"],
+                        "planVersion": 2,
+                        "updatedAt": "2027-01-02T09:00:00Z",
+                    }
+                ],
+                "nextCursor": "p2",
+                "hasMore": False,
+            }
+        )
+        engine2 = make_engine(store, client=second, wall_clock=wall)
+        assert engine2.sync_once().status == "idle"
+        payload = json.loads(store.get_plan("box01")["payload_json"])
+        schedules2 = payload["schedules"]
+        assert len(schedules2) == 2
+        drug_a = [s for s in schedules2 if s["medName"] == "药A"]
+        drug_b = [s for s in schedules2 if s["medName"] == "药B"]
+        assert [s["time"] for s in drug_a] == ["07:00"]
+        assert [s["time"] for s in drug_b] == ["12:00"]
+        assert store.get_plan("box01")["plan_version"] == 2
+        assert store.list_conflicts("box01") == []
+        assert (
+            store.get_sync_state("cloud", "plans_pull:medbox")["cursor"]
+            == "p2"
+        )
     finally:
         store.close()

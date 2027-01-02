@@ -107,13 +107,17 @@ def event_input(
 # ---------------------------------------------------------------------------
 # 1. 配置 / 开关 / DDL / 权限
 # ---------------------------------------------------------------------------
-def test_store_default_disabled_no_side_effects():
+def test_store_default_disabled_no_side_effects(tmp_path, monkeypatch):
+    default_path = tmp_path / "default" / "medicine.db"
+    monkeypatch.setattr(ms, "DEFAULT_DB_PATH", str(default_path))
     cfg = load_store_config({})
     assert cfg.enabled is False
-    assert not os.path.exists(os.path.expanduser(ms.DEFAULT_DB_PATH)) or True
+    assert not default_path.exists()
+    assert not default_path.parent.exists()
     # 非 1 值告警并保持关闭
     cfg2 = load_store_config({ms.STORE_ENABLE_ENV: "yes"})
     assert cfg2.enabled is False
+    assert not default_path.exists()
 
 
 def test_store_config_env_and_fallbacks(tmp_path, caplog):
@@ -211,6 +215,32 @@ def test_permissions_dir_0700_file_0600_backup_export(tmp_path, monkeypatch):
         store.close()
 
 
+def test_private_files_created_with_0600_mode(tmp_path, monkeypatch):
+    store, _ = make_store(tmp_path)
+    open_calls: list[tuple[str, int, int]] = []
+    real_open = os.open
+
+    def recording_open(path, flags, mode=0o777, *args, **kwargs):
+        open_calls.append((os.path.abspath(str(path)), int(flags), int(mode)))
+        return real_open(path, flags, mode, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", recording_open)
+    try:
+        store.ingest_event(event_input())
+        backup_path = str(tmp_path / "b" / "med.bak")
+        store.backup(backup_path)
+        export_path = str(tmp_path / "e" / "events.jsonl")
+        store.export_events_jsonl(export_path)
+    finally:
+        store.close()
+    backup_abs = os.path.abspath(backup_path)
+    export_abs = os.path.abspath(export_path)
+    backup_calls = [c for c in open_calls if c[0] == backup_abs]
+    export_calls = [c for c in open_calls if c[0] == export_abs]
+    assert backup_calls and all(mode == 0o600 for _, _, mode in backup_calls)
+    assert export_calls and all(mode == 0o600 for _, _, mode in export_calls)
+
+
 def test_schema_version_too_new_refuses_write_keeps_file(tmp_path):
     store, _ = make_store(tmp_path)
     db_path = store.config.db_path
@@ -240,6 +270,44 @@ def test_meta_version_too_new_refuses(tmp_path):
         MedicineStore(StoreConfig(enabled=True, db_path=db_path))
 
 
+def test_meta_schema_version_invalid_or_missing_refuses(tmp_path):
+    # 非整数字符串不得静默回落 0
+    store, _ = make_store(tmp_path / "invalid")
+    db_path = store.config.db_path
+    with store._write_tx() as conn:
+        conn.execute(
+            "UPDATE meta SET value='abc' WHERE key='schema_version'"
+        )
+    store.close()
+    with pytest.raises(MedicineStoreError):
+        MedicineStore(StoreConfig(enabled=True, db_path=db_path))
+
+    # meta 存在但 schema_version 行缺失
+    store2, _ = make_store(tmp_path / "missing")
+    db_path2 = store2.config.db_path
+    with store2._write_tx() as conn:
+        conn.execute("DELETE FROM meta WHERE key='schema_version'")
+    store2.close()
+    with pytest.raises(StoreVersionError):
+        MedicineStore(StoreConfig(enabled=True, db_path=db_path2))
+
+
+def test_meta_version_valid_repairs_user_version(tmp_path):
+    store, _ = make_store(tmp_path)
+    db_path = store.config.db_path
+    store.close()
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA user_version=0")
+    conn.commit()
+    conn.close()
+    reopened = MedicineStore(StoreConfig(enabled=True, db_path=db_path))
+    try:
+        assert reopened.pragma_user_version() == 1
+        assert reopened.schema_version() == 1
+    finally:
+        reopened.close()
+
+
 def test_corrupted_db_open_raises_store_error(tmp_path):
     db_path = tmp_path / "broken.db"
     db_path.write_bytes(b"not a sqlite db" * 200)
@@ -248,25 +316,68 @@ def test_corrupted_db_open_raises_store_error(tmp_path):
     assert db_path.exists()
 
 
-def test_migration_from_v0_existing_runs_backup(tmp_path):
-    # 构造一个仅含 meta（schema_version 缺失）且 user_version=0 的旧库：
-    # 直接验证 _migrate 的备份路径：已有 meta + user_version=1 时先备份再加版本
-    store, _ = make_store(tmp_path)
-    db_path = store.config.db_path
-    store.close()
-    # 模拟旧版本库：user_version=1 但表未建? 用真实 v1 库 + 降级 user_version=0 不合适；
-    # 改为验证备份 API 生成 .pre-v<N>.bak 的一致性
-    store2, _ = make_store(tmp_path)
+def test_migration_from_older_version_backs_up_and_updates(
+    tmp_path, monkeypatch
+):
+    db_path = tmp_path / "medicine.db"
+    store = MedicineStore(StoreConfig(enabled=True, db_path=str(db_path)))
     try:
-        store2.ingest_event(event_input())
-        conn = store2._require_conn()
-        bak = store2._backup_file(conn, 0)
-        assert bak.endswith(".pre-v0.bak")
-        bak_conn = sqlite3.connect(bak)
-        assert bak_conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
-        bak_conn.close()
+        store.ingest_event(event_input())
     finally:
-        store2.close()
+        store.close()
+
+    # 模拟程序升级到 schema v2：对已有 v1 库执行单事务迁移 + 迁移前在线备份
+    with monkeypatch.context() as patch:
+        patch.setattr(ms, "SCHEMA_VERSION", 2)
+        migrated = MedicineStore(
+            StoreConfig(enabled=True, db_path=str(db_path))
+        )
+        try:
+            assert migrated.schema_version() == 2
+            assert migrated.pragma_user_version() == 2
+            assert migrated.count_events() == 1
+        finally:
+            migrated.close()
+    backup = Path(str(db_path) + ".pre-v1.bak")
+    assert backup.is_file()
+    conn = sqlite3.connect(str(backup))
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
+    finally:
+        conn.close()
+    # 回退到只支持 v1 的程序时拒绝打开且保留文件
+    with pytest.raises(StoreVersionError):
+        MedicineStore(StoreConfig(enabled=True, db_path=str(db_path)))
+    assert db_path.exists()
+
+
+def test_migration_failure_rolls_back_and_preserves_original(
+    tmp_path, monkeypatch
+):
+    db_path = tmp_path / "medicine.db"
+    store = MedicineStore(StoreConfig(enabled=True, db_path=str(db_path)))
+    try:
+        store.ingest_event(event_input())
+    finally:
+        store.close()
+
+    def boom(self, conn, key, value):
+        raise RuntimeError("migration boom")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ms, "SCHEMA_VERSION", 2)
+        patch.setattr(MedicineStore, "_set_meta", boom)
+        with pytest.raises(MedicineStoreError):
+            MedicineStore(StoreConfig(enabled=True, db_path=str(db_path)))
+    # 备份存在，原库仍为 v1 且数据完好
+    assert Path(str(db_path) + ".pre-v1.bak").is_file()
+    reopened = MedicineStore(StoreConfig(enabled=True, db_path=str(db_path)))
+    try:
+        assert reopened.schema_version() == 1
+        assert reopened.pragma_user_version() == 1
+        assert reopened.count_events() == 1
+    finally:
+        reopened.close()
 
 
 # ---------------------------------------------------------------------------
@@ -1051,12 +1162,13 @@ def test_plan_and_draft_upsert_lww(tmp_path):
             updated_ts="2027-01-03T08:00:00Z",
             now=clock(),
         )
-        assert out2.status == "conflict"
-        assert out2.winner == "remote"
+        # 正常云端版本升级不记为冲突
+        assert out2.status == "accepted"
         assert store.get_plan("box01")["plan_version"] == 2
+        assert store.list_conflicts("box01") == []
         versions = store.list_plan_versions("box01")
-        assert [v["plan_version"] for v in versions] == [1, 2]
-        # 旧版本内容不得覆盖新计划（LWW local 胜）
+        assert [v["plan_version"] for v in versions[:2]] == [1, 2]
+        # 旧版本内容不得覆盖新计划（版本回退/冲突 local 胜，写脱敏冲突）
         out3 = store.upsert_plan(
             "box01",
             plan_version=1,
@@ -1067,10 +1179,12 @@ def test_plan_and_draft_upsert_lww(tmp_path):
         assert out3.status == "conflict"
         assert out3.winner == "local"
         assert store.get_plan("box01")["plan_version"] == 2
+        plan_conflicts = store.list_conflicts("box01")
+        assert len(plan_conflicts) == 1
+        assert plan_conflicts[0]["entity"] == "plan"
         # 冲突日志脱敏：plan 冲突不含药名
-        dumped = json.dumps(store.list_conflicts("box01"), ensure_ascii=False)
+        dumped = json.dumps(plan_conflicts, ensure_ascii=False)
         assert "药A" not in dumped and "药B" not in dumped
-        assert "药A" not in json.dumps(store.list_conflicts("box01"), ensure_ascii=False)
 
         # drafts：默认 pending，人工确认闸门由调用方/同步层保证
         d1 = store.upsert_draft(
@@ -1098,10 +1212,11 @@ def test_plan_and_draft_upsert_lww(tmp_path):
             updated_ts="2027-01-03T08:00:00Z",
             now=clock(),
         )
-        assert d2.status == "conflict"
-        assert d2.winner == "remote"
+        # 正常 pending -> confirmed 流转不记为冲突
+        assert d2.status == "accepted"
         assert store.list_drafts("box01", status="confirmed")[0]["confirmed_by"] == "family"
-        # 旧内容不覆盖新草稿
+        assert len(store.list_conflicts("box01")) == 1  # 仅 plan 回退冲突
+        # 旧内容不覆盖新草稿（版本回退 -> 冲突 local 胜）
         d3 = store.upsert_draft(
             "box01",
             device_id="medbox",
@@ -1115,6 +1230,10 @@ def test_plan_and_draft_upsert_lww(tmp_path):
         assert d3.status == "conflict"
         assert d3.winner == "local"
         assert len(store.list_drafts("box01")) == 1
+        draft_conflicts = [
+            c for c in store.list_conflicts("box01") if c["entity"] == "draft"
+        ]
+        assert len(draft_conflicts) == 1
     finally:
         store.close()
 
@@ -1354,5 +1473,320 @@ def test_time_sync_and_box_status_records(tmp_path):
             for r in store._read("PRAGMA table_info(time_sync)")
         }
         assert "token" not in columns and "password" not in columns
+    finally:
+        store.close()
+
+
+# ---------------------------------------------------------------------------
+# 9. 审核回归：冲突去重 / 状态时间语义 / 跨行合并纳入新内容 / 线程安全 / 水位
+# ---------------------------------------------------------------------------
+def test_conflict_dedupe_and_local_win_does_not_copy_synced_at(tmp_path):
+    store, _ = make_store(tmp_path)
+    try:
+        store.ingest_event(
+            event_input(
+                "m1",
+                event_id="e1",
+                ts="2027-01-02T10:00:00Z",
+                medicine="本地新",
+                source="box_mqtt",
+            )
+        )
+        incoming = event_input(
+            "m1",
+            event_id="e1",
+            ts="2027-01-02T08:00:00Z",
+            medicine="云端旧",
+            source="cloud_sync",
+            remote_id="remote-1",
+            synced_at="2027-01-02T08:00:05Z",
+        )
+        first = store.ingest_event(incoming)
+        assert first.status == "conflict"
+        assert first.winner == "local"
+        assert first.conflict_logged is True
+        row = store.get_event_by_msg("box01", "m1")
+        assert row["medicine"] == "本地新"
+        assert row["sync_state"] == "pending"
+        assert row["synced_at"] is None  # 本地胜出未上云，不继承败出远程的 synced_at
+        assert row["remote_id"] == "remote-1"
+        # 同键同双方哈希重复冲突去重，不重复写 conflicts
+        second = store.ingest_event(incoming)
+        assert second.status == "conflict"
+        assert second.winner == "local"
+        assert second.conflict_logged is False
+        assert len(store.list_conflicts("box01")) == 1
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "existing_synth, incoming_synth, existing_msg, incoming_msg",
+    [
+        (1, 0, "synth-m", "real-m"),
+        (0, 1, "real-m", "cloud:medbox:2"),
+        (0, 0, "real-a", "real-c"),
+        (1, 1, "synth-a", "cloud:medbox:3"),
+    ],
+)
+def test_only_event_local_win_never_copies_cloud_synced_at(
+    tmp_path,
+    existing_synth,
+    incoming_synth,
+    existing_msg,
+    incoming_msg,
+):
+    store, _ = make_store(tmp_path)
+    try:
+        store.ingest_event(
+            event_input(
+                existing_msg,
+                event_id="evt-m5",
+                msg_id_synth=existing_synth,
+                source="box_mqtt",
+                ts="2027-01-02T10:00:00Z",
+                medicine="本地",
+            )
+        )
+        outcome = store.ingest_event(
+            event_input(
+                incoming_msg,
+                event_id="evt-m5",
+                msg_id_synth=incoming_synth,
+                source="cloud_sync",
+                ts="2027-01-02T08:00:00Z",
+                medicine="云端旧",
+                remote_id="remote-m5",
+                synced_at="2027-01-02T08:00:05Z",
+            )
+        )
+        assert outcome.status == "conflict"
+        assert outcome.winner == "local"
+        row = store.get_event_by_event_id("box01", "evt-m5")
+        assert row["medicine"] == "本地"
+        assert row["sync_state"] == "pending"
+        assert row["synced_at"] is None
+        assert row["remote_id"] == "remote-m5"
+    finally:
+        store.close()
+
+
+def test_remote_box_content_clears_old_cloud_synced_at(tmp_path):
+    store, _ = make_store(tmp_path)
+    try:
+        # 既有云端合成行（已 synced）
+        store.ingest_event(
+            event_input(
+                "cloud:medbox:1",
+                event_id="evt-clear",
+                msg_id_synth=1,
+                source="cloud_sync",
+                ts="2027-01-02T08:00:00Z",
+                medicine="云端旧",
+                remote_id="1",
+                synced_at="2027-01-02T08:00:05Z",
+            )
+        )
+        # 新来真实盒端内容更新胜出：pending 且不继承旧内容 synced_at
+        outcome = store.ingest_event(
+            event_input(
+                "real-clear",
+                event_id="evt-clear",
+                msg_id_synth=0,
+                source="box_mqtt",
+                ts="2027-01-02T09:00:00Z",
+                medicine="盒端新",
+            )
+        )
+        assert outcome.status == "conflict"
+        assert outcome.winner == "remote"
+        row = store.get_event_by_event_id("box01", "evt-clear")
+        assert row["msg_id"] == "real-clear"
+        assert row["medicine"] == "盒端新"
+        assert row["sync_state"] == "pending"
+        assert row["synced_at"] is None
+    finally:
+        store.close()
+
+
+def test_merge_cross_rows_considers_incoming_third_content(tmp_path):
+    store, _ = make_store(tmp_path)
+    try:
+        # A：盒端旧内容
+        store.ingest_event(
+            event_input(
+                "m-box",
+                event_id=None,
+                ts="2027-01-02T08:00:00Z",
+                medicine="盒端A",
+                source="box_mqtt",
+            )
+        )
+        # B：云端合成行持有 event_id
+        store.ingest_event(
+            event_input(
+                "cloud:medbox:9",
+                event_id="evt-m4",
+                msg_id_synth=1,
+                ts="2027-01-02T08:00:00Z",
+                medicine="云端B",
+                source="cloud_sync",
+                remote_id="9",
+                synced_at="2027-01-02T08:00:05Z",
+            )
+        )
+        row_a = store.get_event_by_msg("box01", "m-box")
+        row_b = store.get_event_by_msg("box01", "cloud:medbox:9")
+        assert row_a["id"] != row_b["id"]
+        # 触发合并的新来事件携带更晚内容 C：不得被静默丢弃
+        outcome = store.ingest_event(
+            event_input(
+                "m-box",
+                event_id="evt-m4",
+                ts="2027-01-02T09:00:00Z",
+                medicine="新内容C",
+                source="box_mqtt",
+            )
+        )
+        assert outcome.merged is True
+        assert outcome.status == "conflict"
+        assert outcome.winner == "remote"
+        row = store.get_event_by_event_id("box01", "evt-m4")
+        assert row["medicine"] == "新内容C"
+        assert row["ts"] == "2027-01-02T09:00:00Z"
+        assert row["msg_id"] == "m-box"
+        assert row["msg_id_synth"] == 0
+        assert row["sync_state"] == "pending"
+        assert row["synced_at"] is None
+        assert store.count_events() == 1
+        assert len(store.list_conflicts("box01")) >= 1
+        assert store.foreign_key_check() == []
+    finally:
+        store.close()
+
+
+def test_merge_cross_rows_incoming_older_loses_to_base(tmp_path):
+    store, _ = make_store(tmp_path)
+    try:
+        store.ingest_event(
+            event_input(
+                "m-box",
+                event_id=None,
+                ts="2027-01-02T10:00:00Z",
+                medicine="盒端新A",
+                source="box_mqtt",
+            )
+        )
+        store.ingest_event(
+            event_input(
+                "cloud:medbox:10",
+                event_id="evt-m4b",
+                msg_id_synth=1,
+                ts="2027-01-02T08:00:00Z",
+                medicine="云端旧B",
+                source="cloud_sync",
+                synced_at="2027-01-02T08:00:05Z",
+            )
+        )
+        outcome = store.ingest_event(
+            event_input(
+                "m-box",
+                event_id="evt-m4b",
+                ts="2027-01-02T07:00:00Z",
+                medicine="更旧C",
+                source="box_mqtt",
+            )
+        )
+        assert outcome.merged is True
+        assert outcome.status == "conflict"
+        assert outcome.winner == "local"
+        row = store.get_event_by_event_id("box01", "evt-m4b")
+        assert row["medicine"] == "盒端新A"
+        assert row["ts"] == "2027-01-02T10:00:00Z"
+        assert row["msg_id"] == "m-box"
+        assert row["sync_state"] == "pending"
+        assert store.count_events() == 1
+    finally:
+        store.close()
+
+
+def test_concurrent_resolve_and_ingest_are_thread_safe(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    store, _ = make_store(tmp_path, box_device_map=(("box01", "medbox"),))
+    try:
+        def worker(index: int) -> int:
+            for j in range(10):
+                assert store.resolve_device_id("box01") == "medbox"
+                store.ensure_box("box01", status="online")
+                store.ingest_event(
+                    event_input(
+                        f"t{index}-{j}",
+                        event_id=f"e{index}-{j}",
+                        ts=f"2027-01-02T08:{index:02d}:{j:02d}Z",
+                    )
+                )
+            return index
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            assert sorted(pool.map(worker, range(6))) == list(range(6))
+        assert store.count_events() == 60
+        assert store.foreign_key_check() == []
+        assert store.integrity_check() == "ok"
+    finally:
+        store.close()
+
+
+def test_watermark_zero_does_not_write_and_wal_checkpoint(tmp_path):
+    store, clock = make_store(tmp_path)
+    try:
+        store.record_box_catchup_watermark("box01", acked_seq=0, now=clock())
+        assert store.get_sync_state("box:box01", "box_catchup") is None
+        store.record_box_catchup_watermark("box01", acked_seq=3, now=clock())
+        assert (
+            store.get_sync_state("box:box01", "box_catchup")["last_acked_seq"]
+            == 3
+        )
+        store.record_box_catchup_watermark("box01", acked_seq=0, now=clock())
+        state = store.get_sync_state("box:box01", "box_catchup")
+        assert state["last_acked_seq"] == 3
+        assert store.wal_checkpoint_truncate() is True
+    finally:
+        store.close()
+
+
+def test_plan_cloud_mirror_allows_same_timestamp_snapshot_update(tmp_path):
+    store, clock = make_store(tmp_path)
+    try:
+        payload_a = {
+            "timezone": "Asia/Shanghai",
+            "schedules": [{"scheduleId": "s-1", "time": "08:00", "medName": "药A"}],
+        }
+        payload_b = {
+            "timezone": "Asia/Shanghai",
+            "schedules": [
+                {"scheduleId": "s-1", "time": "08:00", "medName": "药A"},
+                {"scheduleId": "s-2", "time": "20:00", "medName": "药B"},
+            ],
+        }
+        assert store.upsert_plan(
+            "box01",
+            plan_version=1,
+            payload=payload_a,
+            updated_ts="2027-01-02T08:00:00Z",
+            now=clock(),
+        ).status == "accepted"
+        out = store.upsert_plan(
+            "box01",
+            plan_version=1,
+            payload=payload_b,
+            updated_ts="2027-01-02T08:00:00Z",
+            cloud_mirror=True,
+            now=clock(),
+        )
+        assert out.status == "accepted"
+        plan = store.get_plan("box01")
+        assert len(json.loads(plan["payload_json"])["schedules"]) == 2
+        assert store.list_conflicts("box01") == []
     finally:
         store.close()
