@@ -2,6 +2,8 @@
 
 本目录归「外观与版权」bot 负责，用于存放陪伴机器人「小药」的**硬件搭建方案、BOM、低压接线规划、3D 模型/打印文件与样机验证记录**。
 
+> **药盒双模式（2027-01-02 主人补充）**：外置药盒与陪伴机器人有独立模式（药盒 ESP 主控→阿里云默认）/ 陪伴模式（药盒→Jetson，替代云端角色、本地存储/查询/提醒，可切换）两种软件/云端架构关系；**双模式为软件/云端架构关系，硬件沿用 Q26 外置安装 + 2P 电源位预留，无需物理变更**（详见 `docs/design/requirements.md` §3.4、`docs/design/architecture.md` §2.1）。
+>
 > 当前阶段（阶段 3~5 + 阶段 6 前置 3D）已交付：概念外观（`docs/design/concept.md`，**2027-01-02 主人最终决定：原创拟人化「大猩猩」形象**）、内部结构（`docs/design/mechanical.md`）、BOM（`hardware/bom.md`）、低压接线（`hardware/wiring.md`）与 OpenSCAD 参数化源文件（`hardware/3d/`）。**未放入 STL/STEP 等大二进制**，也不包含任何危险接线/高压操作步骤。实物采购、焊接、组装、打印与通电测试由主人或具备资质/外部加工方按器件规格书与正式文档执行。
 >
 > 安全红线：动力电（电机/舵机）与逻辑电（MCU/Jetson/ESP32）隔离、分开布线、单点共地；**严禁**将动力电/电池高压接入 Jetson 引脚/GPIO；继电器与 Jetson 电源键必须电气隔离（光耦或干接点，不共地直连）；电池须带保护板 + 保险；急停为独立锁存式（右肩顶部）硬切断 + MCU 状态信号双路冗余。详见 `docs/design/architecture.md`、`hardware/wiring.md`、`docs/design/mechanical.md` §3.13。
@@ -66,7 +68,7 @@ hardware/
 
 ## 6. 相关文档
 
-- `docs/design/requirements.md`：需求、约束、阶段计划、主人确认结果与待确认项（v0.6）。
+- `docs/design/requirements.md`：需求、约束、阶段计划、主人确认结果与待确认项（v0.8，含药盒双模式 §3.4）。
 - `docs/design/architecture.md`：系统框图、供电树、接口表、结构布局、与硬件嵌入式对齐点。
 - `docs/design/concept.md`：阶段 3 概念外观（原创大猩猩形象）。
 - `docs/design/mechanical.md`：阶段 4 内部结构与布局、3D 打印件与标准件清单、EM-01~EM-10 对齐。
@@ -84,4 +86,5 @@ hardware/
 | v0.3 | 2027-01-02 | 按 PR #20 审核修订 H1~H3/M1~M4/L1~L3；新增 `3d/tools/check_scad_geometry.py` 自检脚本；bom/wiring 同步 PR #21 MCU 候选与 CAN/UART 口径 | 外观与版权 |
 | v0.4 | 2027-01-02 | 第二轮复审修订：3D 几何高-1/高-2/中-3/低-1~3 修复，自检脚本重写为解析 `.scad` 实际几何；README/文档版本同步 | 外观与版权 |
 | v0.5 | 2027-01-02 | OpenSCAD 2021.01 渲染验证：全部 12 个 `.scad` 编译，11 个零件 STL 导出成功（STL 不入库）；STL 切片/布尔核对通过；自检脚本新增可选 `--openscad` CLI 校验（130 项全过） | 外观与版权 |
+| v0.7 | 2027-01-02 | 补充药盒与陪伴机器人双模式架构关系（独立模式→阿里云默认 / 陪伴模式→Jetson 替代云端；软件/云端架构，硬件沿用 Q26 无物理变更）；同步文档版本 | 外观与版权 |
 | v0.6 | 2027-01-02 | 第三轮复审修订：清理 README 宿主机个人路径、去重 `## 7.` 标题、电机支架立板卡箍孔内收 x=±22 并补查加强筋干涉、requirements NFR-SAFE-01 同步已确认口径 | 外观与版权 |

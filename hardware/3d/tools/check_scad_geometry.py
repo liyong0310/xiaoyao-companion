@@ -1622,8 +1622,8 @@ def main(openscad_bin: str | None = None) -> int:
         check(False, "L2 俯视图/正视图解析", "未找到代码块")
     # 低-4：README 标题/版本同步
     check("## 7. 版权与合规记录" in rd, "3d README 含 ## 7. 版权与合规记录 标题", "")
-    check("v0.1.0-r5" in rd and "requirements.md` v0.7" in rd and "concept.md` v0.7" in rd and "mechanical.md` v0.6" in rd and "bom.md` v0.5" in rd and "wiring.md` v0.3" in rd,
-          "3d README 版本号与关联文档同步（r5 / requirements v0.7 / concept v0.7 / mechanical v0.6 / bom v0.5 / wiring v0.3）", "")
+    check("v0.1.0-r5" in rd and "requirements.md` v0.8" in rd and "concept.md` v0.7" in rd and "mechanical.md` v0.7" in rd and "bom.md` v0.6" in rd and "wiring.md` v0.4" in rd,
+          "3d README 版本号与关联文档同步（r5 / requirements v0.8 / concept v0.7 / mechanical v0.7 / bom v0.6 / wiring v0.4）", "")
     # 低-4：BOM-001 占位尺寸与 mechanical 一致
     b001 = next((l for l in bom.splitlines() if l.startswith("| BOM-001 |")), "")
     check("130(x)×160(y)×105(z)" in b001 and "160×130×85" not in b001,
@@ -1676,6 +1676,29 @@ def main(openscad_bin: str | None = None) -> int:
     chassis_src = read(ROOT / "xiaoyao-chassis-lower-v0.1.0.scad")
     check("xiaoyao-pelvis-cuff" not in chassis_src and "xiaoyao-motor-bracket" not in chassis_src,
           "L3 chassis-lower 注释不引用不存在文件", "")
+    # 药盒双模式架构关系（2027-01-02 主人补充）
+    hw_readme = read(REPO / "hardware/README.md")
+    tp = read(REPO / "docs/ip/third-party.md")
+    check("### 3.4 药盒双模式关系" in req and "独立模式" in req and "陪伴模式" in req
+          and "阿里云" in req and "Jetson 本地存储" in req and "本期接入" in req
+          and "本期不实现" not in req,
+          "requirements §3.4 药盒双模式（独立模式/陪伴模式/切换）且无「本期不实现」滞后表述", "")
+    check(all(x in req for x in ["DM-01", "DM-02", "DM-03", "DM-04", "DM-05", "DM-06", "DM-07"])
+          and "Q-21（新增）" in req and "### 7.1.2" in req,
+          "requirements 药盒双模式关键设计点 DM-01~DM-07 + §7.1.2 + Q-21", "")
+    check("### 2.1 药盒与陪伴机器人双模式架构与数据流" in arch and "独立模式" in arch and "陪伴模式" in arch
+          and "替代阿里云端角色" in arch and "本地接收" in arch and "本地存储" in arch,
+          "architecture §2.1 双模式架构/数据流/Jetson 替代云端角色/本地存储", "")
+    check(all(x in arch for x in ["DM-01", "DM-02", "DM-03", "DM-04", "DM-05", "DM-06", "DM-07"])
+          and "本期不实现" not in arch,
+          "architecture 双模式待确认清单 DM-01~DM-07；无「本期不实现」残留", "")
+    check("双模式" in mech and "无物理变更" in mech, "mechanical 药盒双模式说明（无物理变更，沿用 Q26）", "")
+    check("双模式" in bom and "无需物理变更" in bom, "bom 药盒双模式说明（无需物理变更，沿用 Q26）", "")
+    check("双模式" in wire and "无新增线束/物理变更" in wire, "wiring 药盒双模式说明（无新增线束/物理变更）", "")
+    check("双模式" in hw_readme and "无需物理变更" in hw_readme, "hardware/README 药盒双模式说明（无需物理变更）", "")
+    check("T-006" in tp and "medicine-box-mqtt-design.md" in tp and "未复制" in tp,
+          "docs/ip/third-party.md 登记内部只读参考 T-006（未入库未复制）", "")
+
     # Markdown 表格/围栏
     md_files = [REPO / "docs/design/requirements.md", REPO / "docs/design/concept.md",
                 REPO / "docs/design/mechanical.md", REPO / "docs/design/architecture.md",

@@ -8,7 +8,7 @@
 | 负责方 | 「外观与版权」bot |
 | 造型 | 原创拟人化「大猩猩」形象（主人 2027-01-02 最终决定；此前方案作废） |
 | 版权标注 | **内部资料，保留所有权利**（主人 2027-01-02 确认 A8） |
-| 关联文档 | `docs/design/requirements.md` v0.7、`docs/design/concept.md` v0.7、`docs/design/mechanical.md` v0.6、`hardware/bom.md` v0.5、`hardware/wiring.md` v0.3、`docs/ip/third-party.md` |
+| 关联文档 | `docs/design/requirements.md` v0.8、`docs/design/concept.md` v0.7、`docs/design/mechanical.md` v0.7、`hardware/bom.md` v0.6、`hardware/wiring.md` v0.4、`docs/ip/third-party.md` |
 
 > **重要说明（如实标注）**
 > - 本目录交付的是**文本可版本化的 OpenSCAD 参数化源文件（.scad）**，**不是** STL/STEP 大二进制，也**没有**在仓库中放 STL/3MF 成品。
@@ -103,10 +103,10 @@ hardware/3d/
 ### 6.1.1 自检脚本（解析 .scad 实际几何 + 可选 OpenSCAD CLI 渲染）
 
 - 脚本：`hardware/3d/tools/check_scad_geometry.py`（纯 Python；内置轻量 OpenSCAD 子集解释器：module/for/if/赋值、translate/rotate/scale、union/difference/hull、cube/cylinder/sphere/rbox/rprism 与同文件模块调用；可选调用 OpenSCAD CLI 实际渲染）。
-- 运行（不启用 CLI，132 项）：`python hardware/3d/tools/check_scad_geometry.py`
-- 运行（启用 OpenSCAD CLI，146 项）：`python hardware/3d/tools/check_scad_geometry.py --openscad "<openscad 可执行文件路径>"`（如便携版 `%LOCALAPPDATA%\openscad-portable\zipapp\openscad-2021.01\openscad.com`，或设置 `OPENSCAD_BIN` / PATH 中的 `openscad.com`）。
-- 当前结果：**无 CLI 132 项通过 / 0 失败；启用 OpenSCAD 2021.01 后 146 项通过 / 0 失败**。
-- 几何检查内容（全部由解析出的 CSG/几何计算，不硬编码恒真断言）：12 个 `.scad` 括号平衡与解析；底盘 29 个孔/槽（25 圆孔 + 4 槽）的 2D 壁厚/障碍/孔位（最小壁厚 5.18mm；MCU 孔 (33/93,±18)、MCU 板框 x28..98 与托盘前壁/安装耳净距 13/2mm、星型地孔 (-100,50)、ToF 孔 (135,±90)/(98,32)、电池过线孔 (21/-115,50)、Q27 下视仅 1 孔 (112,−55) Ø14）；电池托盘 120×60×74（顶 z=103）、温度过孔贯通前壁；腹部药仓托盘/翻盖 CSG 三维干涉与 0..100° 翻转扫描（6766 采样点 0 侵入、净空 0.5mm/5mm 交错）；ESP32 仓铜柱孔不共面、内角螺柱/盖板孔 (±31.5,±26.5) 距圆角 6.0mm；长臂手部同心/壁厚、肩孔贯通；小件包围盒 z_min=0、电机支架底板螺钉头间隙 2.8mm、立板卡箍孔 x=±22 与加强筋内侧间隙 0.8mm（旧 x=±24 干涉 -1.2mm）、线夹开口 2.83mm/边距 1.9mm；face-gimbal 基座 OD99.3@z330（单边间隙 0.35mm）；以及跨文档一致性（急停/喇叭/仓位置、俯视图左右、README/版本、BOM-001 尺寸、mechanical §2.1 方向、急停待确认残留、PR #21 口径、**Q23/Q26/Q27 确认回填（STM32G431RBT6、云台独立控制器、药盒独立设备外置电池供电无 MCU 扩展接口、避障 ToF+超声前向 3 路+下视 1 路、D_stop=300mm/D_slow=500mm）**、Markdown 表格/围栏）。
+- 运行（不启用 CLI，141 项）：`python hardware/3d/tools/check_scad_geometry.py`
+- 运行（启用 OpenSCAD CLI，155 项）：`python hardware/3d/tools/check_scad_geometry.py --openscad "<openscad 可执行文件路径>"`（如便携版 `%LOCALAPPDATA%\openscad-portable\zipapp\openscad-2021.01\openscad.com`，或设置 `OPENSCAD_BIN` / PATH 中的 `openscad.com`）。
+- 当前结果：**无 CLI 141 项通过 / 0 失败；启用 OpenSCAD 2021.01 后 155 项通过 / 0 失败**（r5 后新增 9 项药盒双模式/文档同步检查；STL 表为 r5 渲染结果，几何未变）。
+- 几何检查内容（全部由解析出的 CSG/几何计算，不硬编码恒真断言）：12 个 `.scad` 括号平衡与解析；底盘 29 个孔/槽（25 圆孔 + 4 槽）的 2D 壁厚/障碍/孔位（最小壁厚 5.18mm；MCU 孔 (33/93,±18)、MCU 板框 x28..98 与托盘前壁/安装耳净距 13/2mm、星型地孔 (-100,50)、ToF 孔 (135,±90)/(98,32)、电池过线孔 (21/-115,50)、Q27 下视仅 1 孔 (112,−55) Ø14）；电池托盘 120×60×74（顶 z=103）、温度过孔贯通前壁；腹部药仓托盘/翻盖 CSG 三维干涉与 0..100° 翻转扫描（6766 采样点 0 侵入、净空 0.5mm/5mm 交错）；ESP32 仓铜柱孔不共面、内角螺柱/盖板孔 (±31.5,±26.5) 距圆角 6.0mm；长臂手部同心/壁厚、肩孔贯通；小件包围盒 z_min=0、电机支架底板螺钉头间隙 2.8mm、立板卡箍孔 x=±22 与加强筋内侧间隙 0.8mm（旧 x=±24 干涉 -1.2mm）、线夹开口 2.83mm/边距 1.9mm；face-gimbal 基座 OD99.3@z330（单边间隙 0.35mm）；以及跨文档一致性（急停/喇叭/仓位置、俯视图左右、README/版本、BOM-001 尺寸、mechanical §2.1 方向、急停待确认残留、PR #21 口径、**Q23/Q26/Q27 确认回填（STM32G431RBT6、云台独立控制器、药盒独立设备外置电池供电无 MCU 扩展接口、避障 ToF+超声前向 3 路+下视 1 路、D_stop=300mm/D_slow=500mm）**、**药盒双模式架构关系（requirements §3.4 / architecture §2.1：独立模式→阿里云默认 / 陪伴模式→Jetson 替代云端、本地存储/查询/提醒、DM-01~DM-07 待确认）**、Markdown 表格/围栏）。
 - 局限：轻量解释器忽略 `rbox/rprism` 圆角（按包围盒处理）、`hull` 按并集近似；**以下 OpenSCAD 渲染与 STL 实测为最终判据**。
 
 ### 6.1.2 OpenSCAD 2021.01 实际渲染结果（12 个 .scad）
