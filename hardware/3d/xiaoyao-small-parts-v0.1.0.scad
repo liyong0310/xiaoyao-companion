@@ -20,21 +20,26 @@ module caster_riser() {
 }
 
 // ---- P-14 电机支架：L 形，夹持 37GB 级减速电机（Ø37 占位） ----
+// 电机轴线沿 y：立板位于 XZ 平面（厚度沿 y），Ø37 夹持孔沿 y 贯穿立板；
+// 底板与立板底面均贴 z=0（无负 z 部分）。
 module motor_bracket() {
     difference() {
         union() {
-            // 底板 70(x) x 40(y) x 4
-            translate([0, 0, 0]) cube([70, 40, 4], center = true);
-            // 立板 4 x 40 x 36
-            translate([-33, 0, 20]) cube([4, 40, 36], center = true);
+            // 底板 70(x) x 40(y) x 4：x -35..35, y -20..20, z 0..4
+            translate([-35, -20, 0]) cube([70, 40, 4]);
+            // 立板位于 XZ 平面（厚 4 沿 y）：x -30..30, y -20..-16, z 4..50
+            translate([-30, -20, 4]) cube([60, 4, 46]);
+            // 两块加强筋（底板与立板之间）
+            translate([-30, -16, 4]) cube([4, 16, 20]);
+            translate([26, -16, 4]) cube([4, 16, 20]);
         }
-        // 电机夹持孔（Ø37 占位，轴沿 y；使用方孔/卡箍简化）
-        translate([-33, 0, 24]) rotate([90, 0, 0]) cylinder(h = 46, d = 37, center = true);
-        // 立板开口/卡箍安装 M3
-        for (zz = [10, 32]) {
-            translate([-30, 0, zz]) rotate([0, 90, 0]) cylinder(h = 12, d = m3_hole_d, center = true);
+        // 电机夹持孔（Ø37 占位，轴线沿 y，贯穿 XZ 立板；孔上下/左右留 >=3.5mm 壁厚）
+        translate([0, -18, 28]) rotate([90, 0, 0]) cylinder(h = 24, d = 37, center = true);
+        // 立板 4x M3 固定/卡箍孔（沿 y 贯穿立板）
+        for (xx = [-24, 24], zz = [14, 40]) {
+            translate([xx, -18, zz]) rotate([90, 0, 0]) cylinder(h = 24, d = m3_hole_d, center = true);
         }
-        // 底板 4x M3 固定孔
+        // 底板 4x M3 固定孔（沿 z 贯穿底板）
         for (xx = [-22, 22], yy = [-12, 12]) {
             translate([xx, yy, -1]) cylinder(h = 8, d = m3_hole_d);
         }
@@ -70,12 +75,14 @@ module chest_led_bezel() {
     }
 }
 
-// ---- 简易线夹（可选） ----
+// ---- 简易线夹（可选），底面贴 z=0 ----
 module cable_clip() {
     difference() {
-        translate([0, 0, 0]) cube([18, 12, 8], center = true);
-        translate([0, 6, 3]) rotate([90, 0, 0]) cylinder(h = 20, d = 6, center = true);
-        translate([0, 0, 0]) cylinder(h = 12, d = 3.2, center = true);
+        translate([0, 0, 4]) cube([18, 12, 8], center = true);  // z 0..8
+        // 线槽（沿 x 贯通，Ø6，中心 z=5，顶部开口）
+        translate([0, 2, 5]) rotate([0, 90, 0]) cylinder(h = 20, d = 6, center = true);
+        // M3 固定孔（沿 z 贯通）
+        translate([0, -4, -1]) cylinder(h = 10, d = 3.2);
     }
 }
 

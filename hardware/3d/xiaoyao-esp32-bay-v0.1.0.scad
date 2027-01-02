@@ -14,10 +14,10 @@ module esp_box() {
     difference() {
         union() {
             rbox(esp_bay_l, esp_bay_w, esp_bay_h, 6);
-            // 四角 M3 安装耳（底部）
+            // 四角 M3 安装耳（底部，底面贴 z=0；局部中心 ±39.5, ±34.5，与孔位同中心）
             for (sx = [-1, 1], sy = [-1, 1]) {
-                translate([sx * esp_bay_l / 2, sy * (esp_bay_w / 2 + 4), 4])
-                    cube([12, 10, 6], center = true);
+                translate([sx * esp_ear_x, sy * esp_ear_y, esp_ear_h / 2])
+                    cube([esp_ear_size, esp_ear_size, esp_ear_h], center = true);
             }
         }
         // 内腔（壁厚 3，顶开口）
@@ -38,10 +38,10 @@ module esp_box() {
         for (xx = [-20, 20], yy = [-16, 16]) {
             translate([xx, yy, 0]) cylinder(h = 6, d = m3_hole_d);
         }
-        // 底部 M3 安装耳孔
+        // 底部 M3 安装耳孔（对齐耳中心；上下各多伸 1mm 贯通）
         for (sx = [-1, 1], sy = [-1, 1]) {
-            translate([sx * (esp_bay_l / 2 + 1), sy * (esp_bay_w / 2 + 1), 5])
-                cylinder(h = 10, d = m3_hole_d, center = true);
+            translate([sx * esp_ear_x, sy * esp_ear_y, -1])
+                cylinder(h = esp_ear_h + 2, d = m3_hole_d);
         }
     }
 }

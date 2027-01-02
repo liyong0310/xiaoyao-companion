@@ -18,7 +18,8 @@ hardware/
 ├── 3d/                     # 阶段 6 前置：OpenSCAD 参数化源文件（大猩猩造型主要结构件）
 │   ├── README.md           # 打印参数/材料/装配说明/缩放/验证状态
 │   ├── common/params.scad  # 共享参数
-│   └── xiaoyao-*.scad      # 底座/躯干/头部/面罩/面部云台/药仓/电池托盘/ESP32 仓/急停座/长臂/小件
+│   ├── xiaoyao-*.scad      # 底座/躯干/头部/面罩/面部云台/药仓/电池托盘/ESP32 仓/急停座/长臂/小件
+│   └── tools/check_scad_geometry.py # 几何/坐标/跨文档一致性自检脚本（不依赖 OpenSCAD）
 ├── prints.md               # 阶段 6（规划）：打印参数与分件说明（当前先在 3d/README.md 与 mechanical.md §4）
 ├── validation.md           # 阶段 6（规划）：样机验证记录模板
 ├── cad/                    # 阶段 6（规划）：如需 STEP/FCStd 等可编辑源
@@ -80,3 +81,4 @@ hardware/
 |---|---|---|---|
 | v0.1 | 2027-01-02 | 初始化目录规划与命名约定（占位） | 外观与版权 |
 | v0.2 | 2027-01-02 | 阶段 3~5 + 3D 前置：按主人最终决定采用原创大猩猩形象；新增 `bom.md`、`wiring.md`、`3d/`（OpenSCAD 参数化源）并更新目录结构、命名词表、验证项与相关文档索引 | 外观与版权 |
+| v0.3 | 2027-01-02 | 按 PR #20 审核修订 H1~H3/M1~M4/L1~L3；新增 `3d/tools/check_scad_geometry.py` 自检脚本；bom/wiring 同步 PR #21 MCU 候选与 CAN/UART 口径 | 外观与版权 |

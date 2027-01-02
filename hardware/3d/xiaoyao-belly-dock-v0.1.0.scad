@@ -19,10 +19,10 @@ module belly_tray() {
             // 托盘主体中心 (70, 0)，x 35..105, y -65..65, z 150..240
             translate([belly_x0 + belly_open_d / 2, 0, belly_z0])
                 rbox(belly_open_d, belly_open_w, belly_open_h, 6);
-            // 前方下铰链耳（左右各一）
-            for (s = [-1, 1]) {
-                translate([belly_x0 + belly_open_d - 4, s * 40, belly_z0 - 2])
-                    rotate([90, 0, 0]) cylinder(h = 12, d = 10, center = true);
+            // 前方下铰链耳（沿 y 交错：-30, 0, +30；与翻盖铰链筒交错，不重合）
+            for (hy = belly_tray_hinge_ys) {
+                translate([belly_hinge_x, hy, belly_hinge_z])
+                    rotate([90, 0, 0]) cylinder(h = belly_hinge_w, d = belly_hinge_od, center = true);
             }
             // 后部 4x M3 安装耳
             for (dy = [-55, 55], dz = [15, 75]) {
@@ -55,10 +55,10 @@ module belly_tray() {
             translate([belly_x0 - 9, dy, belly_z0 + dz])
                 rotate([0, 90, 0]) cylinder(h = 14, d = m3_hole_d);
         }
-        // 铰链销孔
-        for (s = [-1, 1]) {
-            translate([belly_x0 + belly_open_d - 4, s * 40, belly_z0 - 2])
-                rotate([90, 0, 0]) cylinder(h = 20, d = 6, center = true);
+        // 铰链销孔（逐耳贯穿，Ø4.5 供 Ø4 销；两端各多伸 1mm）
+        for (hy = belly_tray_hinge_ys) {
+            translate([belly_hinge_x, hy, belly_hinge_z])
+                rotate([90, 0, 0]) cylinder(h = belly_hinge_w + 2, d = belly_hinge_pin_d, center = true);
         }
     }
 }
@@ -71,19 +71,19 @@ module belly_lid() {
             translate([belly_x0 + belly_open_d - 4, 0, belly_z0 - 4 + (belly_open_h + 8) / 2])
                 rotate([0, 0, 90]) rotate([90, 0, 0])
                     rprism(belly_open_w + 6, belly_open_h + 8, 4, 10);
-            // 底部铰链筒（与托盘铰链耳对位）
-            for (s = [-1, 1]) {
-                translate([belly_x0 + belly_open_d - 2, s * 40, belly_z0 - 2])
-                    rotate([90, 0, 0]) cylinder(h = 12, d = 10, center = true);
+            // 底部铰链筒（沿 y 交错：-45, -15, +15, +45；与托盘耳交错，不重合）
+            for (hy = belly_lid_hinge_ys) {
+                translate([belly_hinge_x, hy, belly_hinge_z])
+                    rotate([90, 0, 0]) cylinder(h = belly_hinge_w, d = belly_hinge_od, center = true);
             }
         }
         // 顶部指扣凹槽
         translate([belly_x0 + belly_open_d - 6, -18, belly_z0 + belly_open_h - 4])
             cube([10, 36, 10]);
-        // 铰链销孔
-        for (s = [-1, 1]) {
-            translate([belly_x0 + belly_open_d - 2, s * 40, belly_z0 - 2])
-                rotate([90, 0, 0]) cylinder(h = 20, d = 6, center = true);
+        // 铰链销孔（逐筒贯穿，Ø4.5 供 Ø4 销；与托盘耳同轴）
+        for (hy = belly_lid_hinge_ys) {
+            translate([belly_hinge_x, hy, belly_hinge_z])
+                rotate([90, 0, 0]) cylinder(h = belly_hinge_w + 2, d = belly_hinge_pin_d, center = true);
         }
         // 可选透气/观察小孔（按需保留/删除）
         for (yy = [-30, -15, 0, 15, 30], zz = [170, 190, 210]) {

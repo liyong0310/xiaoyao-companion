@@ -28,8 +28,8 @@ module face_panel() {
 
 module face_gimbal() {
     union() {
-        // ---- 颈部 pan 基座（z 332..341，Ø90）----
-        translate([0, 0, 332]) cylinder(h = 9, d = 90);
+        // ---- 颈部 pan 基座（z 332..341，与颈部开口同源 neck_hole_d = Ø100）----
+        translate([0, 0, 332]) cylinder(h = 9, d = neck_hole_d);
         // pan 转盘（z 341..347，Ø70）
         translate([0, 0, 341]) cylinder(h = 6, d = 70);
         // 立柱/支架（连接转盘到面部模块，简化 U 形）

@@ -42,6 +42,7 @@ torso_bot_rx = 100; torso_bot_ry = 115;   // z=105
 torso_belly_rx = 105; torso_ry_belly = 120; // z=190
 torso_shoulder_rx = 105; torso_shoulder_ry = 142; // z=300
 torso_top_rx = 95; torso_top_ry = 125;    // z=330
+// 颈部单一参数：躯干顶部开口、头部底部开口、面部云台 pan 基座外径均对齐 Ø100
 neck_hole_d = 100;
 
 // ---- 胯部过渡罩 ----
@@ -99,6 +100,14 @@ belly_z0 = 150;
 belly_x0 = 35;          // 前表面内深
 hinge_z = 150;
 door_open_deg = 100;
+// 腹部药仓下铰链：托盘耳与翻盖筒沿 y 轴交错布置，共用同一销轴
+belly_hinge_x = belly_x0 + belly_open_d - 4; // 101
+belly_hinge_z = belly_z0 - 2;                // 148
+belly_hinge_w = 10;                          // 每个耳/筒沿 y 宽度
+belly_hinge_od = 10;                         // 耳/筒外径
+belly_hinge_pin_d = 4.5;                     // 销轴孔（销 Ø4）
+belly_tray_hinge_ys = [-30, 0, 30];          // 托盘铰链耳中心 y
+belly_lid_hinge_ys = [-45, -15, 15, 45];     // 翻盖铰链筒中心 y（与托盘交错）
 
 // ---- 胸口扬声器 / 左肩 M260C / 出风 ----
 speaker_y = 32;
@@ -113,13 +122,26 @@ exhaust_z1 = 312;
 // ---- 底座内 / 躯干内设备占位 ----
 battery_l = 120; battery_w = 60; battery_h = 80;
 battery_x = -45; battery_y = 0; battery_z = 29;
+// 电池托盘四角安装耳（与 chassis-lower 底板孔同源）：局部中心 (±62, ±32)，底面 z=0
+battery_ear_x = battery_l / 2 + 2;   // 62
+battery_ear_y = battery_w / 2 + 2;   // 32
+battery_ear_size = 18;
+battery_ear_h = 6;
 esp_bay_l = 75; esp_bay_w = 65; esp_bay_h = 53;
+// ESP32 仓四角安装耳：局部中心 (±39.5, ±34.5)，底面 z=0
+esp_ear_x = esp_bay_l / 2 + 2;       // 39.5
+esp_ear_y = esp_bay_w / 2 + 2;       // 34.5
+esp_ear_size = 16;
+esp_ear_h = 6;
 gimbal_bay_l = 60; gimbal_bay_w = 70; gimbal_bay_h = 60;
 
 // ---- 前向避障 / 防跌落 ----
 tof_ys = [-90, 0, 90];
 tof_z = 45;
 tof_d = 14;
+// 前向传感器走线孔 x：左右路在 x=130，中路避开前万向轮槽（x 102.5..157.5）放到 x=90
+tof_wire_x_side = 130;
+tof_wire_x_center = 90;
 
 // ---- 打印/装配 ----
 tol = 0.35;

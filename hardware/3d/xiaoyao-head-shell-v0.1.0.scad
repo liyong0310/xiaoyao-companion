@@ -44,9 +44,9 @@ module head_shell() {
             rotate_extrude(angle = visor_arc)
                 translate([60, visor_z0]) square([70, visor_z1 - visor_z0]);
 
-        // 颈部过线/安装口（底部 Ø90）
+        // 颈部过线/安装口（底部，与躯干/面部云台共用 neck_hole_d = Ø100）
         translate([0, 0, 312])
-            cylinder(h = 32, d = 90);
+            cylinder(h = 32, d = neck_hole_d);
 
         // 鼻孔（2x Ø4.5 沿 x 方向浅孔）
         for (yy = [-6.5, 6.5]) {

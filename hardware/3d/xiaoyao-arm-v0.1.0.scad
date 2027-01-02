@@ -28,15 +28,14 @@ module arm_solid() {
         translate([16, 0, -155]) sphere(r = 21);
         translate([22, 0, -180]) scale([26, 24, 22]) sphere(r = 1);
     }
-    // 三个圆润指节
+    // 三个圆润指节（位于手部底面，略微凸出）
     for (yy = [-12, 0, 12]) {
-        translate([24, yy, -190]) scale([9, 6, 11]) sphere(r = 1);
+        translate([22, yy, -198]) scale([13, 6, 10]) sphere(r = 1);
     }
 }
 
 module arm_hollow() {
-    // 内部中空腔（保留壁厚约 2.5）
-    translate([0, 0, -180]) scale([22, 16, 26]) sphere(r = 1);
+    // 内部中空腔（壁厚 ≥2.5）：各段与外形同心过渡，手部空腔与手部外形同中心 (22,0,-180)
     hull() {
         translate([0, 0, -35]) sphere(r = 21);
         translate([6, 0, -95]) sphere(r = 18);
@@ -45,6 +44,13 @@ module arm_hollow() {
         translate([6, 0, -95]) sphere(r = 18);
         translate([16, 0, -155]) sphere(r = 16);
     }
+    // 腕部过渡（外壳在 (16,0,-155) r21 至手部椭球之间；内腔留 ≥3mm 壁厚）
+    hull() {
+        translate([16, 0, -155]) sphere(r = 15);
+        translate([22, 0, -175]) sphere(r = 14);
+    }
+    // 手部内腔：与外形同心（外形中心 (22,0,-180)，半径 26/24/22 → 内腔 20/16/15，壁厚 ≥6）
+    translate([22, 0, -180]) scale([20, 16, 15]) sphere(r = 1);
 }
 
 module arm() {
@@ -53,11 +59,11 @@ module arm() {
         arm_hollow();
         // 肩部 2x M3 固定孔（用于固定在躯干肩部加强座）
         for (yy = [-12, 12]) {
-            translate([0, yy, -8]) rotate([0, 0, 0]) cylinder(h = 30, d = m3_hole_d, center = true);
+            translate([0, yy, -8]) cylinder(h = 30, d = m3_hole_d, center = true);
         }
-        // 指缝
+        // 指缝（手部底面指节之间）
         for (yy = [-6, 6]) {
-            translate([24, yy, -194]) rotate([0, 90, 0]) cylinder(h = 30, d = 3, center = true);
+            translate([22, yy, -204]) rotate([0, 90, 0]) cylinder(h = 34, d = 3, center = true);
         }
     }
 }

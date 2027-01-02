@@ -11,10 +11,10 @@ module battery_tray() {
     difference() {
         union() {
             translate([0, 0, 0]) rbox(battery_l, battery_w, battery_h, 8);
-            // 四角 M3 安装耳
+            // 四角 M3 安装耳（局部中心 ±62, ±32，底面贴 z=0，与 chassis-lower 孔位同源）
             for (sx = [-1, 1], sy = [-1, 1]) {
-                translate([sx * (battery_l / 2), sy * (battery_w / 2 + 5), 4])
-                    cube([16, 12, 6], center = true);
+                translate([sx * battery_ear_x, sy * battery_ear_y, battery_ear_h / 2])
+                    cube([battery_ear_size, battery_ear_size, battery_ear_h], center = true);
             }
         }
         // 内腔（壁厚 3，顶开口）
@@ -37,10 +37,10 @@ module battery_tray() {
         // 温度采样/线束过孔
         translate([battery_l / 2 - 20, 0, 20])
             rotate([0, 90, 0]) cylinder(h = 12, d = 8);
-        // 安装耳孔 M3
+        // 安装耳孔 M3（对齐耳中心；上下各多伸 1mm 贯通，避免与耳底面共面）
         for (sx = [-1, 1], sy = [-1, 1]) {
-            translate([sx * (battery_l / 2), sy * (battery_w / 2 + 6), 7])
-                cylinder(h = 12, d = m3_hole_d, center = true);
+            translate([sx * battery_ear_x, sy * battery_ear_y, -1])
+                cylinder(h = battery_ear_h + 2, d = m3_hole_d);
         }
     }
 }
