@@ -18,6 +18,7 @@
 - **编码与时间**：响应 `Content-Type: application/json; charset=utf-8`；时间一律使用 ISO-8601 UTC 格式（如 `2026-12-31T09:00:00Z`）；响应显式设置 `Content-Length`。
 - **版本说明**：API 版本为 `/api/v1`；`version` 为服务版本号；一期 `firmwareVersion` 与 `/health` 返回的 `version` 同源。
 - **后续规划**：WebSocket / MQTT 等推送方式留待二期评估与实现。
+- **药盒协议**：药盒 ESP32 ↔ Jetson 的局域网 MQTT 协议见 `docs/protocol-medicine.md`（独立命名空间 `xiaoyao/medicine/<boxId>/...`，不属于本 HTTP 契约）。
 
 ## 2. 鉴权
 
