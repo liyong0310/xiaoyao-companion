@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>陪伴机器人硬件选型与需求确认单</title>
+<style>
+  @page { size: A4 landscape; margin: 10mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "Microsoft YaHei", "PingFang SC", sans-serif; font-size: 10.5px; color: #1f2937; margin: 0; padding: 8px 10px; background: #fff; }
+  h1 { font-size: 17px; margin: 0 0 2px; color: #0f766e; }
+  .sub { font-size: 9.5px; color: #555; margin-bottom: 6px; }
+  .cols { display: grid; grid-template-columns: 0.92fr 1.25fr; gap: 10px; }
+  .card { border: 1px solid #cbd5e1; border-radius: 6px; padding: 6px 8px; margin-bottom: 6px; break-inside: avoid; }
+  h2 { font-size: 12px; margin: 0 0 4px; color: #0f766e; border-bottom: 1px solid #99f6e4; padding-bottom: 2px; }
+  table { width: 100%; border-collapse: collapse; }
+  td { vertical-align: top; padding: 2.5px 3px; border-bottom: 1px solid #e5e7eb; }
+  td.k { width: 26%; font-weight: 600; color: #111827; }
+  .rec { color: #b45309; font-weight: 700; }
+  .box { display: inline-block; width: 9px; height: 9px; border: 1px solid #374151; margin-right: 2px; vertical-align: -1px; }
+  .blank { display: inline-block; border-bottom: 1px dotted #374151; min-width: 46px; }
+  .note { font-size: 9px; color: #4b5563; margin-top: 4px; line-height: 1.5; }
+  .footer { margin-top: 4px; border: 1px dashed #0f766e; padding: 5px 7px; border-radius: 5px; font-size: 9.5px; background: #f0fdfa; }
+  ul { margin: 2px 0 0 14px; padding: 0; }
+  li { margin: 1px 0; }
+  @media print { body { padding: 0; } }
+</style>
+</head>
+<body>
+  <h1>陪伴机器人「小药」硬件选型与需求确认单</h1>
+  <div class="sub">对应：docs/design/requirements.md §7（Q-01~Q-17）与 firmware/docs/interfaces.md §11（Q01~Q22）　|　<span class="rec">★</span> 为推荐默认；在 □ 打勾或补充；填好发到「项目总管」Home Chat 或告知助手。</div>
+
+  <div class="cols">
+    <div>
+      <div class="card">
+        <h2>A. 产品与外观偏好（需你本人决定）</h2>
+        <table>
+          <tr><td class="k">A1 尺寸与摆放<br>Q-01</td><td><span class="box"></span><span class="rec">★ 桌面级小型机器人</span>（尺寸/重量：<span class="blank"></span>）<br><span class="box"></span>地面移动　<span class="box"></span>其他：<span class="blank"></span></td></tr>
+          <tr><td class="k">A2 成本预算<br>Q-02</td><td><span class="box"></span><span class="rec">★ 复用现有 Jetson/M260C/喇叭/摄像头，新增按性价比</span><br><span class="box"></span>预算上限：<span class="blank"></span> 元</td></tr>
+          <tr><td class="k">A3 电池方案<br>Q-03</td><td><span class="box"></span><span class="rec">★ 带 BMS 可充电锂电组 + 独立充电口</span>（建议 3S/4S；容量：<span class="blank"></span>）<br><span class="box"></span>可拆换电池　<span class="box"></span>其他：<span class="blank"></span></td></tr>
+          <tr><td class="k">A4 相机造型<br>Q-04</td><td><span class="box"></span><span class="rec">★ 复古相机风格、必须原创、无品牌特征</span><br>比例/配色/材质补充：<span class="blank" style="min-width:120px"></span></td></tr>
+          <tr><td class="k">A5 物理急停<br>Q-05</td><td><span class="box"></span><span class="rec">★ 独立物理急停按钮（锁存式，顶部/侧面显眼、单手可达）</span>　位置：<span class="blank"></span><br><span class="box"></span>其他：<span class="blank"></span></td></tr>
+          <tr><td class="k">A6 药盒联动<br>Q-06</td><td><span class="box"></span><span class="rec">★ 本期不实现，仅架构预留扩展</span>　<span class="box"></span>本期接入：<span class="blank"></span></td></tr>
+          <tr><td class="k">A7 快门键<br>Q-12</td><td><span class="box"></span><span class="rec">★ 保留</span>（用途：装饰 / 拍照 / 唤醒：<span class="blank"></span>）　<span class="box"></span>取消</td></tr>
+          <tr><td class="k">A8 开源许可证<br>Q-13</td><td><span class="box"></span><span class="rec">★ 暂按「内部资料，保留所有权利」</span>　<span class="box"></span>CERN-OHL　<span class="box"></span>CC-BY　<span class="box"></span>CC-BY-SA　<span class="box"></span>MIT　<span class="box"></span>其他：<span class="blank"></span></td></tr>
+          <tr><td class="k">A9 状态显示<br>Q-14</td><td><span class="box"></span><span class="rec">★ 先加简单指示灯（OLED 可选、优先级低）</span>　<span class="box"></span>加 OLED 屏　<span class="box"></span>不加</td></tr>
+        </table>
+      </div>
+      <div class="card">
+        <h2>C. 其他待定（可稍后决定）</h2>
+        <ul>
+          <li><span class="box"></span>关机重新上电后是否开启 Linger 自启（当前 Linger=no，上电后需登录/手动启动）</li>
+          <li><span class="box"></span>自动更新网络问题（当前网络 github.com 不可达导致 APP 检查更新超时）后续处理方式</li>
+          <li><span class="box"></span>低危改进项是否安排小任务（memory/followup-lows.md A~F 组）</li>
+        </ul>
+      </div>
+    </div>
+
+    <div>
+      <div class="card">
+        <h2>B. 技术选型（可整体按推荐默认）　<span style="font-weight:400"><span class="box"></span><span class="rec">B 全部按推荐默认执行</span></span></h2>
+        <table>
+          <tr><td class="k">B1 Jetson 型号<br>Q-07</td><td><span class="rec">★ 按板端实读结果确认</span>（历史配置显示为 Jetson Orin NX 开发套件；以实测为准）　<span class="box"></span>其他：<span class="blank"></span></td></tr>
+          <tr><td class="k">B2 底盘/电机/MCU<br>Q-08,Q04,Q02,Q01</td><td><span class="rec">★ 两轮差速 + 万向支撑 + 带编码器电机</span>；MCU 由硬件嵌入式给候选后确认（预留 SWD/UART 调试口）</td></tr>
+          <tr><td class="k">B3 通信接口<br>Q-15,Q03</td><td><span class="rec">★ 优先 CAN 标准帧 500 kbit/s；原型可 UART 115200 8N1 3.3V TTL</span>（RS-485 备选）　<span class="box"></span>只用 UART　<span class="box"></span>只用 CAN</td></tr>
+          <tr><td class="k">B4 云台舵机<br>Q-08a,Q10</td><td><span class="rec">★ 优先串行总线舵机（可回读角度/电流）；原型可用 PWM + 机械限位</span>　<span class="box"></span>只用 PWM</td></tr>
+          <tr><td class="k">B5 云台失联/急停<br>Q-17,Q12</td><td><span class="rec">★ 失联保持当前位置、不卸力（防摄像头坠落）；急停锁存并保持位置</span>　<span class="box"></span>失联回中</td></tr>
+          <tr><td class="k">B6 避障传感器<br>Q-09,Q13</td><td><span class="rec">★ 前向 ToF/超声波 1~3 路 + 防跌落，阈值 30~50cm 起步</span>（防撞条可选）</td></tr>
+          <tr><td class="k">B7 限速/方向符号<br>Q-10,Q05,Q22</td><td><span class="rec">★ 默认 0.2 m/s（硬上限 0.5 m/s）、单次 3 秒/50cm 自动停；底盘/云台方向符号保持现状、上层取反</span>　<span class="box"></span>统一符号</td></tr>
+          <tr><td class="k">B8 急停/ARM 策略<br>Q-05,Q08,Q09</td><td><span class="rec">★ 锁存式物理急停 + 上电 SAFE + 显式 ARM；CLEAR_ESTOP 需物理复位后生效</span>　<span class="box"></span>允许远程清除</td></tr>
+          <tr><td class="k">B9 ESP32/MQTT<br>Q-11,Q14,Q15,Q16</td><td><span class="rec">★ ESP32 常电 + 光耦隔离继电器（脉冲 0.8s 可配）；主题 xiaoyao/power + /status；broker 不放 Jetson；TLS+鉴权；QoS1；status retained+LWT；冷却 5s；不自动重试</span></td></tr>
+          <tr><td class="k">B10 云台 ACK 架构<br>Q21</td><td><span class="rec">★ 独立 GIMBAL_ACK（0x402/0x93）+ 双节点监听全局急停 0x103/0x104</span>　<span class="box"></span>单节点应答/经底盘转发</td></tr>
+          <tr><td class="k">B11 主电源切断<br>Q17</td><td><span class="rec">★ 不需要，v0.1 仅模拟电源键脉冲</span>　<span class="box"></span>需要（另行安全评估）</td></tr>
+          <tr><td class="k">B12 OTA/版本<br>Q20</td><td><span class="rec">★ v0.1 不含 OTA，仅预留版本上报字段</span>　<span class="box"></span>需要 OTA</td></tr>
+          <tr><td class="k">B13 连接器/集成<br>Q18,Q19</td><td><span class="rec">★ 后续随结构与「终端开发」对齐（预留调试串口/USB 与线束）</span>　<span class="box"></span>特殊要求：<span class="blank"></span></td></tr>
+          <tr><td class="k">B14 堵转/过流阈值<br>Q06</td><td><span class="rec">★ 选型后实机标定；故障锁存需人工清除</span>　<span class="box"></span>自动恢复</td></tr>
+        </table>
+      </div>
+      <div class="footer">
+        <b>回复模板（复制发到「项目总管」Home Chat）：</b><br>
+        已审阅并确认确认单：A 产品偏好：A1 桌面级（尺寸偏好：____）；A2 复用现有+性价比（预算：____）；A3 按推荐；A4 按推荐（补充：____）；A5 独立物理急停（位置：____）；A6 本期不接药盒；A7 保留快门键；A8 暂按内部资料保留所有权利；A9 按推荐。<br>
+        B 技术项：[✓] 全部按推荐默认（B1 按板端实读结果）。<br>
+        C 其他：Linger 自启 [是/否/暂缓]；自动更新网络问题 [暂缓/后续处理]；低危小任务 [暂缓/安排]。<br>
+        请硬件嵌入式冻结接口契约 v0.2 并进入实现；外观与版权继续阶段 3-5。
+      </div>
+    </div>
+  </div>
+</body>
+</html>
