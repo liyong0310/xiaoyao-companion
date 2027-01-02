@@ -36,7 +36,7 @@ import time
 import uuid
 from typing import Callable
 
-from . import remote
+from . import medicine_store, remote
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +58,14 @@ REMINDER_RETRY_INTERVAL_SEC = 0.5
 ACCEPTED_STALE_WARN_SEC = 120.0
 HEARTBEAT_TIMEOUT_SEC = 3 * KEEPALIVE_SEC
 TIME_SYNC_VALID_UNTIL_SEC = 300
+DEFAULT_CATCHUP_MAX_ITEMS = 5
+MIN_CATCHUP_MAX_ITEMS = 1
+MAX_CATCHUP_MAX_ITEMS = 10
+CATCHUP_ACK_RETRY_AFTER_MS = 1000
+STORE_MAINTENANCE_INTERVAL_SEC = 24 * 3600
+PENDING_BACKLOG_WARN_THRESHOLD = 1000
+SHUTDOWN_TOTAL_BUDGET_SEC = 5.0
+SYNC_STOP_BUDGET_SEC = 3.0
 
 DEFAULT_CLIENT_ID = "xiaoyao-companion"
 MAX_CLIENT_ID_LEN = 64
@@ -113,6 +121,8 @@ TTS_TEMPLATE_ENV = "XIAOYAO_MEDICINE_TTS_TEMPLATE"
 PLAYED_RECEIPT_ENV = "XIAOYAO_MEDICINE_PLAYED_RECEIPT"
 LOG_REDACT_ENV = "XIAOYAO_MEDICINE_LOG_REDACT"
 TIME_SYNC_INTERVAL_ENV = "XIAOYAO_MEDICINE_TIME_SYNC_INTERVAL_SEC"
+CATCHUP_MAX_ITEMS_ENV = "XIAOYAO_MEDICINE_CATCHUP_MAX_ITEMS"
+SYNC_ENABLE_ENV = "XIAOYAO_MEDICINE_SYNC_ENABLE"
 
 # ---------------------------------------------------------------------------
 # 主题与校验
@@ -131,6 +141,28 @@ SUBSCRIBE_TOPICS = tuple(
     (f"{TOPIC_PREFIX}/+/{channel}", QOS) for channel in CHANNEL_TYPES
 )
 
+# 离线补传扩展主题（13.12）：仅在本地存储启用时订阅/处理
+SYNC_HELLO_CHANNEL = "sync/hello"
+SYNC_BATCH_CHANNEL = "sync/batch"
+SYNC_ACK_CHANNEL = "sync/ack"
+SYNC_REQUEST_CHANNEL = "sync/request"
+SYNC_CHANNEL_TYPES = {
+    SYNC_HELLO_CHANNEL: "sync.hello",
+    SYNC_BATCH_CHANNEL: "sync.batch",
+}
+SYNC_SUBSCRIBE_TOPICS = (
+    (f"{TOPIC_PREFIX}/+/sync/hello", QOS),
+    (f"{TOPIC_PREFIX}/+/sync/batch", QOS),
+)
+CATCHUP_ITEM_CHANNELS = frozenset({"event", "reminder/triggered"})
+EVENT_CLOUD_TYPE_MAP = {
+    "pill_taken": "taken",
+    "button_pressed": "taken",
+    "refill": "refill",
+    "missed": "missed",
+}
+DEVICE_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
 BOX_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
 EVENT_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
@@ -145,6 +177,8 @@ KNOWN_EVENTS = frozenset({
     "slot_closed",
     "pill_taken",
     "button_pressed",
+    "refill",
+    "missed",
     "low_battery",
     "battery_recovered",
     "error",
@@ -218,6 +252,7 @@ class MedicineConfig:
     played_receipt: bool = True
     log_redact: bool = True
     time_sync_interval_sec: float = float(DEFAULT_TIME_SYNC_INTERVAL_SEC)
+    catchup_max_items: int = DEFAULT_CATCHUP_MAX_ITEMS
 
 
 def _env_str(env, name: str) -> str:
@@ -432,6 +467,13 @@ def load_medicine_config(environ=None) -> MedicineConfig | None:
         0,
         MAX_TIME_SYNC_INTERVAL_SEC,
     )
+    catchup_max_items = _parse_int_flag(
+        env,
+        CATCHUP_MAX_ITEMS_ENV,
+        DEFAULT_CATCHUP_MAX_ITEMS,
+        MIN_CATCHUP_MAX_ITEMS,
+        MAX_CATCHUP_MAX_ITEMS,
+    )
 
     return MedicineConfig(
         host=host,
@@ -449,6 +491,7 @@ def load_medicine_config(environ=None) -> MedicineConfig | None:
         played_receipt=played_receipt,
         log_redact=log_redact,
         time_sync_interval_sec=float(time_sync_interval),
+        catchup_max_items=catchup_max_items,
     )
 
 
@@ -472,7 +515,7 @@ def parse_topic(topic: str) -> tuple[str, str] | None:
     if not BOX_ID_RE.fullmatch(box_id):
         return None
     channel = "/".join(parts[3:])
-    if channel not in CHANNEL_TYPES:
+    if channel not in CHANNEL_TYPES and channel not in SYNC_CHANNEL_TYPES:
         return None
     return box_id, channel
 
@@ -836,6 +879,418 @@ def build_time_sync_payload(
 
 
 # ---------------------------------------------------------------------------
+# 离线补传（sync/*）纯函数：校验、载荷构造、事件归一化
+# ---------------------------------------------------------------------------
+def validate_sync_envelope(
+    payload,
+    *,
+    topic_box_id: str,
+    channel: str,
+    allowed_box_ids: tuple[str, ...] = (),
+) -> MedicineEnvelope:
+    """sync/hello、sync/batch 外层/关键标识校验；失败应丢弃且不回 ack。"""
+    if not isinstance(payload, dict):
+        raise MedicineValidationError("载荷须为 JSON 对象")
+    expected_type = SYNC_CHANNEL_TYPES.get(channel)
+    if expected_type is None:
+        raise UnknownMessageTypeError("未知 sync 频道")
+    schema_version = payload.get("schemaVersion")
+    if not _is_int(schema_version):
+        raise MedicineValidationError("schemaVersion 缺失或类型错误")
+    if schema_version != SCHEMA_VERSION:
+        raise MedicineValidationError("schemaVersion 不受支持")
+    msg_id = payload.get("msgId")
+    if not isinstance(msg_id, str) or not ID_RE.fullmatch(msg_id):
+        raise MedicineValidationError("msgId 缺失或格式非法")
+    msg_type = payload.get("type")
+    if (
+        not isinstance(msg_type, str)
+        or not msg_type
+        or len(msg_type) > 64
+        or CONTROL_RE.search(msg_type)
+    ):
+        raise MedicineValidationError("type 缺失或格式非法")
+    if msg_type != expected_type:
+        raise UnknownMessageTypeError("type 与主题频道不匹配")
+    box_id = payload.get("boxId")
+    if not isinstance(box_id, str) or not BOX_ID_RE.fullmatch(box_id):
+        raise MedicineValidationError("boxId 缺失或格式非法")
+    if box_id != topic_box_id:
+        raise MedicineValidationError("boxId 与主题不一致")
+    if allowed_box_ids and box_id not in allowed_box_ids:
+        raise MedicineValidationError("boxId 不在白名单")
+    ts = payload.get("ts")
+    if (
+        not isinstance(ts, str)
+        or len(ts) > 40
+        or CONTROL_RE.search(ts)
+        or parse_utc_timestamp(ts) is None
+    ):
+        raise MedicineValidationError("ts 缺失或不是合法 UTC 时间戳")
+    return MedicineEnvelope(
+        topic_box_id=topic_box_id,
+        channel=channel,
+        msg_type=expected_type,
+        msg_id=msg_id,
+        box_id=box_id,
+        ts=ts,
+        reminder_id=None,
+    )
+
+
+def parse_sync_hello(payload: dict) -> dict:
+    """校验并归一化 sync/hello 业务字段（外层已校验）。"""
+    device_id = payload.get("deviceId")
+    if (
+        not isinstance(device_id, str)
+        or not DEVICE_ID_RE.fullmatch(device_id)
+    ):
+        raise MedicineValidationError("deviceId 缺失或非法")
+    cache = payload.get("cache")
+    if not isinstance(cache, dict):
+        raise MedicineValidationError("cache 缺失或非法")
+    values = {}
+    for key in ("fromSeq", "toSeq", "pendingCount"):
+        value = cache.get(key)
+        if not _is_int(value) or value < 0:
+            raise MedicineValidationError(f"cache.{key} 缺失或非法")
+        values[key] = value
+    if values["fromSeq"] > values["toSeq"]:
+        raise MedicineValidationError("cache.fromSeq 大于 toSeq")
+    for key in ("oldestTs", "newestTs"):
+        if key in cache and cache[key] is not None:
+            if (
+                not isinstance(cache[key], str)
+                or parse_utc_timestamp(cache[key]) is None
+            ):
+                raise MedicineValidationError(f"cache.{key} 不是合法 UTC 时间戳")
+    max_batch = payload.get("maxBatchItems")
+    if max_batch is not None:
+        if not _is_int(max_batch) or not 1 <= max_batch <= MAX_CATCHUP_MAX_ITEMS:
+            raise MedicineValidationError("maxBatchItems 非法")
+    max_payload = payload.get("maxPayloadBytes")
+    if max_payload is not None:
+        if not _is_int(max_payload) or not 1 <= max_payload <= MAX_PAYLOAD_BYTES:
+            raise MedicineValidationError("maxPayloadBytes 非法")
+    channels = payload.get("channels")
+    if channels is not None:
+        if not isinstance(channels, list) or any(
+            not isinstance(item, str)
+            or not item
+            or len(item) > 32
+            or CONTROL_RE.search(item)
+            for item in channels
+        ):
+            raise MedicineValidationError("channels 非法")
+    fw_version = _opt_str(payload, "fwVersion", 32)
+    protocol_version = _opt_str(payload, "protocolVersion", 16)
+    ts_source = _opt_str(payload, "tsSource", 16)
+    if ts_source is not None and ts_source not in ("synced", "unsynced"):
+        raise MedicineValidationError("tsSource 非法")
+    return {
+        "device_id": device_id,
+        "from_seq": values["fromSeq"],
+        "to_seq": values["toSeq"],
+        "pending_count": values["pendingCount"],
+        "oldest_ts": cache.get("oldestTs"),
+        "newest_ts": cache.get("newestTs"),
+        "max_batch_items": max_batch,
+        "max_payload_bytes": max_payload,
+        "channels": channels or [],
+        "fw_version": fw_version,
+        "protocol_version": protocol_version,
+        "ts_source": ts_source,
+    }
+
+
+def validate_sync_batch_structure(
+    payload: dict, *, max_items: int
+) -> tuple[dict | None, str | None]:
+    """校验 sync/batch 批次结构（允许稀疏 cacheSeq）；返回 (结构, 错误码)。"""
+    items = payload.get("items")
+    if not isinstance(items, list) or not items:
+        return None, "invalid_items"
+    count = payload.get("count")
+    from_seq = payload.get("fromSeq")
+    to_seq = payload.get("toSeq")
+    if not _is_int(count) or not _is_int(from_seq) or not _is_int(to_seq):
+        return None, "invalid_batch_fields"
+    if count != len(items):
+        return None, "count_mismatch"
+    if count < 1 or count > max_items:
+        return None, "too_many_items"
+    if from_seq < 1 or to_seq < 1 or from_seq > to_seq:
+        return None, "invalid_range"
+    previous: int | None = None
+    for item in items:
+        if not isinstance(item, dict):
+            return None, "invalid_item"
+        cache_seq = item.get("cacheSeq")
+        channel = item.get("channel")
+        item_payload = item.get("payload")
+        if not _is_int(cache_seq) or cache_seq < 1:
+            return None, "invalid_cache_seq"
+        if previous is not None and cache_seq <= previous:
+            return None, "cache_seq_not_increasing"
+        previous = cache_seq
+        if not isinstance(channel, str) or not channel:
+            return None, "invalid_channel"
+        if not isinstance(item_payload, dict):
+            return None, "invalid_payload"
+    if (
+        from_seq != items[0]["cacheSeq"]
+        or to_seq != items[-1]["cacheSeq"]
+    ):
+        return None, "range_mismatch"
+    return {
+        "count": count,
+        "from_seq": from_seq,
+        "to_seq": to_seq,
+        "items": items,
+    }, None
+
+
+def extract_rejected_item_results(
+    items, reason: str
+) -> list[dict]:
+    """从结构非法的批次中提取可报告的 rejected 项（脱敏，仅 ID/序号/状态）。"""
+    results: list[dict] = []
+    if not isinstance(items, list):
+        return results
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        cache_seq = item.get("cacheSeq")
+        if not _is_int(cache_seq) or cache_seq < 0:
+            continue
+        channel = item.get("channel")
+        channel_text = (
+            CONTROL_RE.sub("", channel)[:32]
+            if isinstance(channel, str)
+            else ""
+        )
+        item_payload = item.get("payload")
+        raw_msg_id = (
+            item_payload.get("msgId")
+            if isinstance(item_payload, dict)
+            else None
+        )
+        msg_id = (
+            CONTROL_RE.sub("", raw_msg_id)[:MAX_MESSAGE_ID]
+            if isinstance(raw_msg_id, str)
+            else ""
+        )
+        results.append(
+            {
+                "cacheSeq": cache_seq,
+                "channel": channel_text,
+                "msgId": msg_id,
+                "status": "rejected",
+                "reason": reason,
+            }
+        )
+    return results
+
+
+def build_sync_ack_payload(
+    box_id: str,
+    batch_id: str,
+    acked_seq: int,
+    *,
+    accepted: int = 0,
+    duplicate: int = 0,
+    conflict: int = 0,
+    rejected: int = 0,
+    error: int = 0,
+    results: list[dict] | None = None,
+    next_seq: int | None = None,
+    retry_after_ms: int | None = None,
+    now: datetime | None = None,
+    msg_id: str | None = None,
+) -> dict:
+    """构造紧凑 sync/ack：results[] 仅列非 accepted 项，全部 accepted 时省略。"""
+    moment = now or datetime.now(timezone.utc)
+    payload: dict = {
+        "schemaVersion": SCHEMA_VERSION,
+        "msgId": msg_id or _new_message_id("cmp-syncack"),
+        "type": "sync.ack",
+        "boxId": box_id,
+        "ts": format_utc(moment),
+        "batchId": batch_id,
+        "ackedSeq": int(acked_seq),
+        "acceptedCount": int(accepted),
+        "duplicateCount": int(duplicate),
+        "conflictCount": int(conflict),
+        "rejectedCount": int(rejected),
+        "errorCount": int(error),
+    }
+    if next_seq is not None:
+        payload["nextSeq"] = int(next_seq)
+    if results:
+        payload["results"] = results
+    if retry_after_ms is not None and error > 0:
+        payload["retryAfterMs"] = int(retry_after_ms)
+    return payload
+
+
+def encode_sync_ack_payload(payload: dict) -> bytes:
+    return json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+
+
+def fit_sync_ack_payload(payload: dict) -> bytes | None:
+    """确保 sync/ack 序列化后 ≤4096 字节；超限时先省 retryAfterMs 再从尾部截断 results。
+
+    修改传入 payload；返回可发布字节或 None（极端仍超限）。
+    """
+    data = encode_sync_ack_payload(payload)
+    if len(data) <= MAX_PAYLOAD_BYTES:
+        return data
+    if "retryAfterMs" in payload:
+        payload.pop("retryAfterMs", None)
+        data = encode_sync_ack_payload(payload)
+        if len(data) <= MAX_PAYLOAD_BYTES:
+            return data
+    results = payload.get("results")
+    if isinstance(results, list):
+        while results and len(data) > MAX_PAYLOAD_BYTES:
+            results.pop()
+            if not results:
+                payload.pop("results", None)
+            data = encode_sync_ack_payload(payload)
+        if len(data) <= MAX_PAYLOAD_BYTES:
+            return data
+    return None
+
+
+def build_sync_request_payload(
+    box_id: str,
+    *,
+    from_seq: int,
+    to_seq: int,
+    reason: str = "gap_detected",
+    now: datetime | None = None,
+    cmd_id: str | None = None,
+    msg_id: str | None = None,
+) -> dict:
+    moment = now or datetime.now(timezone.utc)
+    return {
+        "schemaVersion": SCHEMA_VERSION,
+        "msgId": msg_id or _new_message_id("cmp-syncreq"),
+        "type": "sync.request",
+        "boxId": box_id,
+        "ts": format_utc(moment),
+        "cmdId": cmd_id or _new_message_id("cmd-syncreq"),
+        "fromSeq": int(from_seq),
+        "toSeq": int(to_seq),
+        "validUntil": format_utc(
+            moment + timedelta(seconds=TIME_SYNC_VALID_UNTIL_SEC)
+        ),
+        "reason": reason,
+    }
+
+
+def map_event_to_cloud_type(raw_event: str) -> str:
+    return EVENT_CLOUD_TYPE_MAP.get(raw_event, "other")
+
+
+def build_event_input_from_message(
+    msg: MedicineMessage,
+    *,
+    source: str = "box_mqtt",
+    cache_seq: int | None = None,
+    device_id: str | None = None,
+):
+    """把已校验的 v1 频道消息归一化为本地 events 行输入（脱敏由存储层负责）。"""
+    payload = msg.payload
+    ts_source = (
+        payload.get("tsSource")
+        if payload.get("tsSource") in ("synced", "unsynced")
+        else "unsynced"
+    )
+    if msg.channel == "reminder/triggered":
+        raw_event = "reminder.triggered"
+        event_type = "reminded"
+        detail = {
+            "doseText": payload.get("doseText"),
+            "reminderId": payload.get("reminderId"),
+            "scheduleId": payload.get("scheduleId"),
+            "source": payload.get("source"),
+            "localAlert": payload.get("localAlert"),
+            "rawEvent": raw_event,
+            "schemaVersion": payload.get("schemaVersion", 1),
+            "tsSource": ts_source,
+        }
+        if "displayText" in payload:
+            detail["displayText"] = payload.get("displayText")
+        detail = {key: value for key, value in detail.items() if value is not None}
+        reminder_id = payload.get("reminderId")
+        schedule_id = payload.get("scheduleId")
+    else:
+        raw_event = payload.get("event")
+        event_type = map_event_to_cloud_type(raw_event)
+        base_detail = (
+            payload.get("detail")
+            if isinstance(payload.get("detail"), dict)
+            else {}
+        )
+        detail = dict(base_detail)
+        detail.setdefault("rawEvent", raw_event)
+        detail.setdefault("schemaVersion", payload.get("schemaVersion", 1))
+        detail.setdefault("tsSource", ts_source)
+        raw_reminder = payload.get("reminderId")
+        if not isinstance(raw_reminder, str):
+            raw_reminder = detail.get("reminderId")
+        reminder_id = raw_reminder if isinstance(raw_reminder, str) else None
+        raw_schedule = payload.get("scheduleId")
+        if not isinstance(raw_schedule, str):
+            raw_schedule = detail.get("scheduleId")
+        schedule_id = raw_schedule if isinstance(raw_schedule, str) else None
+    if cache_seq is not None:
+        detail["cacheSeq"] = cache_seq
+        detail["catchup"] = True
+    if source == "box_catchup":
+        raw_channel = "sync.batch"
+    elif source == "cloud_sync":
+        raw_channel = "cloud"
+    else:
+        raw_channel = msg.channel
+    event_id = payload.get("eventId")
+    if not isinstance(event_id, str) or not event_id:
+        event_id = None
+    med_name = payload.get("medName")
+    if not isinstance(med_name, str):
+        med_name = None
+    raw_version = payload.get("version")
+    version = (
+        raw_version
+        if _is_int(raw_version) and raw_version >= 1
+        else 1
+    )
+    return medicine_store.EventInput(
+        box_id=msg.box_id,
+        msg_id=msg.msg_id,
+        msg_id_synth=0,
+        event_id=event_id,
+        type=event_type,
+        raw_channel=raw_channel,
+        raw_event=raw_event,
+        ts=msg.ts,
+        ts_source=ts_source,
+        compartment=payload.get("slot"),
+        medicine=med_name,
+        detail=detail,
+        reminder_id=reminder_id,
+        schedule_id=schedule_id,
+        seq=payload.get("seq"),
+        source=source,
+        version=version,
+        device_id=device_id,
+    )
+
+
+# ---------------------------------------------------------------------------
 # 幂等去重 LRU（64 条 / 10 分钟，仅内存）
 # ---------------------------------------------------------------------------
 class DedupeCache:
@@ -987,10 +1442,14 @@ class MedicineMqttService:
         clock: Callable[[], float] | None = None,
         wall_clock: Callable[[], datetime] | None = None,
         worker_interval: float | None = None,
+        store: medicine_store.MedicineStore | None = None,
+        sync_engine=None,
     ):
         self.config = config
         self._controller = controller
         self._client = client
+        self._store = store
+        self._sync_engine = sync_engine
         self._clock = clock or time.monotonic
         self._wall_clock = wall_clock or (
             lambda: datetime.now(timezone.utc)
@@ -1012,6 +1471,7 @@ class MedicineMqttService:
         self._known_box_ids: set[str] = set(config.box_ids)
         self._synced_box_ids: set[str] = set()
         self._last_time_sync: float | None = None
+        self._last_store_maintenance: float | None = self._clock()
         self._throttle: dict[str, float] = {}
 
         self._pending_retries: list[_PendingReminder] = []
@@ -1043,6 +1503,18 @@ class MedicineMqttService:
             "plan_state_ignored": 0,
             "results_published": 0,
             "time_sync_published": 0,
+            "store_errors": 0,
+            "sync_hello": 0,
+            "catchup_batches": 0,
+            "catchup_items": 0,
+            "catchup_accepted": 0,
+            "catchup_duplicate": 0,
+            "catchup_conflict": 0,
+            "catchup_rejected": 0,
+            "catchup_error": 0,
+            "catchup_history_reminders": 0,
+            "catchup_acks_published": 0,
+            "catchup_request_published": 0,
         }
 
         self._client.on_connect = self._on_connect
@@ -1090,6 +1562,12 @@ class MedicineMqttService:
             self._started = False
             self._stopped = True
         self._stop_event.set()
+        if self._sync_engine is not None:
+            try:
+                self._sync_engine.stop()
+            except Exception:
+                logger.debug("药盒 MQTT 启动失败清理云同步线程异常", exc_info=True)
+        self._close_store()
         if attached:
             try:
                 self._controller.remove_announcement_listener(
@@ -1110,11 +1588,26 @@ class MedicineMqttService:
         """停止重试/定时任务、断开连接并限时回收线程；重复调用幂等，不抛异常。"""
         with self._lifecycle_lock:
             if self._stopped:
+                self._close_store()
                 return
             self._stopped = True
             started = self._started
             self._started = False
         self._stop_event.set()
+        budget_deadline = time.monotonic() + SHUTDOWN_TOTAL_BUDGET_SEC
+        if self._sync_engine is not None:
+            remaining_budget = max(0.0, budget_deadline - time.monotonic())
+            sync_timeout = min(SYNC_STOP_BUDGET_SEC, remaining_budget)
+            try:
+                self._sync_engine.stop(timeout=sync_timeout)
+            except TypeError:
+                # 兼容测试替身/旧实现 stop() 无 timeout 参数
+                try:
+                    self._sync_engine.stop()
+                except Exception:
+                    logger.exception("停止云同步线程失败")
+            except Exception:
+                logger.exception("停止云同步线程失败")
         with self._lock:
             self._pending_retries.clear()
             self._pending_accepted.clear()
@@ -1135,7 +1628,7 @@ class MedicineMqttService:
         except Exception as exc:
             logger.debug("药盒 MQTT disconnect 异常: %s", exc)
 
-        deadline = time.monotonic() + STOP_TIMEOUT_SEC
+        threads_deadline = time.monotonic() + STOP_TIMEOUT_SEC
         for thread, label in (
             (self._loop_thread, "网络线程"),
             (self._worker_thread, "后台任务线程"),
@@ -1146,7 +1639,7 @@ class MedicineMqttService:
                 or thread is threading.current_thread()
             ):
                 continue
-            remaining = deadline - time.monotonic()
+            remaining = min(threads_deadline, budget_deadline) - time.monotonic()
             if remaining <= 0:
                 remaining = 0.0
             thread.join(timeout=remaining)
@@ -1156,6 +1649,23 @@ class MedicineMqttService:
                     label,
                     STOP_TIMEOUT_SEC,
                 )
+        self._close_store()
+
+    def _close_store(self) -> None:
+        store = self._store
+        if store is None:
+            return
+        try:
+            if not getattr(store, "closed", False):
+                store.close()
+        except Exception:
+            logger.exception("关闭本地存储失败")
+
+    def _subscribe_topics(self) -> list[tuple[str, int]]:
+        topics = list(SUBSCRIBE_TOPICS)
+        if self._store is not None:
+            topics.extend(SYNC_SUBSCRIBE_TOPICS)
+        return topics
 
     @property
     def started(self) -> bool:
@@ -1196,6 +1706,44 @@ class MedicineMqttService:
         self._maybe_periodic_time_sync()
         self._check_heartbeat_timeouts()
         self._warn_stale_accepted()
+        self._maybe_store_maintenance()
+
+    def _maybe_store_maintenance(self, *, force: bool = False) -> None:
+        """低频本地存储维护：保留期清理、WAL checkpoint、积压告警（L3）。"""
+        store = self._store
+        if store is None or self._stop_event.is_set():
+            return
+        now = self._clock()
+        last = self._last_store_maintenance
+        if (
+            not force
+            and last is not None
+            and now - last < STORE_MAINTENANCE_INTERVAL_SEC
+        ):
+            return
+        self._last_store_maintenance = now
+        try:
+            store.cleanup_retention(sync_enabled=self._sync_engine is not None)
+            checkpoint = getattr(store, "wal_checkpoint_truncate", None)
+            if callable(checkpoint):
+                checkpoint()
+            counter = getattr(store, "pending_write_count", None)
+            pending = int(counter()) if callable(counter) else 0
+        except medicine_store.MedicineStoreError:
+            self._log_store_error()
+            return
+        except Exception:
+            logger.debug("本地存储定期维护异常", exc_info=True)
+            return
+        if pending >= PENDING_BACKLOG_WARN_THRESHOLD:
+            self._log_throttled(
+                "store_backlog",
+                logging.WARNING,
+                "本地待同步/未闭环事件积压达 %d 条（阈值 %d），"
+                "请检查云端连通性与存储空间",
+                pending,
+                PENDING_BACKLOG_WARN_THRESHOLD,
+            )
 
     # ---- paho 回调（CallbackAPIVersion.VERSION2） ----
     def _on_connect(
@@ -1226,7 +1774,7 @@ class MedicineMqttService:
             self.config.client_id,
         )
         try:
-            client.subscribe([(topic, qos) for topic, qos in SUBSCRIBE_TOPICS])
+            client.subscribe(self._subscribe_topics())
         except Exception as exc:
             logger.warning("药盒 MQTT 订阅主题失败: %s", exc)
         for box_id in boxes:
@@ -1315,6 +1863,19 @@ class MedicineMqttService:
             self._log_dropped(
                 topic_box_id, channel, size, "载荷不是 JSON 对象"
             )
+            return
+
+        # 离线补传扩展主题（sync/hello、sync/batch）：需本地存储启用
+        if channel in SYNC_CHANNEL_TYPES:
+            if self._store is None:
+                self._bump("unknown_topic")
+                logger.info(
+                    "本地存储未启用，忽略药盒 sync 主题（boxId=%s, channel=%s）",
+                    topic_box_id,
+                    channel,
+                )
+                return
+            self._handle_sync_message(topic_box_id, channel, payload, size)
             return
 
         # 外层/关键标识校验：非法直接丢弃，不回任何回执
@@ -1431,6 +1992,621 @@ class MedicineMqttService:
         if publish_now:
             self._publish_time_sync(box_id)
 
+    # ---- 本地存储/补传（13.10 / 13.12） ----
+    def _log_store_error(self) -> None:
+        self._bump("store_errors")
+        self._log_throttled(
+            "store_error",
+            logging.WARNING,
+            "本地存储读写失败（已降级为 v1 继续播报/回执，不影响主程序）",
+        )
+
+    def _notify_sync(self) -> None:
+        engine = self._sync_engine
+        if engine is None:
+            return
+        try:
+            engine.notify()
+        except Exception:
+            logger.debug("唤醒云同步线程失败", exc_info=True)
+
+    def _now_utc_str(self) -> str:
+        return format_utc(self._wall_clock())
+
+    def _store_realtime_event(self, msg: MedicineMessage) -> None:
+        if self._store is None:
+            return
+        try:
+            event_input = build_event_input_from_message(
+                msg, source="box_mqtt"
+            )
+            self._store.ingest_event(event_input)
+            self._notify_sync()
+        except medicine_store.MedicineStoreError:
+            self._log_store_error()
+
+    def _store_realtime_reminder(self, msg: MedicineMessage) -> bool:
+        """实时提醒写入本地账本；返回 True 表示跨路径/重启幂等命中（不应再播报）。"""
+        if self._store is None:
+            return False
+        payload = msg.payload
+        reminder_id = payload["reminderId"]
+        try:
+            existing = self._store.get_reminder(reminder_id)
+            pre_existing = (
+                existing is not None
+                and existing.get("box_id") == msg.box_id
+            )
+            event_input = build_event_input_from_message(
+                msg, source="box_mqtt"
+            )
+            outcome = self._store.ingest_event(event_input)
+            self._store.record_reminder(
+                msg.box_id,
+                reminder_id=reminder_id,
+                msg_id=msg.msg_id,
+                schedule_id=payload.get("scheduleId"),
+                slot=payload.get("slot"),
+                med_name=payload.get("medName"),
+                dose_text=payload.get("doseText"),
+                scheduled_ts=payload.get("scheduledTs"),
+                triggered_ts=msg.ts,
+                late_sec=payload.get("lateSec"),
+                source=payload.get("source"),
+                local_alert=payload.get("localAlert"),
+                historical=False,
+                now=self._wall_clock(),
+            )
+            if outcome.status == "accepted":
+                self._notify_sync()
+            is_duplicate = pre_existing or outcome.status in (
+                "duplicate",
+                "conflict",
+            )
+            if is_duplicate:
+                self._dedupe.contains_or_add(f"msg:{msg.box_id}:{msg.msg_id}")
+                self._dedupe.contains_or_add(f"rem:{msg.box_id}:{reminder_id}")
+            return is_duplicate
+        except medicine_store.MedicineStoreError:
+            self._log_store_error()
+            return False
+
+    def _store_realtime_status(self, msg: MedicineMessage, state: str) -> None:
+        if self._store is None:
+            return
+        payload = msg.payload
+        status_map = {
+            "online": "online",
+            "offline": "offline",
+            "error": "error",
+        }
+        box_status = status_map.get(state, "unknown")
+        mode = "secondary" if state in ("online", "error") else None
+        fw_version = payload.get("fwVersion")
+        protocol_version = payload.get("protocolVersion")
+        ts_source = payload.get("tsSource")
+        capabilities = payload.get("capabilities")
+        try:
+            self._store.ensure_box(
+                msg.box_id,
+                mode=mode,
+                status=box_status,
+                fw_version=fw_version if isinstance(fw_version, str) else None,
+                protocol_version=(
+                    protocol_version
+                    if isinstance(protocol_version, str)
+                    else None
+                ),
+                ts_source=(
+                    ts_source
+                    if ts_source in ("synced", "unsynced")
+                    else None
+                ),
+                capabilities=(
+                    capabilities if isinstance(capabilities, dict) else None
+                ),
+                last_seen_ts=self._now_utc_str(),
+            )
+        except medicine_store.MedicineStoreError:
+            self._log_store_error()
+
+    def _store_realtime_heartbeat(self, msg: MedicineMessage) -> None:
+        if self._store is None:
+            return
+        try:
+            self._store.ensure_box(
+                msg.box_id,
+                status="online",
+                last_seen_ts=self._now_utc_str(),
+            )
+        except medicine_store.MedicineStoreError:
+            self._log_store_error()
+
+    def _store_time_sync_ack(self, msg: MedicineMessage, result: str) -> None:
+        if self._store is None:
+            return
+        payload = msg.payload
+        ts_source = payload.get("tsSource")
+        try:
+            self._store.record_time_sync_ack(
+                msg.box_id,
+                result,
+                ts_source=(
+                    ts_source
+                    if ts_source in ("synced", "unsynced")
+                    else None
+                ),
+                now=self._wall_clock(),
+            )
+        except medicine_store.MedicineStoreError:
+            self._log_store_error()
+
+    # ---- sync/hello、sync/batch 接收处理 ----
+    def _handle_sync_message(
+        self,
+        topic_box_id: str,
+        channel: str,
+        payload: dict,
+        size: int,
+    ) -> None:
+        try:
+            envelope = validate_sync_envelope(
+                payload,
+                topic_box_id=topic_box_id,
+                channel=channel,
+                allowed_box_ids=self.config.box_ids,
+            )
+        except MedicineValidationError as exc:
+            self._log_dropped(topic_box_id, channel, size, exc.reason)
+            return
+        if channel == SYNC_HELLO_CHANNEL:
+            self._handle_sync_hello(envelope, payload)
+        else:
+            self._handle_sync_batch(envelope, payload, size)
+
+    def _handle_sync_hello(
+        self, envelope: MedicineEnvelope, payload: dict
+    ) -> None:
+        box_id = envelope.box_id
+        try:
+            info = parse_sync_hello(payload)
+        except MedicineValidationError as exc:
+            logger.warning(
+                "丢弃无效 sync/hello（boxId=%s, msgId=%s）：%s",
+                box_id,
+                envelope.msg_id,
+                exc.reason,
+            )
+            self._bump("dropped_invalid")
+            return
+        now_dt = self._wall_clock()
+        try:
+            self._store.ensure_box(
+                box_id,
+                device_id=info["device_id"],
+                mode="secondary",
+                status="online",
+                fw_version=info["fw_version"],
+                protocol_version=info["protocol_version"],
+                ts_source=info["ts_source"],
+                last_seen_ts=format_utc(now_dt),
+            )
+            cache_info = {
+                "fromSeq": info["from_seq"],
+                "toSeq": info["to_seq"],
+                "pendingCount": info["pending_count"],
+                "oldestTs": info["oldest_ts"],
+                "newestTs": info["newest_ts"],
+                "maxBatchItems": info["max_batch_items"],
+                "maxPayloadBytes": info["max_payload_bytes"],
+                "channels": info["channels"],
+            }
+            self._store.record_box_hello(
+                box_id, cache_info, now=now_dt
+            )
+            state = self._store.get_sync_state(
+                f"box:{box_id}", "box_catchup"
+            )
+        except medicine_store.MedicineStoreError as exc:
+            self._bump("dropped_invalid")
+            logger.warning(
+                "拒绝 sync/hello（boxId=%s）：映射/存储校验失败（%s）",
+                box_id,
+                exc,
+            )
+            return
+        self._bump("sync_hello")
+        logger.info(
+            "收到补传握手（boxId=%s, fromSeq=%d, toSeq=%d, pendingCount=%d, "
+            "maxBatchItems=%s, channels=%d）",
+            box_id,
+            info["from_seq"],
+            info["to_seq"],
+            info["pending_count"],
+            info["max_batch_items"],
+            len(info["channels"]),
+        )
+        last_acked = state.get("last_acked_seq") if state else None
+        if (
+            last_acked is not None
+            and info["from_seq"] > last_acked + 1
+        ):
+            self._publish_sync_request(
+                box_id,
+                from_seq=last_acked + 1,
+                to_seq=info["from_seq"] - 1,
+                reason="gap_detected",
+            )
+
+    def _publish_sync_request(
+        self, box_id: str, *, from_seq: int, to_seq: int, reason: str
+    ) -> bool:
+        if from_seq > to_seq:
+            return False
+        payload = build_sync_request_payload(
+            box_id,
+            from_seq=from_seq,
+            to_seq=to_seq,
+            reason=reason,
+            now=self._wall_clock(),
+        )
+        ok = self._publish(
+            topic_for(box_id, SYNC_REQUEST_CHANNEL),
+            payload,
+            qos=QOS,
+            retain=False,
+        )
+        if ok:
+            self._bump("catchup_request_published")
+            logger.info(
+                "已向药盒发布 sync/request（boxId=%s, fromSeq=%d, toSeq=%d, reason=%s）",
+                box_id,
+                from_seq,
+                to_seq,
+                reason,
+            )
+        return ok
+
+    def _handle_sync_batch(
+        self, envelope: MedicineEnvelope, payload: dict, size: int
+    ) -> None:
+        box_id = envelope.box_id
+        try:
+            device_id = payload.get("deviceId")
+            if (
+                not isinstance(device_id, str)
+                or not DEVICE_ID_RE.fullmatch(device_id)
+            ):
+                raise MedicineValidationError("deviceId 缺失或非法")
+            batch_id = payload.get("batchId")
+            if not isinstance(batch_id, str) or not ID_RE.fullmatch(batch_id):
+                raise MedicineValidationError("batchId 缺失或非法")
+        except MedicineValidationError as exc:
+            self._log_dropped(box_id, SYNC_BATCH_CHANNEL, size, exc.reason)
+            return
+        now_dt = self._wall_clock()
+        try:
+            self._store.ensure_box(
+                box_id,
+                device_id=device_id,
+                mode="secondary",
+                status="online",
+                last_seen_ts=format_utc(now_dt),
+            )
+        except medicine_store.MedicineStoreError as exc:
+            self._bump("dropped_invalid")
+            logger.warning(
+                "拒绝补传批次（boxId=%s, batchId=%s）：boxId/deviceId 映射校验失败（%s）",
+                box_id,
+                batch_id,
+                exc,
+            )
+            return
+
+        max_items = min(
+            self.config.catchup_max_items, MAX_CATCHUP_MAX_ITEMS
+        )
+        structure, error_code = validate_sync_batch_structure(
+            payload, max_items=max_items
+        )
+        if error_code is not None:
+            if error_code == "invalid_items":
+                self._log_dropped(
+                    box_id, SYNC_BATCH_CHANNEL, size, "items 缺失或为空"
+                )
+                return
+            items = payload.get("items")
+            results = extract_rejected_item_results(items, error_code)
+            rejected_count = len(results)
+            if rejected_count == 0:
+                count_value = payload.get("count")
+                rejected_count = (
+                    count_value
+                    if _is_int(count_value) and count_value > 0
+                    else 1
+                )
+            from_seq = payload.get("fromSeq")
+            ack = build_sync_ack_payload(
+                box_id,
+                batch_id,
+                0,
+                rejected=rejected_count,
+                results=results,
+                next_seq=(
+                    from_seq
+                    if _is_int(from_seq) and from_seq >= 1
+                    else None
+                ),
+                now=now_dt,
+            )
+            encoded = fit_sync_ack_payload(ack)
+            self._bump("catchup_batches")
+            self._bump("catchup_rejected", rejected_count)
+            logger.warning(
+                "补传批次结构非法，整批 rejected（boxId=%s, batchId=%s, reason=%s）",
+                box_id,
+                batch_id,
+                error_code,
+            )
+            if encoded is None:
+                logger.warning(
+                    "结构非法批次的 sync/ack 无法压缩至 %d 字节以内（boxId=%s, batchId=%s）",
+                    MAX_PAYLOAD_BYTES,
+                    box_id,
+                    batch_id,
+                )
+                return
+            self._publish_sync_ack(box_id, ack)
+            return
+
+        items = structure["items"]
+        counts = {
+            "accepted": 0,
+            "duplicate": 0,
+            "conflict": 0,
+            "rejected": 0,
+            "error": 0,
+        }
+        results: list[dict] = []
+        first_error_seq: int | None = None
+        acked_seq = 0
+        self._bump("catchup_batches")
+        for item in items:
+            cache_seq = item["cacheSeq"]
+            channel = item["channel"]
+            item_payload = item["payload"]
+            status: str
+            reason: str | None = None
+            if channel not in CATCHUP_ITEM_CHANNELS:
+                status = "rejected"
+                reason = "unknown_channel"
+                self._bump("catchup_rejected")
+            else:
+                envelope_item: MedicineEnvelope | None = None
+                try:
+                    envelope_item = validate_envelope(
+                        item_payload,
+                        topic_box_id=box_id,
+                        channel=channel,
+                        allowed_box_ids=self.config.box_ids,
+                    )
+                except UnknownMessageTypeError:
+                    status = "rejected"
+                    reason = "unknown_type"
+                    self._bump("catchup_rejected")
+                except MedicineValidationError:
+                    status = "rejected"
+                    reason = "invalid_envelope"
+                    self._bump("catchup_rejected")
+                else:
+                    try:
+                        validate_business_fields(item_payload, channel)
+                    except MedicineValidationError:
+                        status = "rejected"
+                        reason = "invalid_business_fields"
+                        self._bump("catchup_rejected")
+                    else:
+                        if (
+                            channel == "event"
+                            and item_payload["event"] not in KNOWN_EVENTS
+                        ):
+                            status = "rejected"
+                            reason = "unknown_event"
+                            self._bump("catchup_rejected")
+                        else:
+                            message = MedicineMessage(
+                                topic_box_id=box_id,
+                                channel=channel,
+                                msg_type=envelope_item.msg_type,
+                                msg_id=envelope_item.msg_id,
+                                box_id=envelope_item.box_id,
+                                ts=envelope_item.ts,
+                                payload=item_payload,
+                            )
+                            try:
+                                if channel == "event":
+                                    event_input = build_event_input_from_message(
+                                        message,
+                                        source="box_catchup",
+                                        cache_seq=cache_seq,
+                                        device_id=device_id,
+                                    )
+                                    outcome = self._store.ingest_event(
+                                        event_input
+                                    )
+                                else:
+                                    outcome = self._ingest_catchup_reminder(
+                                        message,
+                                        cache_seq=cache_seq,
+                                        device_id=device_id,
+                                    )
+                            except medicine_store.MedicineStoreError:
+                                status = "error"
+                                reason = "store_error"
+                                self._bump("catchup_error")
+                                self._log_store_error()
+                            else:
+                                status = outcome.status
+                                if status not in ("accepted", "duplicate", "conflict"):
+                                    status = "error"
+                                    reason = "store_error"
+                                    self._bump("catchup_error")
+                                else:
+                                    self._bump(f"catchup_{status}")
+                                    self._dedupe.contains_or_add(
+                                        f"msg:{box_id}:{envelope_item.msg_id}"
+                                    )
+                                    self._notify_sync()
+            self._bump("catchup_items")
+            if status == "error":
+                if first_error_seq is None:
+                    first_error_seq = cache_seq
+                counts["error"] += 1
+            else:
+                counts[status] += 1
+                if first_error_seq is None:
+                    acked_seq = cache_seq
+            if status != "accepted":
+                raw_msg_id = (
+                    item_payload.get("msgId")
+                    if isinstance(item_payload, dict)
+                    else None
+                )
+                msg_id_text = (
+                    CONTROL_RE.sub("", raw_msg_id)[:MAX_MESSAGE_ID]
+                    if isinstance(raw_msg_id, str)
+                    else ""
+                )
+                entry: dict = {
+                    "cacheSeq": cache_seq,
+                    "channel": CONTROL_RE.sub("", channel)[:32],
+                    "msgId": msg_id_text,
+                    "status": status,
+                }
+                if reason is not None:
+                    entry["reason"] = reason
+                results.append(entry)
+
+        # 先落盘（事件/提醒逐项事务已提交）并记录水位，再发布 ack；
+        # ackedSeq=0 表示无推进，不写水位（避免把 NULL 变 0 / 清 last_error）
+        if acked_seq > 0:
+            try:
+                self._store.record_box_catchup_watermark(
+                    box_id,
+                    acked_seq=acked_seq,
+                    now=now_dt,
+                )
+            except medicine_store.MedicineStoreError:
+                self._log_store_error()
+                logger.warning(
+                    "更新补传确认水位失败（boxId=%s, batchId=%s），本次不发送 sync/ack（药盒将重试）",
+                    box_id,
+                    batch_id,
+                )
+                return
+
+        next_seq = (
+            first_error_seq
+            if first_error_seq is not None
+            else acked_seq + 1
+        )
+        ack = build_sync_ack_payload(
+            box_id,
+            batch_id,
+            acked_seq,
+            accepted=counts["accepted"],
+            duplicate=counts["duplicate"],
+            conflict=counts["conflict"],
+            rejected=counts["rejected"],
+            error=counts["error"],
+            results=results,
+            next_seq=next_seq,
+            retry_after_ms=(
+                CATCHUP_ACK_RETRY_AFTER_MS if counts["error"] else None
+            ),
+            now=now_dt,
+        )
+        encoded = fit_sync_ack_payload(ack)
+        if encoded is None:
+            logger.warning(
+                "sync/ack 载荷无法压缩至 %d 字节以内，已跳过发布（boxId=%s, batchId=%s）",
+                MAX_PAYLOAD_BYTES,
+                box_id,
+                batch_id,
+            )
+            return
+        self._publish_sync_ack(box_id, ack)
+        if counts["rejected"] or counts["error"]:
+            logger.warning(
+                "补传批次含未受理项（boxId=%s, batchId=%s, rejected=%d, error=%d）",
+                box_id,
+                batch_id,
+                counts["rejected"],
+                counts["error"],
+            )
+        logger.info(
+            "处理补传批次（boxId=%s, batchId=%s, count=%d, ackedSeq=%d, "
+            "accepted=%d, duplicate=%d, conflict=%d, rejected=%d, error=%d）",
+            box_id,
+            batch_id,
+            structure["count"],
+            acked_seq,
+            counts["accepted"],
+            counts["duplicate"],
+            counts["conflict"],
+            counts["rejected"],
+            counts["error"],
+        )
+
+    def _ingest_catchup_reminder(
+        self,
+        msg: MedicineMessage,
+        *,
+        cache_seq: int,
+        device_id: str,
+    ):
+        payload = msg.payload
+        event_input = build_event_input_from_message(
+            msg,
+            source="box_catchup",
+            cache_seq=cache_seq,
+            device_id=device_id,
+        )
+        outcome = self._store.ingest_event(event_input)
+        # 历史提醒仅入库（events + reminders 历史记录），不播报、不发布回执
+        self._store.record_reminder(
+            msg.box_id,
+            reminder_id=payload["reminderId"],
+            msg_id=msg.msg_id,
+            schedule_id=payload.get("scheduleId"),
+            slot=payload.get("slot"),
+            med_name=payload.get("medName"),
+            dose_text=payload.get("doseText"),
+            scheduled_ts=payload.get("scheduledTs"),
+            triggered_ts=msg.ts,
+            late_sec=payload.get("lateSec"),
+            source=payload.get("source"),
+            local_alert=payload.get("localAlert"),
+            historical=True,
+            now=self._wall_clock(),
+        )
+        self._bump("catchup_history_reminders")
+        # 写入内存去重加速后续实时/重投命中（跨路径不重复播报）
+        self._dedupe.contains_or_add(f"msg:{msg.box_id}:{msg.msg_id}")
+        self._dedupe.contains_or_add(f"rem:{msg.box_id}:{payload['reminderId']}")
+        return outcome
+
+    def _publish_sync_ack(self, box_id: str, payload: dict) -> bool:
+        ok = self._publish(
+            topic_for(box_id, SYNC_ACK_CHANNEL),
+            payload,
+            qos=QOS,
+            retain=False,
+        )
+        if ok:
+            self._bump("catchup_acks_published")
+        return ok
+
     # ---- 各频道处理 ----
     def _handle_reminder_triggered(self, msg: MedicineMessage) -> None:
         payload = msg.payload
@@ -1485,11 +2661,25 @@ class MedicineMqttService:
                 reminder_id,
                 text,
             )
+        if self._store_realtime_reminder(msg):
+            self._bump("duplicates")
+            self._bump("duplicate_results")
+            logger.info(
+                "忽略重复药盒提醒（存储幂等命中；boxId=%s, msgId=%s, reminderId=%s）",
+                msg.box_id,
+                msg.msg_id,
+                reminder_id,
+            )
+            self._send_result(
+                msg.box_id, reminder_id, "duplicate", MSG_DUPLICATE
+            )
+            return
         self._submit_reminder(msg.box_id, reminder_id, text)
 
     def _handle_event(self, msg: MedicineMessage) -> None:
         payload = msg.payload
         event = payload["event"]
+        self._store_realtime_event(msg)
         if event not in KNOWN_EVENTS:
             self._bump("unknown_events")
             if self.config.log_redact:
@@ -1570,6 +2760,7 @@ class MedicineMqttService:
                 msg.box_id,
                 protocol_version,
             )
+        self._store_realtime_status(msg, state)
 
     def _handle_heartbeat(self, msg: MedicineMessage) -> None:
         now = self._clock()
@@ -1586,6 +2777,7 @@ class MedicineMqttService:
             payload.get("rssiDbm"),
             payload.get("tsSource", "-"),
         )
+        self._store_realtime_heartbeat(msg)
 
     def _handle_ack(self, msg: MedicineMessage) -> None:
         payload = msg.payload
@@ -1610,6 +2802,8 @@ class MedicineMqttService:
             cmd_id,
             result_desc,
         )
+        if payload.get("cmd") == "time.sync":
+            self._store_time_sync_ack(msg, result)
 
     def _handle_plan_state(self, msg: MedicineMessage) -> None:
         self._bump("plan_state_ignored")
@@ -1987,9 +3181,8 @@ class MedicineMqttService:
     def _publish_time_sync(self, box_id: str) -> bool:
         if self._stop_event.is_set():
             return False
-        payload = build_time_sync_payload(
-            box_id, now=self._wall_clock()
-        )
+        moment = self._wall_clock()
+        payload = build_time_sync_payload(box_id, now=moment)
         ok = self._publish(
             topic_for(box_id, "time/sync"),
             payload,
@@ -1999,6 +3192,13 @@ class MedicineMqttService:
         if ok:
             self._bump("time_sync_published")
             logger.info("已向药盒发布 time/sync（boxId=%s）", box_id)
+            if self._store is not None:
+                try:
+                    self._store.record_time_sync_sent(
+                        box_id, payload["ts"], now=moment
+                    )
+                except medicine_store.MedicineStoreError:
+                    self._log_store_error()
         return ok
 
     def _maybe_periodic_time_sync(self) -> None:
@@ -2036,6 +3236,18 @@ class MedicineMqttService:
             reason=reason,
             now=self._wall_clock(),
         )
+        if self._store is not None:
+            try:
+                self._store.update_reminder_result(
+                    box_id,
+                    reminder_id,
+                    result,
+                    reason=reason,
+                    result_msg_id=payload.get("msgId"),
+                    now=self._wall_clock(),
+                )
+            except medicine_store.MedicineStoreError:
+                self._log_store_error()
         if self._publish(
             topic_for(box_id, "reminder/result"),
             payload,
@@ -2134,8 +3346,22 @@ def start_medicine_service(
     worker_interval: float | None = None,
 ) -> MedicineMqttService | None:
     """按环境变量启动药盒 MQTT 服务；默认关闭/任何失败只记日志并返回 None。"""
+    env = os.environ if environ is None else environ
+
+    def _flag(env_map, name: str) -> bool:
+        raw = env_map.get(name)
+        return isinstance(raw, str) and raw.strip() == "1"
+
     config = load_medicine_config(environ)
     if config is None:
+        if _flag(env, medicine_store.STORE_ENABLE_ENV) or _flag(
+            env, SYNC_ENABLE_ENV
+        ):
+            logger.warning(
+                "药盒 MQTT 未启用，%s/%s 已忽略（保持 v1 行为）",
+                medicine_store.STORE_ENABLE_ENV,
+                SYNC_ENABLE_ENV,
+            )
         return None
     if not config.use_tls:
         logger.warning(
@@ -2169,6 +3395,70 @@ def start_medicine_service(
         )
         return None
 
+    # 本地存储（默认关闭）：打开/迁移失败仅告警并降级为 v1
+    sync_raw = env.get(SYNC_ENABLE_ENV)
+    sync_text = sync_raw.strip() if isinstance(sync_raw, str) else ""
+    if sync_text and sync_text != "1":
+        logger.warning(
+            "%s 配置值无效（仅值为 1 时启用），云同步保持关闭",
+            SYNC_ENABLE_ENV,
+        )
+    sync_requested = sync_text == "1"
+    store_config = medicine_store.load_store_config(env)
+    store = None
+    sync_engine = None
+    if store_config.enabled:
+        try:
+            store = medicine_store.MedicineStore(store_config)
+        except Exception as exc:
+            logger.error(
+                "本地存储打开/迁移失败（%s），已降级为 v1"
+                "（不落盘、不订阅 sync/*、不 ack 补传），机器人主程序继续运行",
+                exc,
+            )
+            store = None
+        if store is not None:
+            try:
+                store.cleanup_retention(sync_enabled=sync_requested)
+            except Exception:
+                logger.debug("启动时保留期清理失败", exc_info=True)
+            if sync_requested:
+                sync_config = None
+                try:
+                    from . import medicine_sync  # noqa: PLC0415
+
+                    sync_config = medicine_sync.load_sync_config(env)
+                except Exception as exc:
+                    logger.error("加载云同步配置失败（%s）；云同步未启用", exc)
+                if sync_config is not None and sync_config.enabled:
+                    try:
+                        sync_engine = medicine_sync.MedicineSyncEngine(
+                            store, sync_config
+                        )
+                    except Exception as exc:
+                        logger.error(
+                            "初始化云同步引擎失败（%s）；云同步未启用", exc
+                        )
+                        sync_engine = None
+                else:
+                    logger.warning(
+                        "云同步配置不完整/无效，已保持关闭（本地存储/补传继续）"
+                    )
+            logger.info(
+                "本地存储已启用（schema_version=%d，明细保留 %d 天，"
+                "冲突日志保留 %d 天，补传单批上限 %d）",
+                medicine_store.SCHEMA_VERSION,
+                store_config.retention_days,
+                store_config.conflict_retention_days,
+                config.catchup_max_items,
+            )
+    elif sync_requested:
+        logger.warning(
+            "本地存储未启用/不可用，%s 已保持关闭（云同步需同时启用 %s）",
+            SYNC_ENABLE_ENV,
+            medicine_store.STORE_ENABLE_ENV,
+        )
+
     service = MedicineMqttService(
         config,
         controller,
@@ -2176,6 +3466,8 @@ def start_medicine_service(
         clock=clock,
         wall_clock=wall_clock,
         worker_interval=worker_interval,
+        store=store,
+        sync_engine=sync_engine,
     )
     try:
         service.start()
@@ -2187,7 +3479,27 @@ def start_medicine_service(
             service.stop()
         except Exception:
             logger.exception("药盒 MQTT 启动失败清理异常")
+        if store is not None:
+            try:
+                store.close()
+            except Exception:
+                pass
         return None
+    if sync_engine is not None:
+        try:
+            if sync_engine.start():
+                logger.info(
+                    "云同步引擎已启动（后台线程，周期兜底 %.0f 秒）",
+                    sync_engine.config.interval_sec,
+                )
+        except Exception as exc:
+            logger.error(
+                "云同步线程启动失败（%s）；本地存储/补传继续运行", exc
+            )
+            try:
+                sync_engine.stop()
+            except Exception:
+                pass
     logger.info(
         "药盒 MQTT 服务已启动：%s:%d（TLS=%s，clientId=%s，白名单=%s）",
         config.host,
