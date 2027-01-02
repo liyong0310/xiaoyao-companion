@@ -1158,7 +1158,7 @@ CREATE TABLE events (
   id                 INTEGER PRIMARY KEY AUTOINCREMENT, -- companion 本地自增
   event_id           TEXT,                  -- 跨端业务幂等键（药盒稳定 eventId；缺省为 NULL）
   msg_id             TEXT NOT NULL,         -- 传输/补传幂等键（C-5；云端历史记录无此值时按 cloud:{device_id}:{remote_id} 确定性合成并标注）
-  msg_id_synth       INTEGER NOT NULL DEFAULT 0, -- 1=合成 msg_id（cloud:{device_id}:{remote_id}）；0=真实/常规 msg_id（用于 13.10.3(3)④ 标识补全与合并）
+  msg_id_synth       INTEGER NOT NULL DEFAULT 0 CHECK (msg_id_synth IN (0,1)), -- 1=合成 msg_id（cloud:{device_id}:{remote_id}）；0=真实/常规 msg_id（用于 13.10.3(3)③ 标识补全与合并）
   box_id             TEXT NOT NULL REFERENCES boxes(box_id),
   device_id          TEXT NOT NULL,         -- 云端分库键（由 box_id 映射）
   type               TEXT NOT NULL,         -- 云端口径 events.type：reminded / taken / missed / refill / other ...
@@ -1199,13 +1199,42 @@ CREATE INDEX ix_events_box_seq       ON events(box_id, seq);
 
 > 说明：① `UNIQUE (box_id, msg_id)` 覆盖实时、补传、云端拉取、QoS1 重投全部路径的幂等（C-5）；`ux_events_box_event_id` 作为跨端业务幂等键的补充唯一约束。② 同键不同内容不覆盖原始幂等键，按 13.11.2 冲突裁决留痕（写入 `conflicts`）。③ **双唯一键（`msg_id` 与 `event_id`）入库/合并规则（避免 IntegrityError 或误报冲突）**：
 >
-> - **先查后写**：入库前在单事务内先按 `(box_id, msg_id)` 查找；未命中且 `event_id` 非空时再按 `(box_id, event_id)` 查找；禁止裸 `INSERT` 触发双唯一约束异常。
-> - **仅 `msg_id` 命中**：同内容（`content_hash` 相同）幂等 `duplicate`；内容不同按 13.11.2 冲突裁决。
-> - **仅 `event_id` 命中且 `msg_id` 不同**：
->   - 既有行 `msg_id_synth=1`（云端历史合成键 `cloud:{device_id}:{remote_id}`）且新来为真实 `msg_id`：视为同一业务事件的**标识补全**——内容一致时把该行 `msg_id` 替换为真实值、`msg_id_synth=0`，保留既有 `remote_id`/`remote_received_at`/`synced_at` 并更新 `source`/`updated_at`，**不记冲突**、不新增行；内容不同时先按 13.11.2 LWW+tie-breaker 裁决胜出内容，再以胜出内容更新同一行并替换 `msg_id`/`msg_id_synth=0`，记录 `conflicts`（`entity='event'`、`business_key=event_id`）。
->   - 双方 `msg_id` 均为真实（`msg_id_synth=0`）且不同：按同一业务事件冲突处理——按 13.11.2 裁决，胜出内容保留在该行（`msg_id` 采用胜出记录的值，必要时更新该行 `msg_id`），败者不新增行，写 `conflicts`（`entity='event'`、`business_key=event_id`）。
-> - **双键分别命中不同行**（`msg_id` 命中行 A、`event_id` 命中行 B）：按同一业务事件合并为一行——按 13.11.2 裁决胜出内容；补齐 `remote_id`/`remote_received_at`/`synced_at`（保留非空值）；真实 `msg_id` 优先于合成 `msg_id`（一方真实一方合成时采用真实 `msg_id` 且 `msg_id_synth=0`）；删除被合并行并写脱敏合并/冲突日志（`conflicts` 记录 `winner`/`tie_break`）；全过程单事务完成。
+> - **单事务双键查找与分流（不以 `msg_id` 未命中为前提）**：入库前在单事务（`BEGIN IMMEDIATE`）内**同时**查询两个键：按 `(box_id, msg_id)` 查行 M；**只要 `event_id` 非空（新来记录或既有行）就同时按 `(box_id, event_id)` 查行 E**，无论行 M 是否命中（若既有行 `event_id IS NULL` 且本次将补齐 `event_id`，同样必须先查 E 确认无占用，避免回填撞 `ux_events_box_event_id`）。根据 (M, E) 命中情况分流：① 双未命中 → 插入新行（真实 `msgId` 置 `msg_id_synth=0`，合成键置 1）；② 仅 M 命中（E 未命中）→ 同内容 `duplicate`，内容不同按 13.11.2 冲突裁决；若既有行 `event_id IS NULL` 且新来 `event_id` 非空且已确认 E 无占用，补齐 `event_id` 并更新 `updated_at`（不另记冲突）；③ 仅 E 命中（M 未命中，`msg_id` 不同）→ 按下方四类组合处理；④ M 与 E 命中同一行 → 按「仅 M 命中」处理，并在合成/真实键组合时按下方组合规则对齐 `msg_id`/`msg_id_synth`；⑤ M、E 命中不同行（行 A=行 M、行 B=行 E）→ 跨行合并（见下）。禁止裸 `INSERT` 触发双唯一约束异常。
+> - **仅 E 命中（同 `event_id`、不同 `msg_id`）四类到达组合（一律复用既有行、不新增行）**：
+>   - **既有合成（`msg_id_synth=1`） + 新来真实（`0`）**：保留新来真实 `msg_id`、`msg_id_synth=0`。内容一致（`content_hash` 相同）→ **标识补全**：将既有行 `msg_id` 替换为真实值、`msg_id_synth=0`，保留既有 `remote_id`/`remote_received_at`/`synced_at` 并更新 `source`/`updated_at`，**不记冲突**；内容不同 → 按 13.11.2 LWW+tie-breaker 裁决胜出内容后更新同一行，`msg_id` 替换为新来真实值、`msg_id_synth=0`，写 `conflicts`（`entity='event'`、`business_key=event_id`）。
+>   - **既有真实（`0`） + 新来合成（`1`）**（对称反向到达，如药盒真实事件先入库、随后云端增量拉取到同 `event_id` 的合成 `cloud:{device_id}:{remote_id}` 记录）：**始终保留既有真实 `msg_id`、`msg_id_synth=0`**（不采用新来合成键）。内容一致 → 仅补齐 `remote_id`/`remote_received_at`/`synced_at`（保留非空值）与（如适用）`sync_state='synced'`、更新 `updated_at`，不改 `msg_id`、**不记冲突**；内容不同 → 按 13.11.2 裁决胜出内容后更新既有行，**仍保留既有真实 `msg_id` 与 `msg_id_synth=0`**（即使胜出内容来自新来合成记录），写 `conflicts`（`business_key=event_id`）。
+>   - **双方均为真实（`0`）且 `msg_id` 不同**：内容相同 → 保留既有 `msg_id` 不改，按 `duplicate` 幂等处理（补齐非空远端元数据）；内容不同 → 按 13.11.2 裁决，胜出内容保留在该行，`msg_id` 采用胜出记录的值（`msg_id_synth=0`，若是更新 `msg_id` 须先确认目标值无占用），败者不新增行，写 `conflicts`（`business_key=event_id`）。
+>   - **双方均为合成（`1`）且 `msg_id` 不同**：复用既有行并保留既有 `msg_id`（`msg_id_synth=1`），不新增行；内容相同 → `duplicate`（补齐非空远端元数据）；内容不同 → 按 13.11.2 裁决更新既有行内容，保留既有 `msg_id`，写 `conflicts`（`business_key=event_id`）。
+> - **跨行合并（M、E 命中不同行：行 A=按 `msg_id` 命中，行 B=按 `event_id` 命中，A≠B）**：按同一业务事件合并为一行。① 按 13.11.2 对 A/B 内容（`content_hash`/`ts`/版本等）裁决胜出内容；② 决定最终 `msg_id`/`msg_id_synth`：**真实 `msg_id` 优先于合成 `msg_id`**（一方真实一方合成时采用真实 `msg_id` 且 `msg_id_synth=0`）；同为真实或同为合成时，采用胜出内容所在行的 `msg_id`/`msg_id_synth`，内容一致时优先保留行 B（`event_id` 命中行）的 `msg_id`；③ 合并元数据：`event_id` 取非空值，`remote_id`/`remote_received_at`/`synced_at` 取双方非空值，`sync_state` 按最终内容是否本地胜出/与云端一致置为 `synced` 或 `pending`；④ 写脱敏 `conflicts`（仅内容不同时）/合并计数日志（`entity='event'`、`business_key=event_id` 或最终 `msg_id`、`winner`/`tie_break`）；⑤ 全过程单事务完成。
+> - **跨行合并事务内顺序（避免唯一约束 `IntegrityError`）**：必须**先 `DELETE` 被合并行（释放其 `msg_id`/`event_id` 唯一键占用），再 `UPDATE` 保留行的 `msg_id`/`event_id` 及合并字段**（不能先更新保留行的唯一键列再删被合并行）；`msg_id`/`event_id` 更新前已由双键查找确认无第三方占用；任一步失败整体回滚。
 > - 上述合并/补全仅记录 ID/哈希/时间/裁决元数据，`conflicts` 不含药名/剂量/原文。④ `sync_state` 语义与迁移见 13.11.4。
+
+跨行合并事务顺序伪代码（占位绑定参数，非可执行实现代码）：
+
+```text
+-- 事务内伪代码（:box_id / :msg_id / :event_id / :incoming_* 为绑定参数；event_id 为空时跳过 E 查询）
+BEGIN IMMEDIATE;
+SELECT * FROM events WHERE box_id = :box_id AND msg_id = :msg_id;          -- 行 M（0/1 行）
+SELECT * FROM events WHERE box_id = :box_id AND event_id = :event_id;      -- 行 E（event_id 非空时同时查；0/1 行）
+-- 按 ①~⑤ 分流；仅跨行合并（M 与 E 命中不同行，A=M、B=E）时执行以下步骤：
+--   1) 按 13.11.2 裁决胜出内容，决定 final_msg_id / final_msg_id_synth / keep_id / drop_id
+DELETE FROM events WHERE id = :drop_id;                                    -- 先删被合并行，释放唯一键占用
+UPDATE events
+   SET msg_id             = :final_msg_id,
+       msg_id_synth       = :final_msg_id_synth,
+       event_id           = COALESCE(event_id, :event_id),
+       content_hash       = :win_hash,
+       detail_json        = :win_detail_json,
+       -- 其余胜出内容字段（ts/type/medicine/version/seq 等）与合并元数据
+       remote_id          = COALESCE(remote_id, :remote_id),
+       remote_received_at = COALESCE(remote_received_at, :remote_received_at),
+       synced_at          = COALESCE(synced_at, :synced_at),
+       sync_state         = :final_sync_state,
+       updated_at         = :now
+ WHERE id = :keep_id;                                                      -- 再更新保留行
+--   2) 如内容不同写 conflicts（脱敏）；内容一致仅记合并计数日志
+COMMIT;
+```
 
 **（4）提醒闭环表 `reminders`（本地派生视图，不单独上传云端）**
 
@@ -1794,7 +1823,7 @@ topic read  xiaoyao/medicine/box01/sync/request
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `batchId` | string | 是 | 对应 `sync/batch.batchId`（幂等关联） |
-| `ackedSeq` | int | 是 | 连续确认水位（0 表示无推进；按 `cacheSeq` 计，允许稀疏）；药盒据此标记本地缓存项已同步并推进发送游标 |
+| `ackedSeq` | int | 是 | 确认水位（0 表示无推进；按 `cacheSeq` 升序计，允许稀疏，不越过 `error` 项）；药盒据此标记本地缓存项已同步并推进发送游标 |
 | `nextSeq` | int | 否 | 建议下次发送起点（`ackedSeq+1` 或首个 `error` 的 `cacheSeq`） |
 | `acceptedCount` / `duplicateCount` / `conflictCount` / `rejectedCount` / `errorCount` | int | 是 | 汇总计数（脱敏观测）；`accepted` 项不逐条列入 `results[]` |
 | `results[]` | object[] | 否 | **仅列非 `accepted` 项**（`duplicate`/`conflict`/`rejected`/`error`）；逐项含 `cacheSeq`、`channel`、`msgId`、`status`、可选 `reason`（脱敏错误码，不含药名/原文）；全部 `accepted` 时省略（或空数组），整包 ≤4096 字节 |
@@ -1990,3 +2019,4 @@ topic read  xiaoyao/medicine/box01/sync/request
 | v1.0（演进决策对齐） | 2027-01-02 | 按主人 2027-01-02 确认决策修订第 13 节并分层标注「v1.0 基线 / 已确认演进原则（C-1~C-9）/ 待细化工程细节（13.9）」：写入双向同步（药盒为数据源、冲突按最新 `ts` 取胜并记录脱敏冲突日志）、自动故障转移（连续 3 次心跳/请求失败或约 10~30 秒超时可配）、恢复联网后自动回切阿里云主端点、药盒离线缓存至少 7 天事件/FIFO/按 `msgId` 幂等去重/连上陪伴机器人即增量补传、本地云端为 companion 内模块（与 `companion/medicine` 集成）、数据模型对齐 `iot-smart-medicine-box`、手机端 v1 暂不改；收窄 E-01/E-03/E-08/E-09/E-11 为待细化项；第 11 节补第 13 节交叉引用；第 1~12 节 v1.0 基线不变。 |
 | v1.x 演进设计·阶段 1（待审核/待确认） | 2027-01-02 | 新增 13.10~13.15「阶段 1 设计与协议对齐规格草案」：13.10 companion 侧 SQLite 本地存储模型（schema_version=1、表/字段/索引、boxId↔device_id 与 events/drugs/drafts/confirmed/OCR 映射、权限/保留期/备份/加密/脱敏冲突日志表）；13.11 companion ↔ 阿里云双向同步协议与状态机（LWW + tie-breaker 建议、游标/幂等/退避、云端现有接口复用与 `/api/sync/v1/*` 扩展映射、鉴权/跨仓库边界）；13.12 药盒→companion 离线补传与增量同步接收侧（`sync/hello`、`sync/batch`、`sync/ack`、可选 `sync/request`、`cacheSeq` FIFO、`msgId` 幂等、先落盘再 ack、历史提醒不重播）；13.13 companion 备端点就绪条件与故障转移/自动回切配合；13.14 模块划分（`medicine_store.py`/`medicine_sync.py` 建议）与环境变量/失败降级；13.15 已确认项与待确认项汇总（T-01~T-18，关联 D/E 清单）及阶段 2 边界。**仅文档设计规格，不改实现代码；第 1~12 节 v1.0 基线与 C-1~C-9 不变**。 |
 | v1.x 演进设计·阶段 1（审核修订 M1-M3/L1-L3） | 2027-01-02 | 按 PR #24 审核结论修订 13.10~13.14：**M1** 明确 `sync/*` 在 4096 字节上限内的紧凑策略——`sync/batch` 单批默认 ≤5 条/硬上限 ≤10 且按实际序列化字节动态分包（`XIAOYAO_MEDICINE_CATCHUP_MAX_ITEMS` 默认 5、范围 1~10），`sync/ack` 仅列非 `accepted` 项、默认省略 `results[]`，并同步示例/校验表/环境变量/T-11；**M2** `sync/batch` 校验改为 `count == len(items)`、`items[].cacheSeq` 严格递增、`fromSeq == items[0].cacheSeq`、`toSeq == items[-1].cacheSeq`，允许序号稀疏（不要求连续、不要求 `count == toSeq - fromSeq + 1`），同步 `ackedSeq`/`sync/request` 稀疏语义；**M3** `events` 新增 `msg_id_synth` 标记并补充双唯一键（`msg_id` 与 `event_id`）入库/标识补全/合并/冲突规则，避免云端合成 `msg_id` 与药盒真实 `msg_id` 命中 `ux_events_box_event_id` 时 `IntegrityError` 或误报冲突；**L1** 13.11.5 注明接口 `winner: server/client` 与本地 `conflicts.winner: remote/local` 映射；**L2** 13.11.2 明确来源优先级 `box` = `box_mqtt`/`box_catchup`（平级）、`local` = `local`、`cloud` = `cloud_sync`；**L3** 修正 `XIAOYAO_MEDICINE_CLOUD_TOKEN` 说明语句并为 `plan_versions.box_id` 补 `REFERENCES boxes(box_id)`。**仅文档修订，不改变 v1.0 基线与 C-1~C-9**。 |
+| v1.x 演进设计·阶段 1（第二轮复审修订 M-1/L-1/L-2） | 2027-01-02 | 按 PR #24 第二轮复审结论修订：**M-1** 重写 13.10.3(3)③ 双唯一键规则——改为单事务内**同时**查询 `(box_id, msg_id)` 与 `(box_id, event_id)`（只要 `event_id` 非空即查，不以 `msg_id` 未命中为前提），按 (M,E) 五种分流精确处理（含既有行回填 `event_id` 前确认无占用）；补全同 `event_id` 不同 `msg_id` 四类到达组合（合成+真实、**真实+合成反向到达**、真实+真实、合成+合成）的裁决与 `msg_id`/`msg_id_synth` 保留规则；明确跨行合并事务内顺序为**先 `DELETE` 被合并行、再 `UPDATE` 保留行**并给出占位 SQL 伪代码示例，避免 SQLite 唯一约束 `IntegrityError`；**L-1** `events.msg_id_synth` 注释交叉引用 `13.10.3(3)④` 更正为 `13.10.3(3)③` 并补 `CHECK (msg_id_synth IN (0,1))`；**L-2** 13.12.4 `ackedSeq` 说明「连续确认水位」统一为「确认水位（0 表示无推进；按 `cacheSeq` 升序计，允许稀疏，不越过 `error` 项）」。**仅文档修订，不改变 v1.0 基线与 C-1~C-9**。 |
