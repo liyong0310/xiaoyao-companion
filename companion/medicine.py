@@ -731,15 +731,14 @@ def render_reminder_text(
     template: str,
     med_name: str | None,
     dose_text: str | None,
-    *,
-    redact: bool = True,
 ) -> str:
     """按模板渲染提醒播报文本；返回清洗后文本（空串表示非法，应回 rejected）。
 
     - 模板仅支持 {name}/{dose}，未知占位符按字面保留并告警；
     - 缺 name → "该吃药了：{dose}"；缺 dose → "该吃药了：{name}"；
       两者均缺或模板为空 → "该吃药了，请按时服药哦"；
-    - 渲染后去除控制字符/换行并 trim，超过 200 字符截断并告警。
+    - 渲染后去除控制字符/换行并 trim，超过 200 字符截断并告警；
+    - 本函数不接收脱敏开关：告警日志固定只输出长度/占位符提示，不输出药名原文。
     """
     name = med_name.strip() if isinstance(med_name, str) else ""
     dose = dose_text.strip() if isinstance(dose_text, str) else ""
@@ -960,6 +959,19 @@ def _reason_value(reason_code) -> int:
         return -1
 
 
+def _publish_rc_ok(rc) -> bool:
+    """paho publish 返回的 MQTTMessageInfo.rc 是否成功（0/None 视为成功）。"""
+    if rc is None:
+        return True
+    value = getattr(rc, "value", rc)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value == 0
+    try:
+        return int(value) == 0
+    except (TypeError, ValueError):
+        return bool(value == 0)
+
+
 # ---------------------------------------------------------------------------
 # 服务实现
 # ---------------------------------------------------------------------------
@@ -1004,8 +1016,9 @@ class MedicineMqttService:
 
         self._pending_retries: list[_PendingReminder] = []
         self._pending_token = 0
-        # reminderId -> (boxId, accepted_at monotonic)
-        self._pending_accepted: dict[str, tuple[str, float]] = {}
+        # token -> (boxId, reminderId, accepted_at monotonic)
+        # 以每次提交的唯一 token 为键，避免多药盒同 reminderId 相互覆盖/错发回执
+        self._pending_accepted: dict[str, tuple[str, str, float]] = {}
 
         self._box_state: dict[str, str] = {}
         self._last_heartbeat_at: dict[str, float] = {}
@@ -1024,6 +1037,7 @@ class MedicineMqttService:
             "duplicate_results": 0,
             "accepted": 0,
             "played": 0,
+            "failed": 0,
             "skipped": 0,
             "rejected": 0,
             "plan_state_ignored": 0,
@@ -1252,18 +1266,23 @@ class MedicineMqttService:
             self._throttle[key] = now
         logger.log(level, msg, *args)
 
+    def _bump(self, key: str, delta: int = 1) -> None:
+        """线程安全地累加统计计数；不得在持有 self._lock 时调用。"""
+        with self._lock:
+            self.stats[key] = self.stats.get(key, 0) + delta
+
     # ---- 入站消息处理 ----
     def _handle_message(
         self, topic, raw, retained: bool = False
     ) -> None:
-        self.stats["received"] += 1
+        self._bump("received")
         if not isinstance(topic, str):
-            self.stats["unknown_topic"] += 1
+            self._bump("unknown_topic")
             logger.warning("忽略药盒 MQTT 消息：主题非字符串")
             return
         parsed = parse_topic(topic)
         if parsed is None:
-            self.stats["unknown_topic"] += 1
+            self._bump("unknown_topic")
             logger.warning("忽略未知药盒主题（长度 %d）", len(topic))
             return
         topic_box_id, channel = parsed
@@ -1307,7 +1326,7 @@ class MedicineMqttService:
                 allowed_box_ids=self.config.box_ids,
             )
         except UnknownMessageTypeError:
-            self.stats["unknown_types"] += 1
+            self._bump("unknown_types")
             logger.info(
                 "忽略未知 type 的药盒消息（boxId=%s, channel=%s, 长度=%d）",
                 topic_box_id,
@@ -1325,7 +1344,7 @@ class MedicineMqttService:
             validate_business_fields(payload, channel)
         except MedicineValidationError as exc:
             if channel == "reminder/triggered":
-                self.stats["rejected"] += 1
+                self._bump("rejected")
                 logger.warning(
                     "拒绝药盒提醒（boxId=%s, msgId=%s, reminderId=%s）：%s",
                     envelope.box_id,
@@ -1353,8 +1372,8 @@ class MedicineMqttService:
             payload=payload,
         )
 
-        if self._dedupe.contains_or_add(f"msg:{msg.msg_id}"):
-            self.stats["duplicates"] += 1
+        if self._dedupe.contains_or_add(f"msg:{msg.box_id}:{msg.msg_id}"):
+            self._bump("duplicates")
             logger.info(
                 "忽略重复药盒消息（boxId=%s, type=%s, msgId=%s）",
                 msg.box_id,
@@ -1362,7 +1381,7 @@ class MedicineMqttService:
                 msg.msg_id,
             )
             if msg.channel == "reminder/triggered":
-                self.stats["duplicate_results"] += 1
+                self._bump("duplicate_results")
                 self._send_result(
                     msg.box_id,
                     msg.payload["reminderId"],
@@ -1389,7 +1408,7 @@ class MedicineMqttService:
     def _log_dropped(
         self, box_id: str | None, channel: str | None, size: int, reason: str
     ) -> None:
-        self.stats["dropped_invalid"] += 1
+        self._bump("dropped_invalid")
         logger.warning(
             "丢弃无效药盒消息（boxId=%s, channel=%s, 长度=%d）：%s",
             box_id or "-",
@@ -1422,10 +1441,9 @@ class MedicineMqttService:
             self.config.tts_template,
             med_name,
             dose_text,
-            redact=self.config.log_redact,
         )
         if not text:
-            self.stats["rejected"] += 1
+            self._bump("rejected")
             logger.warning(
                 "药盒提醒渲染结果无效（boxId=%s, msgId=%s, reminderId=%s）",
                 msg.box_id,
@@ -1438,8 +1456,8 @@ class MedicineMqttService:
             return
 
         if self._dedupe.contains_or_add(f"rem:{msg.box_id}:{reminder_id}"):
-            self.stats["duplicates"] += 1
-            self.stats["duplicate_results"] += 1
+            self._bump("duplicates")
+            self._bump("duplicate_results")
             logger.info(
                 "忽略重复药盒提醒（boxId=%s, msgId=%s, reminderId=%s）",
                 msg.box_id,
@@ -1473,7 +1491,7 @@ class MedicineMqttService:
         payload = msg.payload
         event = payload["event"]
         if event not in KNOWN_EVENTS:
-            self.stats["unknown_events"] += 1
+            self._bump("unknown_events")
             if self.config.log_redact:
                 logger.info(
                     "忽略未知药盒事件（boxId=%s, msgId=%s, event 长度=%d）",
@@ -1575,7 +1593,7 @@ class MedicineMqttService:
         result = payload["result"]
         key = f"ack:{msg.box_id}:{cmd_id}"
         if self._dedupe.contains_or_add(key):
-            self.stats["duplicates"] += 1
+            self._bump("duplicates")
             logger.info(
                 "忽略重复药盒 ack（boxId=%s, cmdId=%s）",
                 msg.box_id,
@@ -1594,7 +1612,7 @@ class MedicineMqttService:
         )
 
     def _handle_plan_state(self, msg: MedicineMessage) -> None:
-        self.stats["plan_state_ignored"] += 1
+        self._bump("plan_state_ignored")
         payload = msg.payload
         extras = []
         if "planVersion" in payload:
@@ -1631,13 +1649,16 @@ class MedicineMqttService:
         if priority is not None:
             self._send_terminal_failure(priority, box_id, reminder_id)
             return
+        token = uuid.uuid4().hex
         try:
-            self._controller.submit_medicine_reminder(text, reminder_id)
+            self._controller.submit_medicine_reminder(
+                text, reminder_id, token=token
+            )
         except remote.RemoteApiError as exc:
             outcome = self._classify_submit_error(exc)
             if outcome == "busy":
                 if self.config.reminder_ttl_sec <= 0:
-                    self.stats["skipped"] += 1
+                    self._bump("skipped")
                     logger.info(
                         "设备正忙且不重试，跳过药盒提醒（boxId=%s, reminderId=%s）",
                         box_id,
@@ -1660,13 +1681,13 @@ class MedicineMqttService:
                 box_id,
                 reminder_id,
             )
-            self.stats["rejected"] += 1
+            self._bump("rejected")
             self._send_result(
                 box_id, reminder_id, "rejected", MSG_REJECTED
             )
         else:
-            self._register_accepted(box_id, reminder_id)
-            self.stats["accepted"] += 1
+            self._register_accepted(box_id, reminder_id, token)
+            self._bump("accepted")
             logger.info(
                 "药盒提醒已受理（boxId=%s, reminderId=%s）",
                 box_id,
@@ -1696,7 +1717,7 @@ class MedicineMqttService:
         self, outcome: str, box_id: str, reminder_id: str
     ) -> None:
         if outcome == "listening":
-            self.stats["skipped"] += 1
+            self._bump("skipped")
             logger.info(
                 "监听模式不支持播报，跳过药盒提醒（boxId=%s, reminderId=%s）",
                 box_id,
@@ -1710,7 +1731,7 @@ class MedicineMqttService:
                 reason="listening_mode",
             )
         elif outcome == "no_speaker":
-            self.stats["skipped"] += 1
+            self._bump("skipped")
             logger.info(
                 "语音播报不可用，跳过药盒提醒（boxId=%s, reminderId=%s）",
                 box_id,
@@ -1724,7 +1745,7 @@ class MedicineMqttService:
                 reason="no_speaker",
             )
         elif outcome == "shutting_down":
-            self.stats["skipped"] += 1
+            self._bump("skipped")
             logger.info(
                 "设备关机中，跳过药盒提醒（boxId=%s, reminderId=%s）",
                 box_id,
@@ -1738,7 +1759,7 @@ class MedicineMqttService:
                 reason="shutting_down",
             )
         else:
-            self.stats["rejected"] += 1
+            self._bump("rejected")
             logger.warning(
                 "药盒提醒受理失败（boxId=%s, reminderId=%s, outcome=%s）",
                 box_id,
@@ -1773,9 +1794,15 @@ class MedicineMqttService:
             self.config.reminder_ttl_sec,
         )
 
-    def _register_accepted(self, box_id: str, reminder_id: str) -> None:
+    def _register_accepted(
+        self, box_id: str, reminder_id: str, token: str
+    ) -> None:
         with self._lock:
-            self._pending_accepted[reminder_id] = (box_id, self._clock())
+            self._pending_accepted[token] = (
+                box_id,
+                reminder_id,
+                self._clock(),
+            )
 
     def _process_pending_retries(self) -> None:
         """重试等待中的药盒提醒（约 0.5s 一次；可被单测用假时钟直接驱动）。"""
@@ -1799,15 +1826,16 @@ class MedicineMqttService:
                     priority, item.box_id, item.reminder_id
                 )
                 continue
+            token = uuid.uuid4().hex
             try:
                 self._controller.submit_medicine_reminder(
-                    item.text, item.reminder_id
+                    item.text, item.reminder_id, token=token
                 )
             except remote.RemoteApiError as exc:
                 outcome = self._classify_submit_error(exc)
                 if outcome == "busy":
                     if self._clock() >= item.deadline:
-                        self.stats["skipped"] += 1
+                        self._bump("skipped")
                         logger.info(
                             "药盒提醒等待超时未播报（boxId=%s, reminderId=%s）",
                             item.box_id,
@@ -1833,7 +1861,7 @@ class MedicineMqttService:
                     item.reminder_id,
                 )
                 if self._clock() >= item.deadline:
-                    self.stats["skipped"] += 1
+                    self._bump("skipped")
                     self._send_result(
                         item.box_id,
                         item.reminder_id,
@@ -1844,8 +1872,10 @@ class MedicineMqttService:
                 else:
                     kept.append(item)
             else:
-                self._register_accepted(item.box_id, item.reminder_id)
-                self.stats["accepted"] += 1
+                self._register_accepted(
+                    item.box_id, item.reminder_id, token
+                )
+                self._bump("accepted")
                 logger.info(
                     "药盒提醒已受理（补播；boxId=%s, reminderId=%s）",
                     item.box_id,
@@ -1868,15 +1898,24 @@ class MedicineMqttService:
             self._pending_retries = list(current.values())
 
     def _on_announcement_finished(
-        self, reminder_id: str | None, ok: bool
+        self,
+        reminder_id: str | None,
+        ok: bool,
+        token: str | None = None,
     ) -> None:
         if reminder_id is None or not isinstance(reminder_id, str):
             return
+        if not isinstance(token, str) or not token:
+            # 仅药盒内部提交携带 token；HTTP play_reminder 等无 token，不匹配待回执
+            return
+        entry = None
         with self._lock:
-            entry = self._pending_accepted.pop(reminder_id, None)
+            candidate = self._pending_accepted.get(token)
+            if candidate is not None and candidate[1] == reminder_id:
+                entry = self._pending_accepted.pop(token, None)
         if entry is None:
             return
-        box_id, _accepted_at = entry
+        box_id, _entry_reminder_id, _accepted_at = entry
         logger.info(
             "药盒提醒播报结束（boxId=%s, reminderId=%s, ok=%s）",
             box_id,
@@ -1887,10 +1926,10 @@ class MedicineMqttService:
             return
         if ok:
             # 仅正常完成播报才回 played
-            self.stats["played"] += 1
+            self._bump("played")
             self._send_result(box_id, reminder_id, "played", MSG_PLAYED)
         elif self._controller.shutting_down:
-            self.stats["skipped"] += 1
+            self._bump("skipped")
             self._send_result(
                 box_id,
                 reminder_id,
@@ -1900,7 +1939,7 @@ class MedicineMqttService:
             )
         else:
             # 播报异常或被取消：回 failed，绝不发 played（澄清 M-2）
-            self.stats["skipped"] += 1
+            self._bump("failed")
             self._send_result(
                 box_id,
                 reminder_id,
@@ -1916,7 +1955,7 @@ class MedicineMqttService:
             accepted = list(self._pending_accepted.items())
             self._pending_accepted.clear()
         for item in retries:
-            self.stats["skipped"] += 1
+            self._bump("skipped")
             logger.info(
                 "设备关机，跳过等待中的药盒提醒（boxId=%s, reminderId=%s）",
                 item.box_id,
@@ -1929,8 +1968,8 @@ class MedicineMqttService:
                 MSG_SHUTTING_DOWN,
                 reason="shutting_down",
             )
-        for reminder_id, (box_id, _accepted_at) in accepted:
-            self.stats["skipped"] += 1
+        for _token, (box_id, reminder_id, _accepted_at) in accepted:
+            self._bump("skipped")
             logger.info(
                 "设备关机，取消待播药盒提醒（boxId=%s, reminderId=%s）",
                 box_id,
@@ -1958,7 +1997,7 @@ class MedicineMqttService:
             retain=False,
         )
         if ok:
-            self.stats["time_sync_published"] += 1
+            self._bump("time_sync_published")
             logger.info("已向药盒发布 time/sync（boxId=%s）", box_id)
         return ok
 
@@ -2003,7 +2042,7 @@ class MedicineMqttService:
             qos=QOS,
             retain=False,
         ):
-            self.stats["results_published"] += 1
+            self._bump("results_published")
 
     def _publish(
         self, topic: str, payload: dict, *, qos: int, retain: bool
@@ -2024,9 +2063,17 @@ class MedicineMqttService:
                     MAX_PAYLOAD_BYTES,
                 )
                 return False
-            self._client.publish(
+            info = self._client.publish(
                 topic, payload=data, qos=qos, retain=retain
             )
+            rc = getattr(info, "rc", 0)
+            if not _publish_rc_ok(rc):
+                logger.warning(
+                    "药盒 MQTT 发布未成功（topic=%s, rc=%s）",
+                    topic,
+                    rc,
+                )
+                return False
             return True
         except Exception as exc:
             logger.warning("药盒 MQTT 发布失败（topic=%s）: %s", topic, exc)
@@ -2060,12 +2107,12 @@ class MedicineMqttService:
         now = self._clock()
         stale: list[tuple[str, str]] = []
         with self._lock:
-            for reminder_id, (box_id, accepted_at) in list(
+            for token, (box_id, reminder_id, accepted_at) in list(
                 self._pending_accepted.items()
             ):
                 if now - accepted_at > ACCEPTED_STALE_WARN_SEC:
                     stale.append((box_id, reminder_id))
-                    del self._pending_accepted[reminder_id]
+                    del self._pending_accepted[token]
         for box_id, reminder_id in stale:
             logger.warning(
                 "药盒提醒已受理但超过 %.0f 秒未收到播报完成回调"

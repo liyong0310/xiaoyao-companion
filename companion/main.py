@@ -235,6 +235,9 @@ def _play_remote_announcement(item: dict, speaker, controller) -> None:
     else:
         text = TEST_ANNOUNCEMENT_TEXT
         reminder_id = None
+    announcement_token = item.get("_announcementToken")
+    if not isinstance(announcement_token, str) or not announcement_token:
+        announcement_token = None
     if not isinstance(text, str) or not text:
         logger.warning("忽略空播报内容 (command=%s)", command)
         return
@@ -249,9 +252,14 @@ def _play_remote_announcement(item: dict, speaker, controller) -> None:
         )
         spoken_ok = _speak(speaker, text, stop_event)
     finally:
-        controller.end_activity(previous_mode)
-        # 播报完成通知（药盒 MQTT 联动据此回 played/failed；HTTP 侧语义不变）
-        controller.note_announcement_finished(reminder_id, spoken_ok)
+        # 先通知完成（仍处于 reminder 模式），再恢复 mode：
+        # 药盒 MQTT 联动据此回 played/failed；HTTP 侧语义不变
+        try:
+            controller.note_announcement_finished(
+                reminder_id, spoken_ok, token=announcement_token
+            )
+        finally:
+            controller.end_activity(previous_mode)
 
 
 def _shutdown_remote(service) -> None:

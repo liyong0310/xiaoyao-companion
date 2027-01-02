@@ -111,6 +111,7 @@ class FakeClient:
         self.loop_kwargs: list[dict] = []
         self.connect_async_error: Exception | None = None
         self.publish_error: Exception | None = None
+        self.publish_rc = 0
         self.subscribe_error: Exception | None = None
         self._stop_loop = threading.Event()
         self._lock = threading.Lock()
@@ -151,7 +152,7 @@ class FakeClient:
                 "qos": qos,
                 "retain": retain,
             })
-        return SimpleNamespace(rc=0)
+        return SimpleNamespace(rc=self.publish_rc)
 
     # ---- 测试驱动辅助 ----
     def simulate_connect(self, reason_code=0):
@@ -1381,6 +1382,45 @@ def test_publish_error_does_not_crash(services, caplog):
     assert "发布失败" in caplog.text
 
 
+@pytest.mark.parametrize("rc", [4, SimpleNamespace(value=5)])
+def test_nonzero_publish_rc_is_failure_and_not_counted(services, rc, caplog):
+    caplog.set_level(logging.WARNING, logger="companion.medicine")
+    client = FakeClient()
+    client.publish_rc = rc
+    controller = RemoteController(speaker_ready=lambda: True)
+    service, controller, client, _, _ = make_service(
+        services,
+        controller=controller,
+        client=client,
+        box_ids=("box01",),
+    )
+    # 连接后 time/sync 发布返回非 0 rc：不算发布成功
+    assert service.stats["time_sync_published"] == 0
+    assert "发布未成功" in caplog.text
+
+    caplog.clear()
+    deliver_trigger(client, "rem-rc")
+    assert service.stats["results_published"] == 0
+    assert "发布未成功" in caplog.text
+    # 设备侧仍正常入队播报（rc 只影响发布成功计数/回执可靠性判断）
+    assert controller.poll_command()["params"]["reminderId"] == "rem-rc"
+
+
+def test_publish_rc_success_object_counts_published(services):
+    client = FakeClient()
+    client.publish_rc = SimpleNamespace(value=0)
+    controller = RemoteController(speaker_ready=lambda: True)
+    service, controller, client, _, _ = make_service(
+        services,
+        controller=controller,
+        client=client,
+        box_ids=("box01",),
+    )
+    assert service.stats["time_sync_published"] == 1
+    deliver_trigger(client, "rem-rc-ok")
+    assert service.stats["results_published"] == 1
+
+
 # ---------------------------------------------------------------------------
 # 4. 幂等去重
 # ---------------------------------------------------------------------------
@@ -1469,6 +1509,51 @@ def test_duplicate_event_msg_id_processed_once(services, caplog):
     assert service.stats["duplicates"] == 1
 
 
+def test_msg_id_dedupe_isolated_per_box_for_events(services, caplog):
+    caplog.set_level(logging.INFO, logger="companion.medicine")
+    service, controller, client, _, _ = make_service(services)
+    p1 = valid_payload_for("event", boxId="box01", msgId="same-evt")
+    p2 = valid_payload_for("event", boxId="box02", msgId="same-evt")
+    # 两个药盒使用相同 msgId：互不误判为重复
+    client.deliver(channel_topic("event", "box01"), p1)
+    client.deliver(channel_topic("event", "box02"), p2)
+    assert caplog.text.count("收到药盒事件") == 2
+    assert service.stats["duplicates"] == 0
+    # 同盒重投仍去重
+    client.deliver(channel_topic("event", "box01"), p1)
+    assert caplog.text.count("收到药盒事件") == 2
+    assert service.stats["duplicates"] == 1
+
+
+def test_same_msg_id_across_boxes_not_deduplicated_for_reminders(services):
+    service, controller, client, _, _ = make_service(services)
+    payload1 = deliver_trigger(
+        client, "same-rem", box_id="box01", msg_id="shared-msg"
+    )
+    item1 = controller.poll_command()
+    payload2 = deliver_trigger(
+        client, "same-rem", box_id="box02", msg_id="shared-msg"
+    )
+    item2 = controller.poll_command()
+    results = client.result_payloads()
+    assert [(r["boxId"], r["result"]) for r in results] == [
+        ("box01", "accepted"),
+        ("box02", "accepted"),
+    ]
+    assert service.stats["duplicates"] == 0
+    assert item1["params"]["reminderId"] == "same-rem"
+    assert item2["params"]["reminderId"] == "same-rem"
+
+    # 同盒重投（同 msgId）正常回 duplicate
+    client.deliver(channel_topic("reminder/triggered", "box01"), payload1)
+    dup1 = client.result_payloads()[-1]
+    assert (dup1["boxId"], dup1["result"]) == ("box01", "duplicate")
+    client.deliver(channel_topic("reminder/triggered", "box02"), payload2)
+    dup2 = client.result_payloads()[-1]
+    assert (dup2["boxId"], dup2["result"]) == ("box02", "duplicate")
+    assert service.stats["duplicates"] == 2
+
+
 # ---------------------------------------------------------------------------
 # 5. 提醒 → 播报链路
 # ---------------------------------------------------------------------------
@@ -1498,13 +1583,13 @@ def test_reminder_idle_accepted_then_played(services):
     assert all(m["qos"] == 1 and m["retain"] is False for m in published)
 
     item = controller.poll_command()
-    assert item == {
-        "command": COMMAND_PLAY_REMINDER,
-        "params": {
-            "text": "该吃药了：阿司匹林，1片",
-            "reminderId": "rem-1",
-        },
+    assert item["command"] == COMMAND_PLAY_REMINDER
+    assert item["params"] == {
+        "text": "该吃药了：阿司匹林，1片",
+        "reminderId": "rem-1",
     }
+    assert isinstance(item["_announcementToken"], str)
+    assert item["_announcementToken"]
     assert controller.mode == "idle"
     assert service.stats["accepted"] == 1
 
@@ -1548,6 +1633,10 @@ def test_playback_failure_sends_failed_never_played(services):
     assert "played" not in [r["result"] for r in results]
     assert "reason" not in results[1]
     assert controller.mode == "idle"
+    # L1：播报失败单独计入 failed，不混入 skipped
+    assert service.stats["failed"] == 1
+    assert service.stats["skipped"] == 0
+    assert service.stats["played"] == 0
 
 
 def test_playback_exception_sends_failed_not_played(services):
@@ -1569,6 +1658,86 @@ def test_playback_exception_sends_failed_not_played(services):
     results = client.result_payloads()
     assert [r["result"] for r in results] == ["accepted", "failed"]
     assert "played" not in [r["result"] for r in results]
+    assert service.stats["failed"] == 1
+    assert service.stats["skipped"] == 0
+    assert service.stats["played"] == 0
+
+
+def test_two_boxes_same_reminder_id_receipts_attributed_per_box(services):
+    """M2：两盒同 reminderId 并发在途时，按提交 token 精确回执，不串盒。"""
+    controller = RemoteController(speaker_ready=lambda: True)
+    service, controller, client, _, _ = make_service(
+        services, controller=controller
+    )
+    deliver_trigger(client, "shared-rem", box_id="box01", msg_id="m-b1")
+    item1 = controller.poll_command()
+    # 主循环已取出 item1 但尚未进入 reminder 模式的并发窗口：
+    # box02 使用相同 reminderId 仍可被受理，pending 记录不得互相覆盖
+    deliver_trigger(client, "shared-rem", box_id="box02", msg_id="m-b2")
+    item2 = controller.poll_command()
+    assert item1["params"]["reminderId"] == "shared-rem"
+    assert item2["params"]["reminderId"] == "shared-rem"
+    assert item1["_announcementToken"] != item2["_announcementToken"]
+    assert len(service._pending_accepted) == 2
+    assert [(r["boxId"], r["result"]) for r in client.result_payloads()] == [
+        ("box01", "accepted"),
+        ("box02", "accepted"),
+    ]
+
+    main._play_remote_announcement(item1, RecordingSpeaker(), controller)
+    results = client.result_payloads()
+    assert results[-1]["boxId"] == "box01"
+    assert results[-1]["reminderId"] == "shared-rem"
+    assert results[-1]["result"] == "played"
+    assert client.published_messages()[-1]["topic"] == topic_for(
+        "box01", "reminder/result"
+    )
+    assert len(service._pending_accepted) == 1
+
+    main._play_remote_announcement(item2, RecordingSpeaker(), controller)
+    results = client.result_payloads()
+    assert [(r["boxId"], r["reminderId"], r["result"]) for r in results] == [
+        ("box01", "shared-rem", "accepted"),
+        ("box02", "shared-rem", "accepted"),
+        ("box01", "shared-rem", "played"),
+        ("box02", "shared-rem", "played"),
+    ]
+    assert client.published_messages()[-1]["topic"] == topic_for(
+        "box02", "reminder/result"
+    )
+    assert service._pending_accepted == {}
+    assert service.stats["played"] == 2
+    assert service.stats["failed"] == 0
+    assert controller.mode == "idle"
+
+
+def test_announcement_without_token_does_not_match_medicine_pending(services):
+    """HTTP play_reminder 等无 token 完成回调不会误消耗药盒待回执记录。"""
+    controller = RemoteController(speaker_ready=lambda: True)
+    service, controller, client, _, _ = make_service(
+        services, controller=controller
+    )
+    deliver_trigger(client, "shared-rem", box_id="box01", msg_id="m-b1")
+    item = controller.poll_command()
+    assert len(service._pending_accepted) == 1
+    # 模拟 HTTP 播报同 reminderId 但无 token
+    main._play_remote_announcement(
+        {
+            "command": COMMAND_PLAY_REMINDER,
+            "params": {"text": "该吃药了", "reminderId": "shared-rem"},
+        },
+        RecordingSpeaker(),
+        controller,
+    )
+    assert len(service._pending_accepted) == 1
+    assert [r["result"] for r in client.result_payloads()] == ["accepted"]
+    # 药盒提交携带 token 的正常完成仍能精确回执
+    main._play_remote_announcement(item, RecordingSpeaker(), controller)
+    results = client.result_payloads()
+    assert [(r["boxId"], r["result"]) for r in results] == [
+        ("box01", "accepted"),
+        ("box01", "played"),
+    ]
 
 
 def test_playback_cancelled_during_shutdown_sends_skipped_shutting_down(
@@ -1998,7 +2167,7 @@ def test_reminder_template_branches(caplog):
     # 超过 200 字符截断并告警
     caplog.clear()
     long_template = "{name}" * 60
-    out = render_reminder_text(long_template, "A" * 40, "1片", redact=True)
+    out = render_reminder_text(long_template, "A" * 40, "1片")
     assert len(out) == 200
     assert out == "A" * 200
     assert "超过 200 字符" in caplog.text
@@ -2413,6 +2582,35 @@ def test_stop_is_bounded_even_if_network_thread_hangs(services, caplog):
         service._loop_thread.join(timeout=1.0)
 
 
+def test_stats_updates_are_thread_safe(services):
+    """L2：多线程并发入站消息时 stats 计数经 self._lock 保护且不丢失。"""
+    service, controller, client, _, _ = make_service(services)
+    thread_count = 6
+    per_thread = 20
+
+    def worker(tid: int) -> None:
+        for i in range(per_thread):
+            client.deliver(
+                channel_topic("heartbeat"),
+                valid_payload_for(
+                    "heartbeat", msgId=f"hb-thread-{tid}-{i}"
+                ),
+            )
+
+    threads = [
+        threading.Thread(target=worker, args=(tid,), daemon=True)
+        for tid in range(thread_count)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+    assert not any(thread.is_alive() for thread in threads)
+    assert service.stats["received"] == thread_count * per_thread
+    assert service.stats["duplicates"] == 0
+    assert service.stats["dropped_invalid"] == 0
+
+
 def test_service_never_raises_from_on_message(services, caplog):
     caplog.set_level(logging.WARNING, logger="companion.medicine")
     service, controller, client, _, _ = make_service(services)
@@ -2489,7 +2687,7 @@ def test_announcement_finished_listener_exception_isolated(services, caplog):
     caplog.set_level(logging.WARNING, logger="companion.remote")
     controller = RemoteController(speaker_ready=lambda: True)
 
-    def bad_finished(reminder_id, ok):
+    def bad_finished(reminder_id, ok, token):
         raise RuntimeError("finished boom")
 
     controller.add_announcement_listener(bad_finished)
@@ -2824,9 +3022,13 @@ def test_main_run_survives_medicine_stop_exception(monkeypatch, caplog):
 def test_play_remote_announcement_notifies_controller_finished():
     controller = RemoteController(speaker_ready=lambda: True)
     notifications: list[tuple] = []
-    controller.add_announcement_listener(
-        lambda reminder_id, ok: notifications.append((reminder_id, ok))
-    )
+    modes_during_callback: list[str] = []
+
+    def listener(reminder_id, ok, token):
+        notifications.append((reminder_id, ok, token))
+        modes_during_callback.append(controller.mode)
+
+    controller.add_announcement_listener(listener)
     speaker = RecordingSpeaker()
     main._play_remote_announcement(
         {
@@ -2836,7 +3038,9 @@ def test_play_remote_announcement_notifies_controller_finished():
         speaker,
         controller,
     )
-    assert notifications == [("rem-9", True)]
+    assert notifications == [("rem-9", True, None)]
+    # M2：先回调完成通知（仍在 reminder 模式），再恢复 previous_mode
+    assert modes_during_callback == ["reminder"]
     assert controller.mode == "idle"
 
     notifications.clear()
@@ -2848,7 +3052,7 @@ def test_play_remote_announcement_notifies_controller_finished():
         RecordingSpeaker(result=False),
         controller,
     )
-    assert notifications == [(None, False)]
+    assert notifications == [(None, False, None)]
 
     notifications.clear()
     main._play_remote_announcement(
@@ -2856,14 +3060,29 @@ def test_play_remote_announcement_notifies_controller_finished():
         RecordingSpeaker(),
         controller,
     )
-    assert notifications == [(None, True)]
+    assert notifications == [(None, True, None)]
+
+    # 药盒内部提交携带的 token 原样透传给完成回调
+    notifications.clear()
+    main._play_remote_announcement(
+        {
+            "command": COMMAND_PLAY_REMINDER,
+            "params": {"text": "该吃药了", "reminderId": "rem-tok"},
+            "_announcementToken": "tok-abc",
+        },
+        RecordingSpeaker(),
+        controller,
+    )
+    assert notifications == [("rem-tok", True, "tok-abc")]
 
 
 def test_play_remote_announcement_no_speaker_notifies_false():
     controller = RemoteController()
     notifications: list[tuple] = []
     controller.add_announcement_listener(
-        lambda reminder_id, ok: notifications.append((reminder_id, ok))
+        lambda reminder_id, ok, token: notifications.append(
+            (reminder_id, ok, token)
+        )
     )
     main._play_remote_announcement(
         {
@@ -2873,5 +3092,5 @@ def test_play_remote_announcement_no_speaker_notifies_false():
         speaker=None,
         controller=controller,
     )
-    assert notifications == [("rem-ns", False)]
+    assert notifications == [("rem-ns", False, None)]
     assert controller.mode == "idle"
