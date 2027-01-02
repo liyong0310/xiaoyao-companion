@@ -23,12 +23,39 @@ static uint32_t gimbal_abs(int32_t v)
 
 static void gimbal_emit(xf_gimbal_t *g, uint8_t code, uint8_t detail, uint16_t arg, uint32_t now_ms)
 {
+    xf_event_t ev;
+    uint8_t slot;
+    ev.event_code = code;
+    ev.detail = detail;
+    ev.arg = arg;
+    ev.timestamp_ms = now_ms;
+
+    if (g->event_count >= XF_GIMBAL_EVENT_QUEUE_LEN) {
+        g->event_head = (uint8_t)((g->event_head + 1u) % XF_GIMBAL_EVENT_QUEUE_LEN);
+        g->event_count = (uint8_t)(XF_GIMBAL_EVENT_QUEUE_LEN - 1u);
+        g->event_dropped++;
+    }
+    slot = (uint8_t)((g->event_head + g->event_count) % XF_GIMBAL_EVENT_QUEUE_LEN);
+    g->event_queue[slot] = ev;
+    g->event_count++;
+
     g->last_event.event_code = code;
     g->last_event.detail = detail;
     g->last_event.arg = arg;
     g->last_event.timestamp_ms = now_ms;
     g->has_event = true;
     g->last_event_ms = now_ms;
+}
+
+bool xf_gimbal_pop_event(xf_gimbal_t *g, xf_event_t *out)
+{
+    if (g == 0 || out == 0 || g->event_count == 0u) {
+        return false;
+    }
+    *out = g->event_queue[g->event_head];
+    g->event_head = (uint8_t)((g->event_head + 1u) % XF_GIMBAL_EVENT_QUEUE_LEN);
+    g->event_count--;
+    return true;
 }
 
 static void gimbal_ack_set(xf_ack_reply_t *ack, uint8_t cmd, xf_result_t result, uint16_t detail)
@@ -42,6 +69,19 @@ static void gimbal_ack_set(xf_ack_reply_t *ack, uint8_t cmd, xf_result_t result,
     ack->ack.detail = detail;
 }
 
+static bool gimbal_abort_ota_on_stop(xf_gimbal_t *g, uint32_t now_ms)
+{
+    bool aborted = false;
+    if (g->ota != 0) {
+        aborted = xf_ota_force_abort(g->ota, now_ms);
+        g->ota_busy = xf_ota_is_busy(g->ota);
+        if (aborted) {
+            gimbal_emit(g, XF_GEVT_OTA_RESULT, (uint8_t)XF_OTA_RES_ERR_ABORTED, 0u, now_ms);
+        }
+    }
+    return aborted;
+}
+
 static void gimbal_latch_estop(xf_gimbal_t *g, uint8_t source_bit, uint8_t detail, uint16_t arg, uint32_t now_ms)
 {
     bool newly = ((g->estop_state & source_bit) == 0u) || (g->state != XF_GSTATE_ESTOP_LATCHED);
@@ -53,6 +93,7 @@ static void gimbal_latch_estop(xf_gimbal_t *g, uint8_t source_bit, uint8_t detai
     g->tilt_step_frac = 0u;
     g->cmd_speed_ddeg_s = 0;
     g->torque_enabled = true; /* B5：急停锁存保持位置、不卸力 */
+    (void)gimbal_abort_ota_on_stop(g, now_ms);
     if (newly) {
         gimbal_emit(g, XF_GEVT_ESTOP, detail, arg, now_ms);
     }
@@ -73,6 +114,7 @@ static void gimbal_latch_fault(xf_gimbal_t *g, uint8_t cause_bit, uint8_t fault_
     g->tilt_step_frac = 0u;
     g->cmd_speed_ddeg_s = 0;
     g->torque_enabled = true; /* 保持位置，不卸力 */
+    (void)gimbal_abort_ota_on_stop(g, now_ms);
     gimbal_emit(g, event_code, detail, arg, now_ms);
 }
 
@@ -198,7 +240,7 @@ void xf_gimbal_report_blocked(xf_gimbal_t *g, uint8_t axis, uint16_t load, uint3
         return;
     }
     if (g->state == XF_GSTATE_HOMING) {
-        gimbal_emit(g, XF_GEVT_BLOCKED, axis, load, now_ms);
+        /* L-R3：HOMING 受阻只上报 HOMING_FAILED（arg=2），不先发 BLOCKED 再被覆盖 */
         gimbal_latch_fault(g, XF_GCAUSE_HOME_FAILED, XF_GFAULT_HOME_FAILED,
                            XF_GEVT_HOMING_FAILED, axis, 2u, now_ms);
         return;
@@ -210,6 +252,8 @@ void xf_gimbal_report_blocked(xf_gimbal_t *g, uint8_t axis, uint16_t load, uint3
         g->fault_flags |= XF_GFAULT_BLOCKED;
         g->target_pan_ddeg = g->actual_pan_ddeg;
         g->target_tilt_ddeg = g->actual_tilt_ddeg;
+        g->pan_step_frac = 0u;
+        g->tilt_step_frac = 0u;
         g->cmd_speed_ddeg_s = 0;
         g->torque_enabled = true;
         gimbal_emit(g, XF_GEVT_BLOCKED, axis, load, now_ms);
@@ -234,8 +278,11 @@ void xf_gimbal_clear_fault_cause(xf_gimbal_t *g, uint8_t cause_bit)
     /* 按位清除：支持一次传入多个原因位（如 BLOCKED|LIMIT） */
     g->fault_cause_mask &= (uint8_t)(~cause_bit);
 
-    if (cause_bit & (XF_GCAUSE_BLOCKED | XF_GCAUSE_LIMIT)) {
-        clear_mask |= (uint8_t)(XF_GFAULT_BLOCKED | XF_GFAULT_LIMIT);
+    if (cause_bit & XF_GCAUSE_BLOCKED) {
+        clear_mask |= XF_GFAULT_BLOCKED;
+    }
+    if (cause_bit & XF_GCAUSE_LIMIT) {
+        clear_mask |= XF_GFAULT_LIMIT;
     }
     if (cause_bit & XF_GCAUSE_SERVO) {
         clear_mask |= XF_GFAULT_SERVO;
@@ -270,6 +317,16 @@ void xf_gimbal_tick(xf_gimbal_t *g, uint32_t now_ms)
     }
     dt = (uint32_t)(now_ms - g->last_tick_ms);
     g->last_tick_ms = now_ms;
+
+    /* 驱动 OTA 超时检测并同步 busy/事件（H-R2） */
+    if (g->ota != 0) {
+        uint8_t prev_ota_state = g->ota->state;
+        xf_ota_tick(g->ota, now_ms);
+        if (prev_ota_state == XF_OTA_STATE_RECEIVING && g->ota->state == XF_OTA_STATE_FAILED) {
+            gimbal_emit(g, XF_GEVT_OTA_RESULT, g->ota->result, 0u, now_ms);
+        }
+        g->ota_busy = xf_ota_is_busy(g->ota);
+    }
 
     switch (g->state) {
     case XF_GSTATE_MOVING:
@@ -464,6 +521,9 @@ xf_result_t xf_gimbal_handle_frame(xf_gimbal_t *g, const xf_frame_t *f, uint32_t
         speed = (m.speed_ddeg_s == 0u) ? g->max_speed_ddeg_s : m.speed_ddeg_s;
         g->target_pan_ddeg = m.pan_ddeg;
         g->target_tilt_ddeg = m.tilt_ddeg;
+        /* L-R4：新目标/换向清零步进余数，避免旧方向小数余数带入新运动 */
+        g->pan_step_frac = 0u;
+        g->tilt_step_frac = 0u;
         g->cmd_speed_ddeg_s = speed;
         g->state = XF_GSTATE_MOVING;
         g->last_valid_rx_ms = now_ms;
@@ -492,6 +552,8 @@ xf_result_t xf_gimbal_handle_frame(xf_gimbal_t *g, const xf_frame_t *f, uint32_t
         }
         g->target_pan_ddeg = (int16_t)XF_G_HOME_PAN_DDEG;
         g->target_tilt_ddeg = (int16_t)XF_G_HOME_TILT_DDEG;
+        g->pan_step_frac = 0u;
+        g->tilt_step_frac = 0u;
         g->cmd_speed_ddeg_s = (uint16_t)XF_G_HOME_SPEED_DDEG_S;
         g->state = XF_GSTATE_HOMING;
         g->homing_start_ms = now_ms;

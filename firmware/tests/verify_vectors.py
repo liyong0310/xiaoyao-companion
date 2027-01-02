@@ -92,6 +92,7 @@ CAN_ID_TO_CMD = {v[1]: k for k, v in CMD_TABLE.items()}
 CAN_EXAMPLES = [
     ("HEARTBEAT", 0x100, 4, "40 E2 01 00"),
     ("SET_VELOCITY", 0x101, 6, "C8 00 00 00 00 00"),
+    ("BRAKE", 0x102, 0, ""),
     ("ESTOP", 0x103, 1, "00"),
     ("CLEAR_ESTOP", 0x104, 1, "A5"),
     ("GET_CONFIG", 0x108, 1, "01"),

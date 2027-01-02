@@ -1230,3 +1230,166 @@ void test_safety_pr21_fixes(void)
         (void)crc;
     }
 }
+
+void test_safety_r2_fixes(void)
+{
+    xf_safety_t s;
+    xf_ota_t ota;
+    uint8_t storage[128];
+    uint8_t pl[64] = { 0 };
+    uint8_t chunk[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    xf_ack_reply_t ack;
+    xf_event_t ev;
+    xf_result_t r;
+    int n_events;
+    int saw_ota_result;
+    int saw_estop_or_fault;
+
+    /* ---------- M-R1：多路前向传感器任一路无效（{800,-1,800}）按故障处理 ---------- */
+    {
+        int16_t mixed[3] = { 800, -1, 800 };
+        int16_t mixed_zero[3] = { 800, 0, 800 };
+        setup_ready(&s);
+        xf_safety_set_obstacles(&s, mixed, 3, false, false, 2);
+        XF_CHECK((s.aux_flags & XF_AUX_OBSTACLE_STOP) != 0);
+        XF_CHECK((s.aux_flags & XF_AUX_OBSTACLE_SLOW) == 0);
+        XF_CHECK((s.fault_flags & XF_FAULT_SENSOR) != 0);
+        XF_CHECK(s.last_event.event_code == XF_EVT_SENSOR_FAULT && s.last_event.detail == 1);
+        /* 边沿：同状态再次上报不应重复发 SENSOR_FAULT（取完首条事件后队列为空） */
+        XF_CHECK(xf_safety_pop_event(&s, &ev));
+        XF_CHECK(ev.event_code == XF_EVT_SENSOR_FAULT);
+        xf_safety_set_obstacles(&s, mixed, 3, false, false, 3);
+        XF_CHECK(!xf_safety_pop_event(&s, &ev));
+        /* 前进被拒并上报 OBSTACLE_STOP detail=2；后退允许 */
+        r = cmd_velocity(&s, 100, 0, 4, 0);
+        XF_CHECK(r == XF_RES_REJECTED_STATE);
+        XF_CHECK(s.last_event.event_code == XF_EVT_OBSTACLE_STOP &&
+                 s.last_event.detail == 2 && s.last_event.arg == 0);
+        XF_CHECK(s.state == XF_STATE_READY && s.actual_linear_mm_s == 0);
+        r = cmd_velocity(&s, -100, 0, 5, 0);
+        XF_CHECK(r == XF_RES_OK);
+        XF_CHECK(s.state == XF_STATE_RUNNING && s.actual_linear_mm_s == -100);
+
+        setup_ready(&s);
+        xf_safety_set_obstacles(&s, mixed_zero, 3, false, false, 2);
+        XF_CHECK((s.aux_flags & XF_AUX_OBSTACLE_STOP) != 0);
+        XF_CHECK((s.fault_flags & XF_FAULT_SENSOR) != 0);
+        r = cmd_velocity(&s, 100, 0, 3, 0);
+        XF_CHECK(r == XF_RES_REJECTED_STATE);
+        XF_CHECK(s.last_event.event_code == XF_EVT_OBSTACLE_STOP && s.last_event.detail == 2);
+    }
+
+    /* ---------- H-R2：物理急停立即中止进行中的 OTA ---------- */
+    xf_safety_init(&s, 0);
+    xf_safety_boot_complete(&s, 0);
+    ota_setup_relaxed(&ota, 0, storage, sizeof(storage), 128);
+    xf_safety_attach_ota(&s, &ota);
+    xf_put_u32_le(&pl[0], 64);
+    xf_put_u32_le(&pl[4], 0u);
+    XF_CHECK(send_cmd(&s, XF_CMD_OTA_BEGIN, 0, pl, 8, 10, &ack) == XF_RES_OK);
+    XF_CHECK(ota.state == XF_OTA_STATE_RECEIVING && s.ota_busy);
+    XF_CHECK(xf_enc_ota_data(0, chunk, 8, pl, 12));
+    XF_CHECK(send_cmd(&s, XF_CMD_OTA_DATA, 0, pl, 12, 20, &ack) == XF_RES_OK);
+    XF_CHECK(ota.bytes_received == 8 && ota.progress_pct == 12);
+
+    xf_safety_update_physical_estop(&s, true, 30);
+    XF_CHECK(s.state == XF_STATE_ESTOP_LATCHED);
+    XF_CHECK(ota.state == XF_OTA_STATE_FAILED && ota.result == XF_OTA_RES_ERR_ABORTED);
+    XF_CHECK(ota.progress_pct == 0 && ota.bytes_received == 0);
+    XF_CHECK(ota.running_crc == xf_crc32_init());
+    XF_CHECK(!xf_ota_is_busy(&ota) && !s.ota_busy);
+    XF_CHECK(s.last_event.event_code == XF_EVT_ESTOP_TRIGGERED && s.last_event.detail == 1);
+    n_events = 0;
+    saw_ota_result = 0;
+    saw_estop_or_fault = 0;
+    while (xf_safety_pop_event(&s, &ev)) {
+        n_events++;
+        if (ev.event_code == XF_EVT_OTA_RESULT && ev.detail == XF_OTA_RES_ERR_ABORTED) {
+            saw_ota_result = 1;
+        }
+        if (ev.event_code == XF_EVT_ESTOP_TRIGGERED && ev.detail == 1) {
+            saw_estop_or_fault = 1;
+        }
+    }
+    XF_CHECK(n_events == 2);
+    XF_CHECK(saw_ota_result && saw_estop_or_fault);
+
+    /* 物理复位 + 本地清除后：旧 OTA_DATA 被拒（OTA 已 FAILED），重新 ARM 正常 */
+    xf_safety_update_physical_estop(&s, false, 40);
+    XF_CHECK(xf_safety_local_clear_estop(&s, 0xA5, 50) == XF_RES_OK);
+    XF_CHECK(s.state == XF_STATE_SAFE);
+    XF_CHECK(xf_enc_ota_data(0, chunk, 8, pl, 12));
+    r = send_cmd(&s, XF_CMD_OTA_DATA, 0, pl, 12, 51, &ack);
+    XF_CHECK(r == XF_RES_REJECTED_STATE);
+    XF_CHECK(ack.expect_ack && ack.ack.result == XF_RES_REJECTED_STATE &&
+             ack.ack.detail == XF_OTA_RES_ERR_STATE);
+    XF_CHECK(ota.state == XF_OTA_STATE_FAILED && ota.bytes_received == 0);
+    XF_CHECK(cmd_heartbeat(&s, 52) == XF_RES_OK);
+    XF_CHECK(cmd_arm(&s, 0xA5, 53, &ack) == XF_RES_OK);
+    XF_CHECK(s.state == XF_STATE_READY);
+    r = send_cmd(&s, XF_CMD_OTA_DATA, 0, pl, 12, 54, &ack);
+    XF_CHECK(r == XF_RES_REJECTED_STATE);
+    XF_CHECK(ota.state == XF_OTA_STATE_FAILED);
+
+    /* ---------- H-R2：软件急停立即中止 OTA ---------- */
+    xf_safety_init(&s, 0);
+    xf_safety_boot_complete(&s, 0);
+    ota_setup_relaxed(&ota, 0, storage, sizeof(storage), 128);
+    xf_safety_attach_ota(&s, &ota);
+    xf_put_u32_le(&pl[0], 64);
+    xf_put_u32_le(&pl[4], 0u);
+    XF_CHECK(send_cmd(&s, XF_CMD_OTA_BEGIN, 0, pl, 8, 10, &ack) == XF_RES_OK);
+    XF_CHECK(xf_enc_ota_data(0, chunk, 8, pl, 12));
+    XF_CHECK(send_cmd(&s, XF_CMD_OTA_DATA, 0, pl, 12, 20, &ack) == XF_RES_OK);
+    XF_CHECK(ota.bytes_received == 8);
+    XF_CHECK(cmd_estop(&s, 0x00, 30, &ack) == XF_RES_OK);
+    XF_CHECK(s.state == XF_STATE_ESTOP_LATCHED);
+    XF_CHECK(ota.state == XF_OTA_STATE_FAILED && ota.result == XF_OTA_RES_ERR_ABORTED);
+    XF_CHECK(ota.progress_pct == 0 && ota.bytes_received == 0 && !s.ota_busy);
+    XF_CHECK(s.last_event.event_code == XF_EVT_ESTOP_TRIGGERED && s.last_event.detail == 2);
+    saw_ota_result = 0;
+    while (xf_safety_pop_event(&s, &ev)) {
+        if (ev.event_code == XF_EVT_OTA_RESULT && ev.detail == XF_OTA_RES_ERR_ABORTED) {
+            saw_ota_result = 1;
+        }
+    }
+    XF_CHECK(saw_ota_result);
+
+    /* ---------- H-R2：故障锁存立即中止 OTA ---------- */
+    xf_safety_init(&s, 0);
+    xf_safety_boot_complete(&s, 0);
+    ota_setup_relaxed(&ota, 0, storage, sizeof(storage), 128);
+    xf_safety_attach_ota(&s, &ota);
+    xf_put_u32_le(&pl[0], 64);
+    xf_put_u32_le(&pl[4], 0u);
+    XF_CHECK(send_cmd(&s, XF_CMD_OTA_BEGIN, 0, pl, 8, 10, &ack) == XF_RES_OK);
+    XF_CHECK(xf_enc_ota_data(0, chunk, 8, pl, 12));
+    XF_CHECK(send_cmd(&s, XF_CMD_OTA_DATA, 0, pl, 12, 20, &ack) == XF_RES_OK);
+    xf_safety_report_stall(&s, 1, 4000, 30);
+    XF_CHECK(s.state == XF_STATE_FAULT_LATCHED);
+    XF_CHECK(ota.state == XF_OTA_STATE_FAILED && ota.result == XF_OTA_RES_ERR_ABORTED);
+    XF_CHECK(ota.progress_pct == 0 && ota.bytes_received == 0 && !s.ota_busy);
+    XF_CHECK(s.last_event.event_code == XF_EVT_STALL_FAULT);
+    saw_ota_result = 0;
+    while (xf_safety_pop_event(&s, &ev)) {
+        if (ev.event_code == XF_EVT_OTA_RESULT && ev.detail == XF_OTA_RES_ERR_ABORTED) {
+            saw_ota_result = 1;
+        }
+    }
+    XF_CHECK(saw_ota_result);
+
+    /* ---------- H-R2：safety_tick 驱动 xf_ota_tick（超时 -> FAILED/ERR_TIMEOUT + 事件） ---------- */
+    xf_safety_init(&s, 0);
+    xf_safety_boot_complete(&s, 0);
+    ota_setup_relaxed(&ota, 0, storage, sizeof(storage), 128);
+    xf_safety_attach_ota(&s, &ota);
+    xf_put_u32_le(&pl[0], 64);
+    xf_put_u32_le(&pl[4], 0u);
+    XF_CHECK(send_cmd(&s, XF_CMD_OTA_BEGIN, 0, pl, 8, 10, &ack) == XF_RES_OK);
+    XF_CHECK(ota.state == XF_OTA_STATE_RECEIVING && s.ota_busy);
+    xf_safety_tick(&s, 5100); /* 距 last_activity(10) 5090ms > 5000ms */
+    XF_CHECK(ota.state == XF_OTA_STATE_FAILED && ota.result == XF_OTA_RES_ERR_TIMEOUT);
+    XF_CHECK(!s.ota_busy && !xf_ota_is_busy(&ota));
+    XF_CHECK(s.last_event.event_code == XF_EVT_OTA_RESULT &&
+             s.last_event.detail == XF_OTA_RES_ERR_TIMEOUT);
+}

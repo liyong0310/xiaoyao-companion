@@ -65,10 +65,15 @@ extern "C" {
 /* SHA-256 校验钩子：计算 payload 的 SHA-256 并与清单中的 expected_sha256 比对；true=通过 */
 typedef bool (*xf_ota_sha256_verify_fn)(const uint8_t *payload, uint32_t payload_size,
                                         const uint8_t expected_sha256[XF_OTA_SHA256_SIZE], void *ctx);
-/* 数字签名校验钩子：以清单摘要/签名与 sig_alg 验证；true=通过（具体算法/公钥管理见 Q24） */
+/*
+ * 数字签名校验钩子：true=通过（具体算法/公钥管理见 Q24）。
+ * 传入完整 payload、完整 112B 清单尾部 trailer 与 OTA_END 的 fw_version_code；
+ * 签名校验必须覆盖 trailer[0..47]（含 magic/trailer_version/sig_alg/fw_version_code/
+ * payload_size/sha256）以及 payload 摘要，防止仅替换清单版本号绕过防降级（M-R2）。
+ */
 typedef bool (*xf_ota_sig_verify_fn)(const uint8_t *payload, uint32_t payload_size,
-                                     const uint8_t sha256[XF_OTA_SHA256_SIZE],
-                                     const uint8_t signature[XF_OTA_SIGNATURE_SIZE],
+                                     const uint8_t trailer[XF_OTA_TRAILER_SIZE],
+                                     uint32_t fw_version_code,
                                      uint8_t sig_alg, void *ctx);
 /* 被动槽应用钩子：必须提供（不可为 NULL），否则 OTA_END 返回 FAILED/ERR_FLASH */
 typedef bool (*xf_ota_flash_apply_fn)(const uint8_t *image, uint32_t size, void *ctx);
@@ -112,6 +117,14 @@ void xf_ota_set_apply_hook(xf_ota_t *o, xf_ota_flash_apply_fn fn, void *ctx);
 
 bool xf_ota_is_busy(const xf_ota_t *o);
 void xf_ota_tick(xf_ota_t *o, uint32_t now_ms);
+
+/*
+ * 急停/故障强制中止进行中的 OTA（H-R2）：
+ *  - 仅 RECEIVING / VERIFYING / READY_TO_APPLY 可中止，切到 FAILED / ERR_ABORTED，
+ *    并重置 progress_pct=0、bytes_received=0、running_crc=init、pending_reboot=false；
+ *  - 返回 true 表示实际发生了中止（用于上报 OTA_RESULT 事件）；REBOOTING 等状态返回 false。
+ */
+bool xf_ota_force_abort(xf_ota_t *o, uint32_t now_ms);
 
 /*
  * 处理 OTA 帧（底盘 CMD 0x0A..0x0D 或云台 CMD 0x1A..0x1D；两者载荷相同）。

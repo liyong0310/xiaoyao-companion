@@ -101,20 +101,32 @@ static bool sha_hook_ok(const uint8_t *payload, uint32_t payload_size,
 }
 
 static bool sig_hook_ok(const uint8_t *payload, uint32_t payload_size,
-                        const uint8_t sha256[XF_OTA_SHA256_SIZE],
-                        const uint8_t signature[XF_OTA_SIGNATURE_SIZE],
-                        uint8_t sig_alg, void *ctx)
+                        const uint8_t trailer[XF_OTA_TRAILER_SIZE],
+                        uint32_t fw_version_code, uint8_t sig_alg, void *ctx)
 {
     (void)payload;
     (void)payload_size;
-    (void)sha256;
     if (ctx == 0) {
         return false;
     }
     if (sig_alg != XF_OTA_SIG_ALG_ED25519) {
         return false;
     }
-    return signature[0] == 0x42u && signature[XF_OTA_SIGNATURE_SIZE - 1u] == 0x24u;
+    /* M-R2：签名校验覆盖完整清单头（magic/版本/长度/摘要），且需与 OTA_END 版本一致 */
+    if (xf_get_u32_le(&trailer[XF_OTA_TRAILER_OFF_MAGIC]) != XF_OTA_TRAILER_MAGIC) {
+        return false;
+    }
+    if (xf_get_u32_le(&trailer[XF_OTA_TRAILER_OFF_FW_VER]) != fw_version_code) {
+        return false;
+    }
+    if (fw_version_code != 0x00030000u) {
+        return false; /* 本测试签名覆盖 0.3.0；被改成其他版本视为签名无效 */
+    }
+    if (trailer[XF_OTA_TRAILER_OFF_SIGNATURE] != 0x42u ||
+        trailer[XF_OTA_TRAILER_OFF_SIGNATURE + XF_OTA_SIGNATURE_SIZE - 1u] != 0x24u) {
+        return false;
+    }
+    return true;
 }
 
 /* 构造 112 字节清单尾部（magic/version/hash_alg/sig_alg/fw_version/payload_size/sha256/signature） */
@@ -508,8 +520,8 @@ void test_gimbal_faults_and_ota(void)
     ota_init_relaxed(&ota, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
     xf_gimbal_attach_ota(&g, &ota);
     {
-        uint8_t pl[8];
-        uint8_t chunk[8];
+        uint8_t pl[64] = { 0 };
+        uint8_t chunk[8] = { 0 };
         xf_put_u32_le(&pl[0], 32);
         xf_put_u32_le(&pl[4], crc);
         r = gsend(&g, XF_CMD_GIMBAL_OTA_BEGIN, 0x01, pl, 8, 10, &ack);
@@ -1050,8 +1062,9 @@ void test_ota_pr21_fixes(void)
 
     /* 手工构造异常字段：大 offset + 小 storage_cap -> 必须拒绝且不越界写 */
     {
-        uint8_t small[32];
-        uint8_t chunk[8] = { 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5 };
+        uint8_t small[32] = { 0 };
+        uint8_t chunk[16] = { 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5,
+                              0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5 };
         xf_ota_init(&o, 0, XF_FW_VERSION_CODE, small, sizeof(small), 0xFFFFFFFFu);
         xf_ota_set_sha256(&o, false, 0, 0);
         xf_ota_set_signature(&o, false, 0, 0);
@@ -1117,4 +1130,237 @@ void test_ota_pr21_fixes(void)
         xf_ota_set_signature(0, true, 0, 0);
         xf_ota_set_apply_hook(0, 0, 0);
     }
+}
+
+void test_gimbal_r2_fixes(void)
+{
+    xf_gimbal_t g;
+    xf_ota_t ota;
+    uint8_t storage[128];
+    uint8_t pl[64] = { 0 };
+    uint8_t chunk[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    xf_ack_reply_t ack;
+    xf_event_t ev;
+    int n_events;
+    int saw_ota_result;
+    int saw_primary;
+
+    /* ---------- M-R3：BLOCKED 与 LIMIT 独立按位清除 ---------- */
+    setup_gimbal(&g);
+    XF_CHECK(gset_angle(&g, 900, 0, 600, 0, 10, &ack) == XF_RES_OK);
+    xf_gimbal_tick(&g, 20);
+    xf_gimbal_report_blocked(&g, 1, 1500, 30);
+    XF_CHECK(g.state == XF_GSTATE_BLOCKED_LIMIT);
+    /* 同时置 BLOCKED + LIMIT 两个原因 */
+    g.fault_cause_mask |= XF_GCAUSE_LIMIT;
+    g.fault_latch_bits |= XF_GFAULT_LIMIT;
+    g.fault_flags |= XF_GFAULT_LIMIT;
+    /* 先只清 BLOCKED：LIMIT 必须保留，状态仍为 BLOCKED_LIMIT */
+    xf_gimbal_clear_fault_cause(&g, XF_GCAUSE_BLOCKED);
+    XF_CHECK(g.fault_cause_mask == XF_GCAUSE_LIMIT);
+    XF_CHECK((g.fault_flags & XF_GFAULT_BLOCKED) == 0u);
+    XF_CHECK((g.fault_flags & XF_GFAULT_LIMIT) != 0u);
+    XF_CHECK((g.fault_latch_bits & XF_GFAULT_LIMIT) != 0u);
+    XF_CHECK(g.state == XF_GSTATE_BLOCKED_LIMIT);
+    /* 再清 LIMIT：全部清除并回到 IDLE_HOLD */
+    xf_gimbal_clear_fault_cause(&g, XF_GCAUSE_LIMIT);
+    XF_CHECK(g.fault_cause_mask == 0u);
+    XF_CHECK((g.fault_flags & (XF_GFAULT_BLOCKED | XF_GFAULT_LIMIT)) == 0u);
+    XF_CHECK((g.fault_latch_bits & (XF_GFAULT_BLOCKED | XF_GFAULT_LIMIT)) == 0u);
+    XF_CHECK(g.state == XF_GSTATE_IDLE_HOLD);
+
+    /* ---------- L-R3：HOMING 受阻只发一条 HOMING_FAILED(arg=2)，不先发 BLOCKED ---------- */
+    setup_gimbal(&g);
+    XF_CHECK(gset_angle(&g, 900, 0, 600, 0, 10, &ack) == XF_RES_OK);
+    xf_gimbal_tick(&g, 20);
+    XF_CHECK(gsend(&g, XF_CMD_GIMBAL_HOME, 0, 0, 0, 30, &ack) == XF_RES_OK);
+    xf_gimbal_report_blocked(&g, 2, 900, 35);
+    XF_CHECK(g.state == XF_GSTATE_FAULT_LATCHED);
+    n_events = 0;
+    while (xf_gimbal_pop_event(&g, &ev)) {
+        n_events++;
+        XF_CHECK(ev.event_code == XF_GEVT_HOMING_FAILED);
+        XF_CHECK(ev.detail == 2 && ev.arg == 2);
+    }
+    XF_CHECK(n_events == 1);
+    XF_CHECK(g.last_event.event_code == XF_GEVT_HOMING_FAILED && g.last_event.arg == 2);
+
+    /* ---------- L-R4：换向 / BLOCKED_LIMIT / GIMBAL_HOME 清零步进余数 ---------- */
+    /* 换向 */
+    setup_gimbal(&g);
+    xf_gimbal_tick(&g, 1);
+    XF_CHECK(gset_angle(&g, 100, 0, 200, 0, 1, &ack) == XF_RES_OK);
+    xf_gimbal_tick(&g, 2);
+    XF_CHECK(g.pan_step_frac == 200u);
+    XF_CHECK(gset_angle(&g, -100, 0, 200, 0, 2, &ack) == XF_RES_OK);
+    XF_CHECK(g.pan_step_frac == 0u && g.tilt_step_frac == 0u);
+    xf_gimbal_tick(&g, 3);
+    XF_CHECK(g.pan_step_frac == 200u); /* 新方向从 0 开始累积 */
+    XF_CHECK(g.actual_pan_ddeg == 0);
+
+    /* BLOCKED_LIMIT */
+    setup_gimbal(&g);
+    xf_gimbal_tick(&g, 1);
+    XF_CHECK(gset_angle(&g, 900, 0, 200, 0, 1, &ack) == XF_RES_OK);
+    xf_gimbal_tick(&g, 2);
+    XF_CHECK(g.pan_step_frac == 200u);
+    xf_gimbal_report_blocked(&g, 1, 1000, 3);
+    XF_CHECK(g.state == XF_GSTATE_BLOCKED_LIMIT);
+    XF_CHECK(g.pan_step_frac == 0u && g.tilt_step_frac == 0u);
+
+    /* GIMBAL_HOME */
+    setup_gimbal(&g);
+    xf_gimbal_tick(&g, 1);
+    XF_CHECK(gset_angle(&g, 100, 0, 200, 0, 1, &ack) == XF_RES_OK);
+    xf_gimbal_tick(&g, 2);
+    XF_CHECK(g.pan_step_frac == 200u);
+    XF_CHECK(gsend(&g, XF_CMD_GIMBAL_HOME, 0, 0, 0, 2, &ack) == XF_RES_OK);
+    XF_CHECK(g.state == XF_GSTATE_HOMING);
+    XF_CHECK(g.pan_step_frac == 0u && g.tilt_step_frac == 0u);
+
+    /* ---------- H-R2：云台物理急停立即中止 OTA 并上报 GIMBAL_OTA_RESULT ---------- */
+    setup_gimbal(&g);
+    ota_init_relaxed(&ota, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    xf_gimbal_attach_ota(&g, &ota);
+    xf_put_u32_le(&pl[0], 64);
+    xf_put_u32_le(&pl[4], 0u);
+    XF_CHECK(gsend(&g, XF_CMD_GIMBAL_OTA_BEGIN, 0, pl, 8, 10, &ack) == XF_RES_OK);
+    XF_CHECK(xf_enc_ota_data(0, chunk, 8, pl, 12));
+    XF_CHECK(gsend(&g, XF_CMD_GIMBAL_OTA_DATA, 0, pl, 12, 20, &ack) == XF_RES_OK);
+    XF_CHECK(ota.bytes_received == 8 && ota.progress_pct == 12 && g.ota_busy);
+    xf_gimbal_update_physical_estop(&g, true, 30);
+    XF_CHECK(g.state == XF_GSTATE_ESTOP_LATCHED);
+    XF_CHECK(ota.state == XF_OTA_STATE_FAILED && ota.result == XF_OTA_RES_ERR_ABORTED);
+    XF_CHECK(ota.progress_pct == 0 && ota.bytes_received == 0);
+    XF_CHECK(ota.running_crc == xf_crc32_init());
+    XF_CHECK(!xf_ota_is_busy(&ota) && !g.ota_busy);
+    n_events = 0;
+    saw_ota_result = 0;
+    saw_primary = 0;
+    while (xf_gimbal_pop_event(&g, &ev)) {
+        n_events++;
+        if (ev.event_code == XF_GEVT_OTA_RESULT && ev.detail == XF_OTA_RES_ERR_ABORTED) {
+            saw_ota_result = 1;
+        }
+        if (ev.event_code == XF_GEVT_ESTOP && ev.detail == 1) {
+            saw_primary = 1;
+        }
+    }
+    XF_CHECK(n_events == 2);
+    XF_CHECK(saw_ota_result && saw_primary);
+    XF_CHECK(g.last_event.event_code == XF_GEVT_ESTOP && g.last_event.detail == 1);
+
+    /* ---------- H-R2：云台故障锁存立即中止 OTA ---------- */
+    setup_gimbal(&g);
+    ota_init_relaxed(&ota, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    xf_gimbal_attach_ota(&g, &ota);
+    xf_put_u32_le(&pl[0], 64);
+    xf_put_u32_le(&pl[4], 0u);
+    XF_CHECK(gsend(&g, XF_CMD_GIMBAL_OTA_BEGIN, 0, pl, 8, 10, &ack) == XF_RES_OK);
+    XF_CHECK(xf_enc_ota_data(0, chunk, 8, pl, 12));
+    XF_CHECK(gsend(&g, XF_CMD_GIMBAL_OTA_DATA, 0, pl, 12, 20, &ack) == XF_RES_OK);
+    xf_gimbal_report_servo_fault(&g, 1, 0x12, 30);
+    XF_CHECK(g.state == XF_GSTATE_FAULT_LATCHED);
+    XF_CHECK(ota.state == XF_OTA_STATE_FAILED && ota.result == XF_OTA_RES_ERR_ABORTED);
+    XF_CHECK(ota.progress_pct == 0 && ota.bytes_received == 0 && !g.ota_busy);
+    saw_ota_result = 0;
+    while (xf_gimbal_pop_event(&g, &ev)) {
+        if (ev.event_code == XF_GEVT_OTA_RESULT && ev.detail == XF_OTA_RES_ERR_ABORTED) {
+            saw_ota_result = 1;
+        }
+    }
+    XF_CHECK(saw_ota_result);
+
+    /* ---------- H-R2：云台 tick 驱动 xf_ota_tick（超时 -> FAILED/ERR_TIMEOUT + 事件） ---------- */
+    setup_gimbal(&g);
+    ota_init_relaxed(&ota, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    xf_gimbal_attach_ota(&g, &ota);
+    xf_put_u32_le(&pl[0], 64);
+    xf_put_u32_le(&pl[4], 0u);
+    XF_CHECK(gsend(&g, XF_CMD_GIMBAL_OTA_BEGIN, 0, pl, 8, 10, &ack) == XF_RES_OK);
+    XF_CHECK(ota.state == XF_OTA_STATE_RECEIVING && g.ota_busy);
+    xf_gimbal_tick(&g, 5100);
+    XF_CHECK(ota.state == XF_OTA_STATE_FAILED && ota.result == XF_OTA_RES_ERR_TIMEOUT);
+    XF_CHECK(!g.ota_busy && !xf_ota_is_busy(&ota));
+    XF_CHECK(g.last_event.event_code == XF_GEVT_OTA_RESULT &&
+             g.last_event.detail == XF_OTA_RES_ERR_TIMEOUT);
+}
+
+void test_ota_r2_fixes(void)
+{
+    xf_ota_t o;
+    uint8_t storage[512];
+    uint8_t payload[40];
+    uint8_t pkg[512];
+    uint8_t pl[64] = { 0 };
+    uint32_t pkg_len;
+    uint32_t crc;
+    uint32_t trailer_off;
+    uint32_t i;
+    xf_ack_reply_t ack;
+    xf_result_t r;
+
+    for (i = 0; i < 40; ++i) {
+        payload[i] = (uint8_t)(0x5Au ^ (uint8_t)(i * 7u));
+    }
+
+    /* ---------- H-R2：xf_ota_force_abort 直接测试 ---------- */
+    ota_init_relaxed(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    XF_CHECK(!xf_ota_force_abort(&o, 5)); /* IDLE 无会话可中止 */
+    XF_CHECK(!xf_ota_force_abort(0, 5));
+    xf_put_u32_le(&pl[0], 40);
+    xf_put_u32_le(&pl[4], 0u);
+    XF_CHECK(ota_send(&o, XF_CMD_OTA_BEGIN, pl, 8, 10, &ack) == XF_RES_OK);
+    XF_CHECK(xf_enc_ota_data(0, payload, 10, pl, 14));
+    XF_CHECK(ota_send(&o, XF_CMD_OTA_DATA, pl, 14, 15, &ack) == XF_RES_OK);
+    XF_CHECK(o.bytes_received == 10 && o.progress_pct == 25);
+    XF_CHECK(xf_ota_force_abort(&o, 20));
+    XF_CHECK(o.state == XF_OTA_STATE_FAILED && o.result == XF_OTA_RES_ERR_ABORTED);
+    XF_CHECK(o.progress_pct == 0u && o.bytes_received == 0u);
+    XF_CHECK(o.running_crc == xf_crc32_init());
+    XF_CHECK(!o.pending_reboot && !xf_ota_is_busy(&o));
+    XF_CHECK(!xf_ota_force_abort(&o, 21)); /* 已中止，再次调用无副作用 */
+
+    /* REBOOTING 不可被 force_abort（已有待重启镜像） */
+    ota_init_relaxed(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    ota_upload(&o, payload, 40, 0x00030000u, xf_crc32(payload, 40), 0, &r, &ack);
+    XF_CHECK(r == XF_RES_OK && o.state == XF_OTA_STATE_REBOOTING);
+    XF_CHECK(!xf_ota_force_abort(&o, 100));
+    XF_CHECK(o.state == XF_OTA_STATE_REBOOTING);
+
+    /* ---------- M-R2：签名钩子收到完整清单 trailer + fw_version_code，覆盖版本号防篡改 ---------- */
+    pkg_len = make_pkg(pkg, payload, 40, 0x00030000u, XF_OTA_SIG_ALG_ED25519, false);
+    /* 正常签名包通过（签名覆盖 0.3.0 清单） */
+    crc = xf_crc32(pkg, pkg_len);
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    xf_ota_set_sha256(&o, true, sha_hook_ok, (void *)1);
+    xf_ota_set_signature(&o, true, sig_hook_ok, (void *)1);
+    xf_ota_set_apply_hook(&o, ota_apply_ok, 0);
+    ota_upload(&o, pkg, pkg_len, 0x00030000u, crc, 0, &r, &ack);
+    XF_CHECK(r == XF_RES_OK && o.state == XF_OTA_STATE_REBOOTING);
+
+    /* 篡改：把清单 fw_version_code 与 OTA_END 同时改为 0x00050000（>= 当前版本，绕过核心防降级检查），
+     * 保留原 0.3.0 的 sha256 与签名；旧回调（仅验 payload 摘要）会误放行，新回调覆盖 trailer 版本 → 拒绝 */
+    trailer_off = pkg_len - XF_OTA_TRAILER_SIZE;
+    xf_put_u32_le(&pkg[trailer_off + XF_OTA_TRAILER_OFF_FW_VER], 0x00050000u);
+    crc = xf_crc32(pkg, pkg_len);
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    xf_ota_set_sha256(&o, true, sha_hook_ok, (void *)1);
+    xf_ota_set_signature(&o, true, sig_hook_ok, (void *)1);
+    xf_ota_set_apply_hook(&o, ota_apply_ok, 0);
+    ota_upload(&o, pkg, pkg_len, 0x00050000u, crc, 0, &r, &ack);
+    XF_CHECK(r == XF_RES_FAILED && ack.ack.detail == XF_OTA_RES_ERR_SIGNATURE);
+    XF_CHECK(o.state == XF_OTA_STATE_FAILED && o.result == XF_OTA_RES_ERR_SIGNATURE);
+
+    /* 篡改清单 magic 时同样由核心/钩子拒绝（trailer 字段被签名覆盖） */
+    pkg_len = make_pkg(pkg, payload, 40, 0x00030000u, XF_OTA_SIG_ALG_ED25519, false);
+    trailer_off = pkg_len - XF_OTA_TRAILER_SIZE;
+    pkg[trailer_off + XF_OTA_TRAILER_OFF_MAGIC] ^= 0xFFu;
+    crc = xf_crc32(pkg, pkg_len);
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    xf_ota_set_sha256(&o, true, sha_hook_ok, (void *)1);
+    xf_ota_set_signature(&o, true, sig_hook_ok, (void *)1);
+    xf_ota_set_apply_hook(&o, ota_apply_ok, 0);
+    ota_upload(&o, pkg, pkg_len, 0x00030000u, crc, 0, &r, &ack);
+    XF_CHECK(r == XF_RES_FAILED && ack.ack.detail == XF_OTA_RES_ERR_SIGNATURE);
 }

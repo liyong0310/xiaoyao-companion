@@ -12,6 +12,10 @@
  *  - OTA 委托（仅 IDLE_HOLD 允许，云台 OTA 帧 0x1A..0x1D）
  *
  * 标准 C99，不依赖第三方库、不依赖硬件、不调用 libc。
+ *
+ * 并发/线程约定（L-R3）：本模块（含状态机与单槽 last_event）**非线程安全、非 ISR 安全**；
+ * 所有 API 必须由硬件适配层在单一执行上下文（主循环或同一 RTOS 任务）串行调用。
+ * 若 ISR 需上报受阻/故障，由适配层在外部排队并转交任务调用 report_*。
  */
 #ifndef XF_GIMBAL_H
 #define XF_GIMBAL_H
@@ -39,6 +43,9 @@ extern "C" {
 
 #define XF_G_LOST_TIMEOUT_MS           300u
 #define XF_G_HOME_TIMEOUT_MS           10000u /* 归零超时占位 */
+
+/* 事件环形队列长度（避免单槽 last_event 覆盖连续事件） */
+#define XF_GIMBAL_EVENT_QUEUE_LEN 16u
 
 /* 云台故障原因位（与 fault_flags 对齐） */
 #define XF_GCAUSE_BLOCKED      XF_GFAULT_BLOCKED
@@ -71,7 +78,11 @@ typedef struct {
     bool ota_busy;
     xf_ota_t *ota;
     uint32_t last_event_ms;
-    xf_event_t last_event;
+    xf_event_t last_event;        /* 最近一条事件（兼容单槽读取） */
+    xf_event_t event_queue[XF_GIMBAL_EVENT_QUEUE_LEN]; /* 事件环形队列（按发生顺序） */
+    uint8_t event_head;
+    uint8_t event_count;
+    uint32_t event_dropped;
     bool has_event;
 } xf_gimbal_t;
 
@@ -101,6 +112,8 @@ xf_result_t xf_gimbal_local_clear_estop(xf_gimbal_t *g, uint8_t confirm, uint32_
 bool xf_gimbal_can_start_ota(const xf_gimbal_t *g);
 void xf_gimbal_get_version_info(const xf_gimbal_t *g, xf_version_info_t *out);
 void xf_gimbal_build_telemetry(const xf_gimbal_t *g, xf_gimbal_telemetry_t *out);
+/* 取出最早一条未读事件；返回 false 表示队列为空（与 safety 相同：非线程/ISR 安全，需串行调用） */
+bool xf_gimbal_pop_event(xf_gimbal_t *g, xf_event_t *out);
 
 #ifdef __cplusplus
 }

@@ -101,9 +101,9 @@ static bool safety_obstacle_stop_flag(const xf_safety_t *s)
         return true;
     }
     min = safety_front_min(s, &valid, &invalid);
-    (void)invalid;
-    if (s->front_sensor_count > 0 && !valid) {
-        return true; /* 有传感器但无有效读数：按故障处理 */
+    /* 契约 7.1：前向任一路无效读数（<=0/超时）按传感器故障处理（M-R1） */
+    if (s->front_sensor_count > 0 && (invalid || !valid)) {
+        return true;
     }
     return valid && min <= XF_OBSTACLE_STOP_MM;
 }
@@ -115,7 +115,7 @@ static void safety_update_aux(xf_safety_t *s)
     bool invalid = false;
     int16_t min = safety_front_min(s, &valid, &invalid);
     bool stop = safety_obstacle_stop_flag(s);
-    bool slow = !stop && valid && min <= XF_OBSTACLE_SLOW_MM;
+    bool slow = !stop && valid && !invalid && min <= XF_OBSTACLE_SLOW_MM;
 
     if (s->low_battery_warn_active) {
         aux |= XF_AUX_LOW_BATTERY_WARN;
@@ -182,6 +182,23 @@ static void safety_clear_comm_lost(xf_safety_t *s)
 {
     s->comm_lost = false;
     s->fault_flags &= (uint8_t)(~XF_FAULT_COMM_LOST);
+}
+
+/*
+ * H-R2：急停/故障时立即中止进行中的 OTA 会话并同步 ota_busy。
+ * 返回是否实际中止（已上报 OTA_RESULT 事件由调用方顺序决定）。
+ */
+static bool safety_abort_ota_on_stop(xf_safety_t *s, uint32_t now_ms)
+{
+    bool aborted = false;
+    if (s->ota != 0) {
+        aborted = xf_ota_force_abort(s->ota, now_ms);
+        s->ota_busy = xf_ota_is_busy(s->ota);
+        if (aborted) {
+            safety_emit(s, XF_EVT_OTA_RESULT, (uint8_t)XF_OTA_RES_ERR_ABORTED, 0u, now_ms);
+        }
+    }
+    return aborted;
 }
 
 /* ---------- 生命周期 ---------- */
@@ -271,6 +288,7 @@ void xf_safety_update_physical_estop(xf_safety_t *s, bool active, uint32_t now_m
         s->action_stop_latched = false;
         s->brake_source = 0;
         safety_reset_action(s);
+        (void)safety_abort_ota_on_stop(s, now_ms);
         if (newly) {
             safety_emit(s, XF_EVT_ESTOP_TRIGGERED, 1u, 0u, now_ms);
         }
@@ -292,17 +310,18 @@ void xf_safety_set_obstacles(xf_safety_t *s, const int16_t *front_mm, uint8_t co
 {
     uint8_t i;
     bool prev_cliff;
-    bool prev_fault;
+    bool prev_sensor_fault_flag;
     bool stop;
     bool valid = false;
     bool invalid = false;
+    bool fault_now;
     int16_t min;
 
     if (s == 0) {
         return;
     }
     prev_cliff = s->cliff_detected;
-    prev_fault = s->obstacle_sensor_fault;
+    prev_sensor_fault_flag = (s->fault_flags & XF_FAULT_SENSOR) != 0u;
 
     if (count > XF_OBSTACLE_MAX_SENSORS) {
         count = XF_OBSTACLE_MAX_SENSORS;
@@ -314,9 +333,12 @@ void xf_safety_set_obstacles(xf_safety_t *s, const int16_t *front_mm, uint8_t co
     s->obstacle_sensor_fault = sensor_fault;
     s->cliff_detected = cliff;
 
-    if (sensor_fault) {
+    min = safety_front_min(s, &valid, &invalid);
+    /* M-R1：任一路 <=0/超时（invalid）同样按传感器故障处理 */
+    fault_now = sensor_fault || (count > 0 && (invalid || !valid));
+    if (fault_now) {
         s->fault_flags |= XF_FAULT_SENSOR;
-        if (!prev_fault) {
+        if (!prev_sensor_fault_flag) {
             safety_emit(s, XF_EVT_SENSOR_FAULT, 1u, 0u, now_ms);
         }
     } else {
@@ -324,8 +346,6 @@ void xf_safety_set_obstacles(xf_safety_t *s, const int16_t *front_mm, uint8_t co
     }
 
     stop = safety_obstacle_stop_flag(s);
-    min = safety_front_min(s, &valid, &invalid);
-    (void)invalid;
 
     if (s->state == XF_STATE_RUNNING) {
         bool threat = (cliff && !prev_cliff) || (s->cmd_linear_mm_s > 0 && stop);
@@ -334,7 +354,7 @@ void xf_safety_set_obstacles(xf_safety_t *s, const int16_t *front_mm, uint8_t co
             uint16_t arg = 0u;
             if (cliff) {
                 detail = 3u;
-            } else if (sensor_fault || (s->front_sensor_count > 0 && !valid)) {
+            } else if (sensor_fault || (s->front_sensor_count > 0 && (invalid || !valid))) {
                 detail = 2u;
             } else {
                 detail = 1u;
@@ -343,7 +363,7 @@ void xf_safety_set_obstacles(xf_safety_t *s, const int16_t *front_mm, uint8_t co
             safety_begin_braking(s, XF_BRAKE_SRC_DEFENSIVE, XF_BRAKE_SRC_DEFENSIVE,
                                  (uint8_t)XF_STATE_RUNNING, now_ms);
             safety_emit(s, XF_EVT_OBSTACLE_STOP, detail, arg, now_ms);
-        } else if (s->cmd_linear_mm_s > 0 && !stop && valid && min <= XF_OBSTACLE_SLOW_MM) {
+        } else if (s->cmd_linear_mm_s > 0 && !stop && valid && !invalid && min <= XF_OBSTACLE_SLOW_MM) {
             /* M7：RUNNING 进入降速区时实时钳位前向指令/输出（不等待下一条速度指令） */
             uint16_t lim = safety_slow_limit(s);
             if (s->cmd_linear_mm_s > (int16_t)lim) {
@@ -373,6 +393,7 @@ static void safety_latch_fault(xf_safety_t *s, uint8_t cause_bit, uint8_t fault_
     s->action_stop_latched = false;
     s->brake_source = 0;
     safety_reset_action(s);
+    (void)safety_abort_ota_on_stop(s, now_ms);
     safety_emit(s, event_code, detail, arg, now_ms);
     safety_update_aux(s);
 }
@@ -491,6 +512,16 @@ void xf_safety_tick(xf_safety_t *s, uint32_t now_ms)
 
     if (s->physical_estop_active && s->state != XF_STATE_ESTOP_LATCHED) {
         xf_safety_update_physical_estop(s, true, now_ms);
+    }
+
+    /* 驱动 OTA 超时检测并同步 busy/事件（H-R2） */
+    if (s->ota != 0) {
+        uint8_t prev_ota_state = s->ota->state;
+        xf_ota_tick(s->ota, now_ms);
+        if (prev_ota_state == XF_OTA_STATE_RECEIVING && s->ota->state == XF_OTA_STATE_FAILED) {
+            safety_emit(s, XF_EVT_OTA_RESULT, s->ota->result, 0u, now_ms);
+        }
+        s->ota_busy = xf_ota_is_busy(s->ota);
     }
 
     /* 单次动作上限（3s / 50cm，先到先停） */
@@ -789,15 +820,18 @@ static xf_result_t safety_handle_set_velocity(xf_safety_t *s, const xf_frame_t *
     (void)invalid_any;
     stop_flag = safety_obstacle_stop_flag(s);
     cliff_block = s->cliff_detected && (m.linear_mm_s != 0 || m.angular_ddeg_s != 0);
-    fwd_block = (m.linear_mm_s > 0) && (stop_flag || (s->front_sensor_count > 0 && !valid_min));
-    fwd_slow = (m.linear_mm_s > 0) && !fwd_block && valid_min && min_d <= XF_OBSTACLE_SLOW_MM;
+    fwd_block = (m.linear_mm_s > 0) &&
+                (stop_flag || (s->front_sensor_count > 0 && (invalid_any || !valid_min)));
+    fwd_slow = (m.linear_mm_s > 0) && !fwd_block && valid_min && !invalid_any &&
+               min_d <= XF_OBSTACLE_SLOW_MM;
 
     if (cliff_block || fwd_block) {
         uint8_t detail;
         uint16_t arg = 0u;
         if (cliff_block) {
             detail = 3u;
-        } else if (s->obstacle_sensor_fault || (s->front_sensor_count > 0 && !valid_min)) {
+        } else if (s->obstacle_sensor_fault ||
+                   (s->front_sensor_count > 0 && (invalid_any || !valid_min))) {
             detail = 2u;
         } else {
             detail = 1u;
@@ -997,6 +1031,7 @@ xf_result_t xf_safety_handle_frame(xf_safety_t *s, const xf_frame_t *f, uint32_t
         s->action_stop_latched = false;
         s->brake_source = 0;
         safety_reset_action(s);
+        (void)safety_abort_ota_on_stop(s, now_ms);
         safety_emit(s, XF_EVT_ESTOP_TRIGGERED, 2u, (uint16_t)m.reason, now_ms);
         safety_update_aux(s);
         safety_ack_set(ack, f->cmd, XF_RES_OK, 0u);

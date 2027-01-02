@@ -15,10 +15,12 @@ ifeq ($(OS),Windows_NT)
 MKDIR_BUILD = if not exist "$(BUILD_DIR)" mkdir "$(BUILD_DIR)"
 RM_BUILD = if exist "$(BUILD_DIR)" rmdir /s /q "$(BUILD_DIR)"
 EXE = .exe
+RUN_BIN = $(subst /,\,$(BIN))
 else
 MKDIR_BUILD = mkdir -p "$(BUILD_DIR)"
 RM_BUILD = rm -rf "$(BUILD_DIR)"
 EXE =
+RUN_BIN = $(BIN)
 endif
 
 CORE_SRC = ../core/crc16.c ../core/protocol.c ../core/safety.c ../core/gimbal.c ../core/ota.c
@@ -36,7 +38,7 @@ $(BIN): $(SRC) $(HDR)
 	$(CC) $(CFLAGS) $(SRC) -o $(BIN)
 
 test: $(BIN)
-	$(BIN)
+	$(RUN_BIN)
 
 clean:
 	@$(RM_BUILD)

@@ -75,7 +75,7 @@ def try_native() -> int | None:
     env_cc = os.environ.get("XF_CC") or os.environ.get("CC")
     if env_cc:
         # 保留环境变量中的编译选项（如 "ccache gcc" / "clang --target=..."），不再只取第 0 段
-        parts = shlex.split(env_cc)
+        parts = shlex.split(env_cc, posix=(os.name != "nt"))
         if parts:
             candidates.append(parts)
     for name in ("gcc", "cc", "clang"):

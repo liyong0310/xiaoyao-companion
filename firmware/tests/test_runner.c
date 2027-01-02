@@ -160,6 +160,9 @@ int xf_run_tests(void)
     run_suite("safety-pr21", test_safety_pr21_fixes);
     run_suite("gimbal-pr21", test_gimbal_pr21_fixes);
     run_suite("ota-pr21", test_ota_pr21_fixes);
+    run_suite("safety-r2", test_safety_r2_fixes);
+    run_suite("gimbal-r2", test_gimbal_r2_fixes);
+    run_suite("ota-r2", test_ota_r2_fixes);
 
     return g_failed;
 }

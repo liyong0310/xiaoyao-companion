@@ -14,6 +14,11 @@
  *  - OTA 命令委托（仅 SAFE 状态允许升级，升级期间禁止 ARM）
  *
  * 标准 C99，不依赖第三方库、不依赖硬件、不调用 libc。
+ *
+ * 并发/线程约定（L-R3）：本模块（含状态机、事件环形队列）**非线程安全、非 ISR 安全**；
+ * 所有 API（tick/handle_frame/update_physical_estop/pop_event 等）必须由硬件适配层在
+ * 单一执行上下文（主循环或同一 RTOS 任务）串行调用。若需 ISR 与任务间传递事件，
+ * 由硬件适配层在外部使用经典无锁 SPSC 环形缓冲，不得在 ISR 中直接调用本模块。
  */
 #ifndef XF_SAFETY_H
 #define XF_SAFETY_H

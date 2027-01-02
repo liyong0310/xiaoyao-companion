@@ -295,6 +295,17 @@ xf_dec_status_t xf_uart_decode(const uint8_t *buf, size_t len, xf_frame_t *out, 
         *consumed = 1;
         return XF_DEC_BAD_LEN;
     }
+    /* L-R2：已知命令的 LEN 与命令表不符时立即以 BAD_LEN 拒绝（只跳 1 字节重同步），
+     * 不等待不可信 LEN 声明的长载荷，避免滞留/吞掉后续真实帧；未知命令走 CRC 后由上层 UNSUPPORTED */
+    if (xf_cmd_is_known(cmd)) {
+        uint8_t min_len = 0;
+        uint8_t max_len = 0;
+        if (xf_cmd_len_range(cmd, false, &min_len, &max_len) &&
+            (plen < min_len || plen > max_len)) {
+            *consumed = 1;
+            return XF_DEC_BAD_LEN;
+        }
+    }
     total = (size_t)XF_UART_OVERHEAD + (size_t)plen;
     if (len < total) {
         return XF_DEC_INCOMPLETE;

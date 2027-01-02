@@ -33,5 +33,8 @@ void test_ota_protocol(void);
 void test_safety_pr21_fixes(void);
 void test_gimbal_pr21_fixes(void);
 void test_ota_pr21_fixes(void);
+void test_safety_r2_fixes(void);
+void test_gimbal_r2_fixes(void);
+void test_ota_r2_fixes(void);
 
 #endif /* XF_TEST_FRAMEWORK_H */

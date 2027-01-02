@@ -120,6 +120,24 @@ void xf_ota_tick(xf_ota_t *o, uint32_t now_ms)
     }
 }
 
+bool xf_ota_force_abort(xf_ota_t *o, uint32_t now_ms)
+{
+    if (o == 0) {
+        return false;
+    }
+    if (o->state != XF_OTA_STATE_RECEIVING && o->state != XF_OTA_STATE_VERIFYING &&
+        o->state != XF_OTA_STATE_READY_TO_APPLY) {
+        return false;
+    }
+    ota_set_state(o, XF_OTA_STATE_FAILED, XF_OTA_RES_ERR_ABORTED);
+    o->pending_reboot = false;
+    o->progress_pct = 0u;
+    o->bytes_received = 0u;
+    o->running_crc = xf_crc32_init();
+    o->last_activity_ms = now_ms;
+    return true;
+}
+
 static xf_result_t ota_handle_begin(xf_ota_t *o, const xf_frame_t *f, uint32_t now_ms, xf_ack_reply_t *ack)
 {
     xf_ota_begin_t m;
@@ -305,8 +323,8 @@ static xf_result_t ota_handle_end(xf_ota_t *o, const xf_frame_t *f, uint32_t now
             return XF_RES_FAILED;
         }
         if (o->sig_verify != 0) {
-            if (!o->sig_verify(payload, payload_size, &trailer[XF_OTA_TRAILER_OFF_SHA256],
-                               &trailer[XF_OTA_TRAILER_OFF_SIGNATURE], sig_alg, o->sig_ctx)) {
+            if (!o->sig_verify(payload, payload_size, trailer, m.fw_version_code,
+                               sig_alg, o->sig_ctx)) {
                 ota_set_state(o, XF_OTA_STATE_FAILED, XF_OTA_RES_ERR_SIGNATURE);
                 ota_set_ack(ack, f->cmd, XF_RES_FAILED, XF_OTA_RES_ERR_SIGNATURE);
                 return XF_RES_FAILED;

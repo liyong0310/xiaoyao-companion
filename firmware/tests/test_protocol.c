@@ -393,9 +393,9 @@ void test_protocol_errors(void)
     xf_frame_t f;
     xf_frame_t d;
     size_t consumed = 0;
-    uint8_t buf[128];
-    uint8_t frame_bytes[32];
-    uint8_t valid_bytes[32];
+    uint8_t buf[128] = { 0 };
+    uint8_t frame_bytes[32] = { 0 };
+    uint8_t valid_bytes[32] = { 0 };
     size_t flen = 0;
     size_t vlen = 0;
 
@@ -406,6 +406,9 @@ void test_protocol_errors(void)
     f.len = 1;
     f.payload[0] = 0x01;
     XF_CHECK(xf_uart_encode(&f, valid_bytes, sizeof(valid_bytes), &vlen));
+    if (vlen == 0u) {
+        vlen = 1u; /* 防御：编码失败时避免后续 vlen-1 下溢（断言已会失败） */
+    }
 
     /* 截断帧 -> INCOMPLETE，consumed=0 */
     XF_CHECK(xf_uart_decode(valid_bytes, 5, &d, &consumed) == XF_DEC_INCOMPLETE);
@@ -469,19 +472,19 @@ void test_protocol_errors(void)
         ef.len = 1;
         ef.payload[0] = 0x00;
         XF_CHECK(xf_uart_encode(&ef, estop_frame, sizeof(estop_frame), &estop_len));
-        /* 伪造：AA 55 02 02 01 40（LEN=64，需 72 字节），填满垃圾后放真实 ESTOP */
+        /* L-R1：伪造 6 字节假帧头（未知 CMD=0x0F，LEN=64，需 72 字节，走 CRC 失败路径），
+         * 真实 ESTOP 紧接在假帧头之后（偏移 6）；若旧实现按不可信 LEN 丢弃整帧（72B）会吞掉 ESTOP */
         stream[pos++] = 0xAA;
         stream[pos++] = 0x55;
         stream[pos++] = 0x02;
-        stream[pos++] = 0x02;
+        stream[pos++] = 0x0F;
         stream[pos++] = 0x01;
         stream[pos++] = 0x40;
-        while (pos < 72) {
-            stream[pos++] = 0x00;
-        }
-        /* 伪造帧末尾 CRC 填错（全 0 必然不匹配） */
         for (size_t i = 0; i < estop_len; ++i) {
             stream[pos++] = estop_frame[i];
+        }
+        while (pos < 72) {
+            stream[pos++] = 0x00;
         }
         {
             const uint8_t *p = stream;
@@ -504,6 +507,58 @@ void test_protocol_errors(void)
                 remain -= consumed;
             }
             XF_CHECK(bad);
+            XF_CHECK(got_estop);
+        }
+    }
+
+    /* L-R2：已知短命令（ESTOP，允许 LEN=1）声明 LEN=64 的假帧头应立即 BAD_LEN（只跳 1 字节），
+     * 不等 72 字节也不吞掉紧接其后的真实 ESTOP */
+    {
+        uint8_t estop_frame[16];
+        size_t estop_len = 0;
+        xf_frame_t ef;
+        uint8_t stream[32];
+        size_t pos = 0;
+        int saw_bad_len = 0;
+        int got_estop = 0;
+        ef.ver = XF_PROTO_VERSION;
+        ef.cmd = XF_CMD_ESTOP;
+        ef.seq = 0x55;
+        ef.len = 1;
+        ef.payload[0] = 0x00;
+        XF_CHECK(xf_uart_encode(&ef, estop_frame, sizeof(estop_frame), &estop_len));
+        stream[pos++] = 0xAA;
+        stream[pos++] = 0x55;
+        stream[pos++] = 0x02;
+        stream[pos++] = XF_CMD_ESTOP;
+        stream[pos++] = 0x01;
+        stream[pos++] = 64; /* 已知 ESTOP 只允许 LEN=1 */
+        for (size_t i = 0; i < estop_len; ++i) {
+            stream[pos++] = estop_frame[i];
+        }
+        /* 仅 6 字节假帧头就应立刻 BAD_LEN，而不是 INCOMPLETE 等待 72 字节 */
+        XF_CHECK(xf_uart_decode(stream, 6, &d, &consumed) == XF_DEC_BAD_LEN);
+        XF_CHECK(consumed == 1);
+        {
+            const uint8_t *p = stream;
+            size_t remain = pos;
+            while (remain > 0) {
+                xf_dec_status_t st = xf_uart_decode(p, remain, &d, &consumed);
+                if (st == XF_DEC_BAD_LEN) {
+                    saw_bad_len = 1;
+                } else if (st == XF_DEC_OK) {
+                    if (d.cmd == XF_CMD_ESTOP && d.seq == 0x55) {
+                        got_estop = 1;
+                        break;
+                    }
+                }
+                if (consumed == 0) {
+                    break;
+                }
+                p += consumed;
+                remain -= consumed;
+            }
+            XF_CHECK(saw_bad_len);
             XF_CHECK(got_estop);
         }
     }
