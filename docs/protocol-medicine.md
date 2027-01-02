@@ -5,11 +5,13 @@
 | 文档编号 | XY-MEDICINE-MQTT-001 |
 | 版本 | v1.0（定稿，待合并） |
 | 日期 | 2027-01-02 |
-| 状态 | 定稿：关键决策已确认，本文档为 v1 协议契约 |
+| 状态 | 定稿：关键决策已确认，本文档为 v1 协议契约；第 13 节为后续演进方向（待主人确认，不改变 v1.0 基线） |
 | 范围 | 独立药盒设备（ESP32 主控）↔ Jetson `companion/` 的**局域网 MQTT** 业务协议、传输安全、主题/载荷、companion 行为、环境变量、部署与隐私边界 |
 | 关联 | `docs/protocol.md` v1.3（Jetson ↔ 手机 HTTP，独立协议，不受本文档影响）、`firmware/docs/interfaces.md` v0.1（底盘/云台/ESP32 远程开机）、根 `CLAUDE.md` |
 
 > 注：本协议为**药盒与 companion 之间的 MQTT 协议**，不涉及手机端 HTTP 接口（见 `docs/protocol.md` v1.3）。本 PR 仅新增本文档并在 `docs/protocol.md` 增加一行交叉引用，不改动代码、依赖与测试；`paho-mqtt >= 2.0` 的依赖新增在后续实现 PR 中写入 `requirements.txt`。
+>
+> 第 13 节「双模式与同步（演进 / 待确认）」记录 2027-01-02 提出的后续需求方向（阿里云↔陪伴机器人数据同步、药盒失联自动切换、companion 替代云端角色、离线缓存补传、数据模型对齐 `iot-smart-medicine-box` 等）。**该节内容为演进草案，待主人确认，不改变 v1.0 已定稿的字段、主题与语义**；v1 启用与预留边界仍以第 1~12 节为准。
 
 ---
 
@@ -913,9 +915,145 @@ log_type notice
 
 ---
 
-## 13. 变更记录
+## 13. 双模式与同步（演进 / 待确认）
+
+> **状态：演进草案，待主人确认，不属于 v1.0 已定稿契约。** 本节记录 2027-01-02 提出的后续需求方向；**不改变第 1~12 节 v1.0 的字段、主题、QoS/retained、回执语义与默认行为**。涉及的新主题、新字段、新接口与新开关均标注为演进/候选，待主人确认后以 v1.x 兼容扩展、v2 新版本或独立扩展文档（如 `docs/protocol-medicine-sync.md`）落地，并由后续 PR 实现。
+
+### 13.1 演进目标与新需求
+
+在保持 v1.0 局域网 MQTT 基线可用的前提下，后续需要满足以下要求：
+
+1. **数据同步**：陪伴机器人上的服药数据与阿里云上的服药数据同步（正常联网时两边保持一致；同步方向、触发、冲突与去重待确认）。
+2. **自动故障转移**：药盒检测到与阿里云失联时，**自动**切换连接陪伴机器人（不限于手动切换）。
+3. **companion 替代云端角色**：与阿里云断开期间，companion 接收药盒数据并本地存储/查询/提醒；恢复联网后可再与阿里云同步（companion 作为本地云端 + 云同步桥接）。
+4. **独立工作与离线补传**：药盒可脱离陪伴机器人独立工作（正常仍走阿里云）；独立工作期间产生的数据本地缓存，一旦与 companion 建立连接即可补传/增量同步，不丢数据。
+5. **数据模型对齐**：优先复用/对齐 `iot-smart-medicine-box` 现有 Flask+MQTT 后端协议与数据模型（事件/计划/服药记录/OCR 等），在其上扩展陪伴机器人本地化。
+6. **双端点连接**：局域网 Wi-Fi，药盒可配置主/备端点（主：阿里云 MQTT/HTTP；备：Jetson 本地 broker/服务），失联自动切换；需设计健康检测/超时/回切策略、凭据与配对鉴权、局域网安全、断网缓存容量与补传顺序。
+
+### 13.2 双模式运行模型
+
+| 模式 | 药盒连接端点 | 数据流向 | companion 角色 | 说明 |
+|---|---|---|---|---|
+| **独立模式（主端点，正常默认）** | 阿里云 MQTT broker + Flask HTTP | 药盒 → 阿里云（事件/状态/OCR 上传）；阿里云 → 药盒（已确认计划） | 不参与或仅可选旁路接收（待确认）；若同局域网且云端可达，药盒默认不切换 | 药盒可脱离陪伴机器人独立工作；本地提醒不依赖网络 |
+| **陪伴模式（备端点，故障转移）** | Jetson 本地 mosquitto + companion 本地服务 | 药盒 → companion（事件/状态/补传）；companion → 药盒（时间同步/回执/可选计划/命令）；companion ⇄ 阿里云（联网时同步） | **替代云端角色**：接收、校验、本地存储、本地查询、语音提醒与回执；联网时作为与阿里云同步的桥接 | 在云端失联时自动进入；companion 自身也需处理与阿里云端失联（本地继续工作，恢复后补同步） |
+
+- 药盒**本地计划与本地声光/屏幕提醒在两种模式下均独立工作**；连接端点只影响数据同步与 companion 语音播报/回执。
+- 正常默认仍是「独立模式走阿里云」；陪伴模式是**失联自动故障转移**的结果或用户明确配置的结果；两种模式的切换细节见 13.3。
+- 陪伴模式下 companion 需要从 v1 的「默认不落盘、不存计划、只播报」演进为「**可配置落盘本地事件/提醒/计划/草稿、可查询、可继续播报**」；具体落盘范围、默认开关与保留期待确认（见 13.9）。
+
+### 13.3 主/备端点配置与自动故障转移
+
+**端点配置（药盒侧，待确认）**：
+
+| 端点 | 协议/入口 | 凭据与安全 | 说明 |
+|---|---|---|---|
+| 主端点（阿里云） | MQTT（现有 `medbox/<device_id>/...`）或扩展的云同步 MQTT/HTTP；HTTP Flask 接口（现有 `/events`、`/api/med/confirmed`、`/med/upload`，后续可扩展 HTTPS/鉴权/批量同步接口） | 设备级云端凭据/证书（与备端点独立；不入库、不打印日志）；公网/跨网段需 TLS/HTTPS 或可信网络通道 | 与 `iot-smart-medicine-box` 现有 CloudUploader/MqttClient 对齐 |
+| 备端点（Jetson 本地） | v1 局域网 MQTT `xiaoyao/medicine/<boxId>/...`（TLS 8883 + 用户名密码 + 按 `boxId` ACL）；可选本地 HTTP 批量补传/查询服务 | 每药盒独立 `box-<boxId>` 账号、自签 CA；配对时下发/配置；与云端凭据完全分离 | 沿用 v1.0 安全基线；本地 broker 需对局域网接口可达并配防火墙 |
+
+**药盒侧自动故障转移（主/备切换由药盒发起）**：
+
+1. **端点配置**：药盒本地可配置主端点与备端点（地址、端口、TLS/CA、独立凭据、`boxId`/`device_id`）、优先级、探测超时/重试阈值/回切策略；默认 `primary_preferred`（主可用时优先主，主失联自动切备）。
+2. **健康检测（待确认具体阈值）**：主端点检测可结合 MQTT 连接状态/keepalive/心跳/重连结果与 HTTP 健康探测；连续失败达到阈值（如 2~3 次，超时数秒级）判主不可用，单次抖动不切换；Wi-Fi 断线时先等待网络恢复，不盲目切换。
+3. **切换**：主失联 → 连接备端点（本地 broker/HTTP）→ 发布 retained `status online`（按 v1 格式）、完成 `time/sync` 校时、触发离线补传握手（13.5）与可选计划同步；药盒本地提醒不中断。
+4. **回切**：主端点恢复探测（周期 + 退避/抖动）连续成功达阈值后，按策略回切主端点（自动回切或保持备端点直至维护窗口/手动，待确认）；回切前尽量完成待补传/游标确认，重复数据靠稳定 `eventId` 幂等去重；需滞回与冷却避免主备抖动。
+5. **防抖与失败处理**：切换冷却、指数退避、最大重试、本地状态指示与日志（脱敏）；主备均不可达时继续本地缓存（13.5）。
+
+**companion 侧配合**：
+
+- 本地 mosquitto 与必要的本地服务对局域网可达（TLS/ACL/防火墙），能接收药盒在备端点上的状态、事件、回执与补传；保留 v1 retained `status`/LWT/心跳/时间同步语义。
+- 支持配对与端点配置管理（见 13.7）：将备端点地址、CA、账号/ACL、`boxId`/`device_id` 绑定关系下发给药盒；记录药盒当前端点模式/在线状态（可用于本地查询与运维）。
+- companion 自身记录与阿里云的连通状态：云端不可达时只本地工作并排队待同步；云端恢复后按 13.4 补同步（与药盒是否回切主端点独立）。
+- companion 不主动争抢主端点；切换由药盒发起的规则不变，companion 仅承接备端点连接与数据面。
+
+### 13.4 companion 作为本地云端 + 与阿里云同步桥接
+
+**陪伴模式下的本地云端职责**：接收并校验药盒事件/提醒/状态与补传批次；本地持久化（事件、提醒结果、计划、可选 OCR 草稿/元数据、同步状态）；提供本地查询（供内部统计与手机端/本地接口）；提醒链路沿用 v1（复用到现有 `play_reminder` 播报与 `reminder/result` 回执）；与阿里云同步桥接（联网时）。
+
+**同步内容与方向（草案，待确认）**：
+
+| 数据类 | 建议方向 | 触发 | 冲突/去重建议 |
+|---|---|---|---|
+| 服药/提醒事件（`reminded`、`taken`、`missed`、`refill`、设备事件等） | 药盒 → companion（备端点）→ 阿里云；同时支持云端 ↔ companion 增量镜像；独立模式下药盒直传云端的数据可由 companion 通过云端增量拉取镜像（是否旁路订阅待确认） | 连接恢复/事件驱动近实时/周期兜底/手动；断点续传按游标 | **不可变事件 + 全局稳定 `eventId` 幂等**；`(device_id/boxId, eventId)` 唯一约束；重复上报幂等成功不重复入库/不重复提醒；同 ID 内容冲突记录告警并留痕（策略待确认） |
+| 用药计划（已确认 `drafts` / `plan`） | 阿里云 → companion（缓存/备用）→ 药盒（`plan/set`，启用后）；本地修改是否允许上行待确认 | 云端确认（人工确认闸门生效）后推送/轮询；重连后同步 | **计划版本号 `planVersion` + `baseVersion` 乐观并发**；建议以云端人工确认（`status=confirmed`）为唯一权威；冲突不静默覆盖，提示家属确认；`plan/state` 反馈实际生效版本 |
+| OCR 草稿/说明书 | 药盒/手机 → 阿里云 `/med/upload`（现有）；companion 是否缓存草稿/代理上传待确认 | 云端可达时上传；断网时药盒缓存待传（原图配额待确认） | 保留云端 `pending → confirmed` 人工确认闸门；`pending` 草稿不得作为计划下发；默认不建议 companion 存原图 |
+| 药品知识库 | 建议不同步（云端只读参考）；是否向 companion/手机开放查询待确认 | — | 云端 `knowledge.db` 为准 |
+| 设备状态/电量 | 药盒 → 各端点；可选同步云端供网页状态 | 连接/状态变化/心跳 | 以最新状态为准；离线以 LWT/心跳判断 |
+
+- **触发与断点续传**：连接/启动/恢复联网时立即同步 + 事件驱动 + 周期兜底 + 手动/运维触发；为事件与计划分别维护增量游标（`cursor`/`last_sync_at`）与重试退避；批量上传/拉取有上限（条数/字节数待确认）；同步状态与失败原因可查（脱敏）。现有云端 `/api/events` 仅按日期/最近 100 条且无幂等键，需云端扩展增量/批量/幂等接口（见 13.6 待补项）。
+- **跨仓库边界**：阿里云 Flask+MQTT 后端位于 `iot-smart-medicine-box` 仓库；companion 只通过双方约定的 HTTP/MQTT 接口同步，不直接读写云端 SQLite/文件；云端接口与字段扩展需该仓库配套 PR，凭据与安全策略单独确认。
+
+### 13.5 离线缓存、补传与增量同步（药盒 → companion）
+
+- **药盒离线缓存**：独立工作期间（云端/companion 均不可达或已切换到备端点但待补传）在药盒本地持久化缓存服药/提醒/事件/待上传 OCR 等；每条事件带**稳定 `eventId`**（同一事件重发/补传/多端同步保持不变），并记录同步状态（是否已同步云端/companion）、本地序号与时间源（`tsSource`）。缓存介质、容量、保留期与淘汰策略待确认（不静默丢弃未同步数据；满时告警并优先保留未同步记录）。
+- **补传触发**：药盒与 companion 建立备端点连接（CONNACK 成功、状态交换、时间同步）后立即发起补传握手；之后实时事件推送 + 周期对账；重连/恢复/companion 重启后按游标续传；companion 可请求从指定游标/时间范围重传。
+- **批次与顺序（草案，待确认）**：按事件时间/本地序号升序分批（业务服药/提醒事件优先，状态/诊断与 OCR 可后传）；批次带 `batchId`、序号/游标范围、条数与摘要；companion **先落盘事务提交再回 ack**（含已确认游标/事件 ID），药盒收到 ack 后推进本地同步游标并标记；支持断点续传与重复批次幂等 ack；乱序/未校时事件保留原始 `ts`/`tsSource` 与序号并先 `time/sync` 校时；补传期间新事件可并行实时推送。
+- **载体候选**：① 新增 MQTT 补传主题（如 `xiaoyao/medicine/<boxId>/sync/...`，v1.x 兼容新增或 v2，需注意 4KB 载荷上限可分包）；② companion 本地 HTTP 批量补传/查询接口（适合较大批次/图片，需独立鉴权与 TLS/局域网限制）；建议实时轻量事件走 MQTT、历史批量补传可评估本地 HTTP；均由主人确认后定稿。
+- **幂等与一致**：`eventId` 在药盒/companion/云端全程作为业务幂等键；同一事件既被云端收到又被补传到 companion 时，同步桥接按 `eventId` 去重；药盒本地缓存清理须在收到 companion ack（及保留期策略允许）后进行，避免丢数据。
+
+### 13.6 数据模型对齐草案（`iot-smart-medicine-box`）
+
+> 本节基于对 `liyong0310/iot-smart-medicine-box` 仓库（只读查看，main HEAD `6d6d08024ab9b9369df55346db014c50839c56ae`）现有 Phase 1 MVP 代码的核对：`server/app.py`、`server/mqtt_bridge.py`、`server/med.py`、`server/ocr.py`、`server/knowledge.py`、`medicine_box/*`。该仓库持续演进，联调以双方确认版本为准；本文档不记录其生产地址与凭据。
+
+**现有云端口径摘要**：
+- 设备分库：`events_<device_id>.db`（`events(id, type, ts, compartment, medicine, detail, received_at)`，`type` 现有示例 `reminded/taken/missed/refill`）、`med_<device_id>.db`（`drafts(id, device_id, drug_name, raw_ocr, orders, method, times, frequency, dose, contraindications, disclaimer, status(pending/confirmed), confirmed_by, created_at, confirmed_at, kb_ref)`）、`knowledge.db`（`drugs` 药品知识库）。
+- HTTP：`POST /events`（body 含 `device_id`）、`GET /api/events?device=&date=`、`POST /med/upload`（说明书 multipart OCR/结构化）、`GET /api/med/confirmed?device=`（已确认计划 `[{name, dosage, instructions, times}]`）、`/med/<id>/confirm` 人工确认、`/api/stream`、`/api/status`。
+- MQTT：`medbox/<device_id>/status`（retained+LWT）、`.../heartbeat`、`.../event`、`.../cmd`（`stream_start|stream_stop|capture`）。
+
+**字段映射草案**：
+
+| v1 / companion | `iot-smart-medicine-box` 现有字段 | 映射/差异说明 |
+|---|---|---|
+| `boxId`（`^[a-z0-9][a-z0-9_-]{0,31}$`） | `device_id`（如 `medbox`，也用于云端分库与 `medbox/<device_id>/...` 主题） | 需建立 `boxId ↔ device_id` 映射或统一命名规则（待确认） |
+| `slot`（1~99） | `compartment` | 直接对应；现有 `/api/med/confirmed` 无药格字段（药盒端以 `100+i` 虚拟药格暂代），需云端扩展或明确映射 |
+| `reminder/triggered` | `events.type` 的 `reminded`（及 `Medicine/Compartment` 计划） | 到点提醒事件映射；`medName`↔`medicine`、`doseText`↔`detail`/`dose`、`slot`↔`compartment`、`ts`↔`ts` |
+| `event.pill_taken` / `button_pressed` | `events.type` 的 `taken` | 服药确认映射；`missed` 生成规则（时间窗/由谁生成）待确认；`refill`、盒盖/药仓/低电量/错误/自检等事件建议映射到扩展 `type` 或 `detail` 结构化字段，不得静默丢弃 |
+| `event.eventId` / `msgId` / `reminderId` / `scheduleId` | 现有 `events` 表无对应列 | 建议云端扩展 `event_id`（幂等唯一键）与 `detail` 结构化 JSON（保存 `msgId/reminderId/scheduleId/source/schemaVersion` 等）；稳定 `eventId` 需在药盒/同步协议中约定 |
+| `plan/set`（预留） | 已确认 `drafts`：`drug_name`↔`medName`、`dose`↔`doseText`、`method`↔`instructions`、`times`↔`schedules[].time`、`confirmed_by/confirmed_at`↔确认信息 | 现有确认计划无 `scheduleId/slot/daysOfWeek/planVersion/updatedAt`；需扩展或由同步层生成默认（每天、稳定 `scheduleId`）并保持人工确认闸门 |
+| `plan/state`（预留） | 云端尚无生效版本回执 | 需云端/药盒扩展 `planVersion`、`appliedTs`、`scheduleCount` 等 |
+| OCR 草稿/说明书 | `drafts`（含 `raw_ocr/orders/disclaimer/kb_ref`、`pending/confirmed`）；`POST /med/upload`；`GET /api/med` | v1 MQTT 暂无 OCR 主题；是否同步草稿/原图待确认；默认保留云端 OCR 与人工确认链路 |
+| 药品知识库 | `knowledge.db` 的 `drugs(drug_name, generic_name, indication, methods, frequency, dose, times_hint, contraindications, precautions, storage, source, confirmed, ...)` | 建议不同步到药盒/companion（云端参考信息），是否只读开放待确认 |
+
+**云端侧待扩展项（待主人确认跨仓库边界与排期）**：鉴权与 TLS/HTTPS；事件幂等键与批量/增量游标接口（不破坏现有 `/events` 与既有药盒客户端）；`drafts`/已确认计划的 `compartment`、`planVersion`、`updatedAt`、`scheduleId`、`instructions` 等字段；同步冲突审计与限流；计划确认后的通知/推送机制。若云端暂不具备这些能力，companion 桥接需降级为「仅本地存储 + 后续人工导出」或仅同步现有字段的最小方案。
+
+### 13.7 凭据、配对与局域网安全
+
+- **主/备凭据独立**：阿里云设备凭据与 Jetson 备端点（`box-<boxId>`、CA、ACL）完全分离、各自轮换；均不写入仓库/文档/日志/命令行；云端同步账号（companion 侧）与药盒云端凭据分开，最小权限。
+- **配对与端点配置**：药盒加入陪伴模式前需完成配对（候选：一次性配对码/QR + 物理按键或管理员确认/手机 App 配置），绑定 `boxId ↔ device_id` 与归属，下发备端点地址/CA/账号/ACL 并设定有效期；支持解绑/吊销；防止陌生药盒接入或陌生 companion 接管。
+- **局域网安全**：备端点沿用 v1.0 安全基线（自签 CA 单向 TLS 8883 + 用户名密码 + 按 boxId ACL；mTLS 可选二期；联调期明文 1883 仅限可信局域网且上线前切 TLS）；本地 HTTP 服务（若启用）需独立 Token/角色鉴权、限流、绑定可信网段、不改变既有 `/api/v1` 契约。
+- **云端安全**：主端点若跨公网需 HTTPS/TLS、鉴权、限流与审计；现有云端 Flask 目前无鉴权/明文部署属待评估项，companion 直连前需确认改造或可信网络/VPN 路径。
+- **隐私**：服药/健康数据落盘与上云范围需主人确认；本地目录/文件最小权限（`0700/0600`）、备份保护、保留期与一键清除、默认日志脱敏（不含药名/剂量/原文/凭据）；默认不上传 OCR 原图（待确认）。
+
+### 13.8 版本演进与实施边界
+
+- **v1.0 基线不变**：第 1~12 节内容继续作为 v1 契约；`plan/set`、`plan/state` 在 v1 仍预留不启用；v1 主题/字段/回执语义不因本节改动。
+- **演进路径（待确认）**：优先以 **v1.x 兼容扩展**（新增可选字段/新主题 `sync/*`/新本地接口，不破坏旧客户端）评估；涉及计划启用、落盘与本地云角色、主备双模式的语义变化建议发布 **v2**（或先独立 `docs/protocol-medicine-sync.md` 设计评审后并入 v2），过渡期双版本共存一个周期。
+- **手机端**：后续如需手机查看/管理药盒数据，另开本地 HTTP 扩展（如独立 `/api/v2/medicine/...` 或独立服务/端口，不混改 `/api/v1` 既有契约）与手机端 PR（`mobile/` 另评估）；具体范围待确认。
+- **实施拆分建议（后续 PR，均需主人确认后开）**：① 扩展协议设计文档与确认；② companion 本地存储模块；③ companion ↔ 阿里云同步桥接 + 云端 API 扩展（双仓库）；④ 药盒双端点/故障转移/离线缓存补传固件；⑤ companion 备端点配对/本地补传与查询接口；⑥ 手机端查看/管理（可选）；⑦ 文档 v2 与部署说明同步。
+
+### 13.9 待主人确认的设计点
+
+| 编号 | 待确认项 | 候选/建议（未定） |
+|---|---|---|
+| E-01 | 数据权威源与同步方向：事件以谁为准、companion 是否镜像独立模式下药盒直传云端的数据、计划是否以云端人工确认为唯一权威 | 建议：事件不可变、以稳定 `eventId` 幂等双向汇聚；计划以云端 `confirmed` 为权威，冲突提示家属确认 |
+| E-02 | `boxId` ↔ `device_id`、`slot` ↔ `compartment` 映射与命名规则 | 配对时绑定映射；云端扩展 compartment 或明确虚拟药格规则 |
+| E-03 | 计划同步：`plan/set`/`plan/state` 何时启用、版本规则、离线本地修改如何合并、是否允许手机经本地 HTTP 改计划 | 云端 confirmed 为主 + `planVersion`/`baseVersion` 乐观并发；本地补充药格标来源 |
+| E-04 | 云同步数据范围（事件/计划/OCR 草稿/原图/知识库/状态）与默认是否上传 OCR 原图 | 一期事件 + 已确认计划；原图默认不驻留 companion；知识库不同步 |
+| E-05 | companion 本地落盘范围、默认开关、容量/保留期、是否应用层加密、备份与清除 | SQLite、可配置保留期（如 90 天明细）、`0700/0600`、支持清除/导出；加密待定 |
+| E-06 | 阿里云后端扩展与跨仓库边界：由谁修改 `iot-smart-medicine-box`、是否新增鉴权/TLS/幂等/增量批量/计划版本接口、companion 到云端的网络与凭据 | 云端新增兼容旧客户端的同步接口；companion 仅调用约定接口 |
+| E-07 | 药盒最终硬件/固件形态：主控存储与缓存容量、TLS 能力、RTC、固件归属 | 待药盒成型后确认；按 ESP32 开发板与现有 Linux 参考实现双口径预留 |
+| E-08 | 自动故障转移策略：健康检测方式/超时/失败阈值/切换冷却/回切策略（自动回切或保持备端点）/手动强制模式/主 MQTT 与 HTTP 单通判定 | 默认主优先 + 滞回自动回切，阈值联调实测确认，策略可配置 |
+| E-09 | 离线缓存容量/保留期/满时策略、补传载体（MQTT 新主题 vs 本地 HTTP 批量）、批次大小与顺序、ack 与清理时机 | 未同步记录优先保留不丢；实时轻量 MQTT + 批量补传候选；`eventId` 幂等 + 游标/ack |
+| E-10 | 配对/端点下发方式、是否启用 mTLS、解绑吊销与权限模型 | 一次性配对码/QR + 物理或管理员确认；mTLS 可选二期 |
+| E-11 | 手机端查看/管理药盒的范围与数据来源（companion 本地接口 vs 云端）、是否允许配置计划/端点 | 只读查询先行、独立接口与 token、不改 `/api/v1`；写操作需二次确认 |
+| E-12 | 漏服 `missed` 生成规则、`taken` 事件映射（按键/取药检测/称重）、提醒后确认时限；同步时间口径与时区 | 统一 UTC 存储/展示按 `Asia/Shanghai`；规则待业务/药盒能力确认 |
+| E-13 | 新能力默认开关与回退、验收标准（断云/断网/断 Jetson 场景不丢不重、提醒准时、恢复后一致、切换耗时上限） | 新能力默认关闭、独立配置启用；扩展设计文档列出联调验收清单 |
+
+---
+
+## 14. 变更记录
 
 | 版本 | 日期 | 变更 |
 |---|---|---|
 | v1.0 | 2027-01-02 | 定稿：基于已确认决策整理。确认 broker 为 Jetson 本地 mosquitto 系统服务；允许新增 `paho-mqtt >= 2.0`（实现 PR 写入）；提醒以药盒本地计划为主、companion 只负责语音播报与回执，v1 plan 由药盒本地配置、`plan/set`/`plan/state` 仅预留（APP 统一管理为二期）；传输安全为自签 CA + 单向 TLS 8883 + 用户名密码 + 按 boxId ACL，一期联调可临时明文 1883，mTLS 可选二期；药盒为独立 ESP32 设备、能力待成型后补充、本期不做药盒固件；v1 不落盘、支持多盒先验证 `box01`、忙碌有限重试 TTL 60s、`--mic` 回 `skipped(listening_mode)`、播报完成回 `played`、默认模板与日志脱敏、无 RTC 先 `time/sync` 未校时不上报触发、不改 HTTP 协议、命名空间 `xiaoyao/medicine/<boxId>/...`、独立文档 `docs/protocol-medicine.md`。 |
 | v1.0（审核修订） | 2027-01-02 | 自洽性与部署修订：修正 `time/sync` 示例 `epochMs` 与 `ts` 一致；明确 `played` 仅在播报正常完成后发送、异常/取消回 `failed` 不发 `played`；区分外层/关键标识校验失败直接丢弃不回执与业务字段失败回 `skipped(rejected)`；`heartbeat` 补 `tsSource` 并明确校时后回 `ack` + 新 `status` 更新 `tsSource`；部署脚本将 CA 私钥移至独立 root 目录、修正 broker 读取文件属主/权限并补 X.509 v3 扩展；收敛 `PORT` 默认值、`USERNAME`/`PASSWORD` 必填校验、忙碌判定优先级、`event` 特有字段入 `detail`、通配符 `#` 与 `per_listener_settings` 说明。 |
+| v1.0（演进说明） | 2027-01-02 | 新增第 13 节「双模式与同步（演进 / 待确认）」：记录阿里云↔陪伴机器人服药数据同步、药盒主/备端点与失联自动故障转移、companion 替代云端角色与云同步桥接、药盒离线缓存/补传/增量同步、数据模型对齐 `iot-smart-medicine-box` 现有 Flask+MQTT 后端的映射草案与待确认设计点（E-01~E-13）。**该节为演进草案，不改变 v1.0 已定稿字段/主题/语义**；v1.0 基线内容保持不变。 |
