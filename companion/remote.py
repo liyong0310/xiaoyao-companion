@@ -202,6 +202,27 @@ def _schedule_shutdown_timer(delay_sec: float, callback: Callable[[], None]) -> 
     timer.start()
 
 
+def _validate_play_reminder_params(params: dict) -> dict:
+    """校验 play_reminder 参数并返回规范化 payload（HTTP 与内部提交共用）。"""
+    text = params.get("text")
+    if not isinstance(text, str):
+        raise RemoteApiError(400, "invalid_request", "缺少播报文本 text")
+    text = text.strip()
+    if not 1 <= len(text) <= MAX_REMINDER_TEXT:
+        raise RemoteApiError(
+            400, "invalid_request", "播报文本长度须为 1~200 字符"
+        )
+    payload: dict = {"text": text}
+    reminder_id = params.get("reminderId")
+    if reminder_id is not None:
+        if not isinstance(reminder_id, str) or len(reminder_id) > MAX_REMINDER_ID:
+            raise RemoteApiError(
+                400, "invalid_request", "reminderId 须为不超过 64 字符的字符串"
+            )
+        payload["reminderId"] = reminder_id
+    return payload
+
+
 class RemoteController:
     """HTTP 层与主循环之间的共享状态 + 单槽命令队列（maxsize=1）。
 
@@ -245,6 +266,11 @@ class RemoteController:
         self._shutting_down = False
         self._shutdown_scheduled = False
         self._shutdown_cancel_owned = False
+        # 内部回调监听器（药盒 MQTT 联动等可选功能注册；默认无监听器，不影响 HTTP 行为）
+        self._announcement_listeners: list[
+            Callable[[str | None, bool, str | None], None]
+        ] = []
+        self._shutdown_listeners: list[Callable[[], None]] = []
 
     def configure_remote_shutdown(self, allow: bool, *, environ=None) -> None:
         """按启动配置启用/关闭远程关机；已注入的执行器优先，否则按环境构建默认执行器。"""
@@ -336,7 +362,11 @@ class RemoteController:
                         "丢弃过期远程命令: %s（已等待 %.1fs）", command, age
                     )
                     continue
-            return {"command": command, "params": item.get("params", {})}
+            result = {"command": command, "params": item.get("params", {})}
+            # 仅内部提交（药盒 MQTT）携带的关联 token 原样返回，HTTP 命令无此字段
+            if "_announcementToken" in item:
+                result["_announcementToken"] = item["_announcementToken"]
+            return result
 
     # ---- HTTP 侧接口 ----
     def status_snapshot(self) -> dict:
@@ -375,22 +405,7 @@ class RemoteController:
 
         payload: dict = {}
         if command == COMMAND_PLAY_REMINDER:
-            text = params.get("text")
-            if not isinstance(text, str):
-                raise RemoteApiError(400, "invalid_request", "缺少播报文本 text")
-            text = text.strip()
-            if not 1 <= len(text) <= MAX_REMINDER_TEXT:
-                raise RemoteApiError(
-                    400, "invalid_request", "播报文本长度须为 1~200 字符"
-                )
-            payload["text"] = text
-            reminder_id = params.get("reminderId")
-            if reminder_id is not None:
-                if not isinstance(reminder_id, str) or len(reminder_id) > MAX_REMINDER_ID:
-                    raise RemoteApiError(
-                        400, "invalid_request", "reminderId 须为不超过 64 字符的字符串"
-                    )
-                payload["reminderId"] = reminder_id
+            payload = _validate_play_reminder_params(params)
         elif command == COMMAND_SHUTDOWN:
             if params:
                 raise RemoteApiError(
@@ -427,7 +442,101 @@ class RemoteController:
                 return "当前无进行中的对话"
 
         # play_reminder / test_announcement：仅 idle 可入队（一期 --mic 不支持）
-        # 优先级：409（关机中/mode 非 idle）→ 503（无可用 speaker）；外部回调在锁外调用。
+        return self._enqueue_announcement(command, payload)
+
+    def submit_medicine_reminder(
+        self,
+        text: str,
+        reminder_id: str | None = None,
+        *,
+        token: str | None = None,
+    ) -> str:
+        """药盒 MQTT 侧内部提交提醒播报（不经 HTTP，不改变 HTTP 契约）。
+
+        与 dispatch_command("play_reminder", ...) 共享参数校验、忙碌矩阵与
+        入队路径；失败抛出与 HTTP 路径一致的 RemoteApiError（400/409/503）。
+        ``token`` 为可选内部关联键（如药盒 boxId/提交标识），随队列项透传到
+        ``note_announcement_finished``，用于多药盒同 reminderId 时精确回执。
+        """
+        params: dict = {"text": text}
+        if reminder_id is not None:
+            params["reminderId"] = reminder_id
+        payload = _validate_play_reminder_params(params)
+        extra = {"_announcementToken": token} if token is not None else None
+        return self._enqueue_announcement(
+            COMMAND_PLAY_REMINDER, payload, extra=extra
+        )
+
+    @property
+    def shutting_down(self) -> bool:
+        """关机中窗口标记（远程关机受理后约 2 秒内为 True）。"""
+        with self._lock:
+            return self._shutting_down
+
+    def speaker_available(self) -> bool:
+        """供内部/药盒 MQTT 判定播报能力（异常视为不可用，不影响 HTTP 矩阵）。"""
+        try:
+            return bool(self._speaker_ready())
+        except Exception:
+            logger.exception("读取 speakerReady 状态失败")
+            return False
+
+    def add_announcement_listener(
+        self, listener: Callable[[str | None, bool, str | None], None]
+    ) -> None:
+        with self._lock:
+            if listener not in self._announcement_listeners:
+                self._announcement_listeners.append(listener)
+
+    def remove_announcement_listener(
+        self, listener: Callable[[str | None, bool, str | None], None]
+    ) -> None:
+        with self._lock:
+            try:
+                self._announcement_listeners.remove(listener)
+            except ValueError:
+                pass
+
+    def add_shutdown_listener(self, listener: Callable[[], None]) -> None:
+        with self._lock:
+            if listener not in self._shutdown_listeners:
+                self._shutdown_listeners.append(listener)
+
+    def remove_shutdown_listener(self, listener: Callable[[], None]) -> None:
+        with self._lock:
+            try:
+                self._shutdown_listeners.remove(listener)
+            except ValueError:
+                pass
+
+    def note_announcement_finished(
+        self,
+        reminder_id: str | None,
+        ok: bool,
+        *,
+        token: str | None = None,
+    ) -> None:
+        """播报结束通知（主循环在 _play_remote_announcement 的 finally 调用）。
+
+        仅通知已注册监听器；``token`` 为内部提交时携带的关联键（HTTP 命令为
+        None）；监听器异常不会影响主循环/HTTP 语义。
+        """
+        with self._lock:
+            listeners = list(self._announcement_listeners)
+        for listener in listeners:
+            try:
+                listener(reminder_id, bool(ok), token)
+            except Exception:
+                logger.exception("播报完成回调监听器异常")
+
+    def _enqueue_announcement(
+        self, command: str, payload: dict, *, extra: dict | None = None
+    ) -> str:
+        """play_reminder / test_announcement 忙碌矩阵与入队（HTTP 与内部共用）。
+
+        优先级：409（关机中/mode 非 idle）→ 503（无可用 speaker）；
+        外部回调 speaker_ready 在锁外调用。
+        """
         with self._lock:
             if self._shutting_down:
                 raise RemoteApiError(409, "busy", SHUTDOWN_BUSY_MESSAGE)
@@ -441,7 +550,7 @@ class RemoteController:
                 raise RemoteApiError(409, "busy", "设备正忙，请稍后再试")
             if not speaker_ready:
                 raise RemoteApiError(503, "unavailable", "语音播报不可用")
-            self._enqueue_locked(command, payload)
+            self._enqueue_locked(command, payload, extra=extra)
             return "已开始"
 
     def _accept_shutdown(self) -> str:
@@ -471,6 +580,7 @@ class RemoteController:
             self._shutting_down = True
             self._shutdown_scheduled = False
             self._shutdown_cancel_owned = cancel_owned
+            shutdown_listeners = list(self._shutdown_listeners)
         for discarded_command in discarded:
             logger.info("受理远程关机前丢弃在途远程命令: %s", discarded_command)
         logger.info(
@@ -478,6 +588,11 @@ class RemoteController:
             mode,
             SHUTDOWN_DELAY_SEC,
         )
+        for listener in shutdown_listeners:
+            try:
+                listener()
+            except Exception:
+                logger.exception("关机开始回调监听器异常")
         return SHUTDOWN_ACCEPTED_MESSAGE
 
     def start_shutdown_countdown(self) -> bool:
@@ -525,13 +640,18 @@ class RemoteController:
         logger.error("远程关机命令执行失败，设备保持运行并恢复可服务状态")
         self._recover_after_shutdown_failure()
 
-    def _enqueue_locked(self, command: str, params: dict) -> None:
+    def _enqueue_locked(
+        self, command: str, params: dict, *, extra: dict | None = None
+    ) -> None:
+        item = {
+            "command": command,
+            "params": params,
+            "_enqueuedAt": self._clock(),
+        }
+        if extra:
+            item.update(extra)
         try:
-            self._queue.put_nowait({
-                "command": command,
-                "params": params,
-                "_enqueuedAt": self._clock(),
-            })
+            self._queue.put_nowait(item)
         except queue.Full:
             raise RemoteApiError(409, "busy", "上一条指令仍在处理中") from None
 
