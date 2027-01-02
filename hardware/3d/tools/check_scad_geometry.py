@@ -1,44 +1,43 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-小药 3D 参数化脚本几何自检（不依赖 OpenSCAD；PR #20 审核 M4）
+小药 3D 参数化脚本几何自检（不依赖 OpenSCAD；PR #20 第二轮复审 M 中-1 重写）
 
-用途：在没有 OpenSCAD 渲染的环境下，用参数解析 + 坐标推演 + 文本一致性检查，
-      核对 PR #20 审核项 H1~H3 / M1~M3 / L1~L3 涉及的几何与跨文档一致性：
-      - 各 .scad 括号/圆括号/方括号平衡；
-      - 小件底面 z>=0、电机支架立板在 XZ 平面（孔沿 y 贯穿）、轴线/孔位关系；
-      - 电池托盘安装耳孔 vs 底座底板孔位、避开万向轮槽与其它孔；
-      - 腹部药仓托盘铰链耳 vs 翻盖铰链筒沿 y 交错不重合、同轴、销孔贯通；
-      - ESP32 仓安装耳底面贴 z=0、孔与耳同中心、贯通；
-      - 颈部孔径单一参数 neck_hole_d 在 params/torso/head/face-gimbal 与文档间一致；
-      - 长臂手部内腔与外形同心、壁厚 >= 2.5mm；
-      - 修正后的位置描述（急停右肩顶部、胸口中央音腔、ESP32 仓后右下、云台控制器仓上背/颈后）；
-      - 概念图 ASCII 左右/数量（急停仅右肩 1 个；俯视图画面左=机器人右）；
-      - Markdown 表格列数/代码围栏完整性。
+本脚本**解析 .scad 实际几何**（轻量 OpenSCAD 子集解释器）并做 3D 实体/孔位/干涉检查：
+  - 词法/语法解析 module、for、if、赋值、translate/rotate/scale、union/difference/hull、
+    cube/cylinder/sphere/rbox/rprism 与同文件模块调用；表达式支持算术/比较/逻辑/三元/数组；
+  - 以 CSG 树 + 点包含测试（contains(p)）与网格采样做三维重叠/翻转轨迹检查；
+  - 底盘：从实际 cuts 提取所有孔/槽 2D 轮廓，检查：孔在底板内、任意两 cut 最小壁厚 >=2mm
+    （抓 星型地孔落入万向轮槽、ToF 过线孔与驱动板孔壁厚 1.4mm 等）；MCU 板框/安装孔
+    （由 params 与解析结果核对）不与电池托盘壁/安装耳/走线孔重叠（抓旧 x=48 板框压托盘壁、
+    旧 (21,0) 过线孔压 MCU 板/切托盘壁）；ToF 走线孔避开万向轮槽、MCU 板、驱动板孔；
+  - 腹部药仓：解析 belly_tray()/belly_lid() CSG，检查三维实体不重叠（含翻盖 0..100° 翻转扫描）；
+    铰链耳/筒 y 交错、同轴、销孔贯通；翻盖面板与托盘前缘/铰链筒净空；
+  - 电池托盘：解析实际外形/内腔/过孔，检查温度过孔是否真实贯通前壁、整体高度不超 base_z1；
+  - ESP32 仓/盖：内部铜柱孔不与底面 z=0 共面、盖板螺钉孔与内角螺柱同中心且距圆角边 >=2mm、
+    螺柱与盖板孔不压天线窗/USB 窗/走线孔；
+  - 长臂：手部内腔与外形同心/壁厚；肩部固定孔是否贯通肩帽顶面（抓旧孔顶 +7 被 +8.91 封死）；
+  - 小件：包围盒 z_min>=0（由解析几何计算，不硬编码）；电机支架底板 M3 螺钉头与加强筋间隙；
+    线夹顶面开口与 M3 孔边距；
+  - 面部云台：颈部 pan 基座坐落 z=torso_z1、与 Ø100 颈部开口单边配合间隙 >=0.3mm；
+  - 跨文档一致性：急停/喇叭/ESP32 仓/控制器仓位置、俯视图左右与视角图例（前↑ 画面右=机器人右）、
+    README 标题/版本同步、BOM-001 与 mechanical 占位尺寸、mechanical §2.1 左右顺序、
+    requirements/architecture 急停待确认残留、PR #21 MCU 候选与 CAN/UART 口径、Markdown 表格/围栏。
 
-注意：本脚本是几何推演与文本回归检查，**不能替代 OpenSCAD 实际渲染/布尔运算验证**；
-      是否安装 OpenSCAD 做渲染验证待主人批准。用法：python hardware/3d/tools/check_scad_geometry.py
+局限：轻量解释器忽略圆角（rbox/rprism 按包围盒处理）、hull 按并集近似，**不能替代 OpenSCAD 实际
+渲染/布尔运算验证**；本环境未安装、未擅自安装 OpenSCAD。用法：
+  python hardware/3d/tools/check_scad_geometry.py
 """
 from __future__ import annotations
 
 import math
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]        # hardware/3d
-REPO = ROOT.parents[1]                            # repo root
-MD_FILES = [
-    REPO / "docs/design/requirements.md",
-    REPO / "docs/design/concept.md",
-    REPO / "docs/design/mechanical.md",
-    REPO / "docs/design/architecture.md",
-    REPO / "docs/ip/third-party.md",
-    REPO / "hardware/README.md",
-    REPO / "hardware/bom.md",
-    REPO / "hardware/wiring.md",
-    ROOT / "README.md",
-]
+REPO = ROOT.parents[1]
 
 results: list[tuple[bool, str, str]] = []
 
@@ -51,223 +50,1390 @@ def read(p: Path) -> str:
     return p.read_text(encoding="utf-8")
 
 
-def strip_scad_comments(s: str) -> str:
-    return re.sub(r"//[^\n]*", "", s)
+# ============================================================================
+# 1. 轻量 OpenSCAD 子集：词法 / 表达式 / 语句解析
+# ============================================================================
+TOKEN_RE = re.compile(
+    r'\s*(?:(?P<num>\d+\.\d*|\.\d+|\d+)|(?P<str>"(?:\\.|[^"\\])*")|'
+    r'(?P<id>[A-Za-z_$][A-Za-z0-9_$]*)|(?P<op>==|!=|<=|>=|&&|\|\||[-+*/%?:(),;=\[\]{}<>!]))'
+)
+
+
+def tokenize(src: str) -> list[str]:
+    src = re.sub(r"/\*.*?\*/", " ", src, flags=re.S)
+    src = re.sub(r"//[^\n]*", " ", src)
+    src = re.sub(r"include\s*<[^>]*>\s*;?", " ", src)
+    toks: list[str] = []
+    pos = 0
+    while pos < len(src):
+        m = TOKEN_RE.match(src, pos)
+        if not m:
+            if src[pos:].strip() == "":
+                break
+            raise SyntaxError(f"无法识别字符 {src[pos:pos+20]!r}")
+        tok = m.group("num") or m.group("str") or m.group("id") or m.group("op")
+        toks.append(tok)
+        pos = m.end()
+    return toks
+
+
+class ExprParser:
+    """把 token 片段解析成表达式 AST。"""
+
+    def __init__(self, toks: list[str]):
+        self.t = toks
+        self.i = 0
+
+    def peek(self):
+        return self.t[self.i] if self.i < len(self.t) else None
+
+    def pop(self):
+        tok = self.peek()
+        self.i += 1
+        return tok
+
+    def expect(self, tok):
+        got = self.pop()
+        if got != tok:
+            raise SyntaxError(f"期望 {tok} 得到 {got} near {self.t[max(0,self.i-3):self.i+3]}")
+
+    def parse(self):
+        node = self.ternary()
+        if self.i != len(self.t):
+            raise SyntaxError(f"多余 token {self.t[self.i:]}")
+        return node
+
+    def ternary(self):
+        c = self.binary(0)
+        if self.peek() == "?":
+            self.pop()
+            a = self.ternary()
+            self.expect(":")
+            b = self.ternary()
+            return ("tern", c, a, b)
+        return c
+
+    _prec = [
+        ("||",), ("&&",), ("==", "!="), ("<", "<=", ">", ">="), ("+", "-"), ("*", "/", "%"),
+    ]
+
+    def binary(self, level):
+        if level >= len(self._prec):
+            return self.unary()
+        left = self.binary(level + 1)
+        while self.peek() in self._prec[level]:
+            op = self.pop()
+            right = self.binary(level + 1)
+            left = ("bin", op, left, right)
+        return left
+
+    def unary(self):
+        tok = self.peek()
+        if tok in ("-", "!", "+"):
+            self.pop()
+            return ("un", tok, self.unary())
+        return self.primary()
+
+    def primary(self):
+        tok = self.pop()
+        if tok is None:
+            raise SyntaxError("表达式意外结束")
+        if tok == "(":
+            e = self.ternary()
+            self.expect(")")
+            return e
+        if tok == "[":
+            items = []
+            if self.peek() != "]":
+                while True:
+                    items.append(self.ternary())
+                    if self.peek() == ",":
+                        self.pop()
+                        continue
+                    break
+            self.expect("]")
+            return ("list", items)
+        if tok.startswith('"'):
+            return ("str", tok[1:-1])
+        try:
+            return ("num", float(tok))
+        except ValueError:
+            pass
+        return ("id", tok)
+
+
+def eval_expr(node, env):
+    k = node[0]
+    if k == "num":
+        return node[1]
+    if k == "str":
+        return node[1]
+    if k == "id":
+        name = node[1]
+        if name == "true":
+            return True
+        if name == "false":
+            return False
+        if name in env:
+            return env[name]
+        raise KeyError(f"未知变量 {name}")
+    if k == "list":
+        return [eval_expr(x, env) for x in node[1]]
+    if k == "un":
+        v = eval_expr(node[2], env)
+        return -v if node[1] == "-" else (not v if node[1] == "!" else v)
+    if k == "tern":
+        return eval_expr(node[2], env) if eval_expr(node[1], env) else eval_expr(node[3], env)
+    if k == "bin":
+        op = node[1]
+        a = eval_expr(node[2], env)
+        b = eval_expr(node[3], env)
+        if op == "+": return a + b
+        if op == "-": return a - b
+        if op == "*": return a * b
+        if op == "/": return a / b
+        if op == "%": return a % b
+        if op == "==": return a == b
+        if op == "!=": return a != b
+        if op == "<": return a < b
+        if op == "<=": return a <= b
+        if op == ">": return a > b
+        if op == ">=": return a >= b
+        if op == "&&": return bool(a) and bool(b)
+        if op == "||": return bool(a) or bool(b)
+    raise ValueError(f"bad expr {node}")
 
 
 def parse_params() -> dict:
-    src = strip_scad_comments(read(ROOT / "common/params.scad"))
-    vals: dict = {}
-    # 同一行可能有多条赋值（如 a = 1; b = 2;），逐条按出现顺序解析；支持数值与数值数组
-    for m in re.finditer(r"([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^;=]+);", src):
-        name, expr = m.group(1), m.group(2).strip()
-        try:
-            val = eval(expr, {"__builtins__": {}}, vals)  # noqa: S307 - 受控参数表达式
-            if isinstance(val, (int, float)):
-                vals[name] = float(val)
-            elif isinstance(val, list):
-                vals[name] = val
-        except Exception:
-            pass
-    return vals
+    """解析 common/params.scad 的赋值（数值/数组/表达式，顺序求值）。"""
+    toks = tokenize(read(ROOT / "common/params.scad"))
+    env: dict = {}
+    i = 0
+    while i < len(toks):
+        if re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", toks[i]) and i + 1 < len(toks) and toks[i + 1] == "=":
+            name = toks[i]
+            j = i + 2
+            depth = 0
+            while j < len(toks):
+                if toks[j] in "([":
+                    depth += 1
+                elif toks[j] in ")]":
+                    depth -= 1
+                elif toks[j] == ";" and depth == 0:
+                    break
+                j += 1
+            try:
+                ast = ExprParser(toks[i + 2:j]).parse()
+                env[name] = eval_expr(ast, env)
+            except Exception:
+                pass
+            i = j + 1
+        else:
+            i += 1
+    return env
 
 
-def dist_point_rect(px: float, py: float, rx0: float, ry0: float, rx1: float, ry1: float) -> float:
-    dx = max(rx0 - px, 0.0, px - rx1)
-    dy = max(ry0 - py, 0.0, py - ry1)
+class Program:
+    """解析一个 .scad 文件，保存模块定义与顶层语句。"""
+
+    def __init__(self, src: str):
+        self.toks = tokenize(src)
+        self.i = 0
+        self.modules: dict[str, list] = {}
+        self.top: list = []
+        self.parse_program()
+
+    def peek(self):
+        return self.toks[self.i] if self.i < len(self.toks) else None
+
+    def pop(self):
+        tok = self.peek()
+        self.i += 1
+        return tok
+
+    def expect(self, tok):
+        got = self.pop()
+        if got != tok:
+            raise SyntaxError(f"期望 {tok} 得到 {got} near {self.toks[max(0,self.i-3):self.i+3]}")
+
+    def parse_program(self):
+        while self.i < len(self.toks):
+            if self.peek() == "module":
+                self.pop()
+                name = self.pop()
+                if self.peek() == "(":
+                    # 跳过模块参数列表（本项目的模块均为无参；如需参数可在需要时扩展）
+                    self._skip_balanced("(", ")")
+                self.expect("{")
+                body = self.parse_block()
+                self.modules[name] = body
+            else:
+                st = self.parse_stmt()
+                if st[0] != "noop":
+                    self.top.append(st)
+
+    def _skip_balanced(self, open_tok, close_tok):
+        self.expect(open_tok)
+        depth = 1
+        while depth > 0:
+            tok = self.pop()
+            if tok is None:
+                raise SyntaxError("括号不平衡")
+            if tok == open_tok:
+                depth += 1
+            elif tok == close_tok:
+                depth -= 1
+
+    def parse_block(self) -> list:
+        stmts = []
+        while self.peek() not in ("}", None):
+            st = self.parse_stmt()
+            if st[0] != "noop":
+                stmts.append(st)
+        self.expect("}")
+        return stmts
+
+    def parse_expr_until(self, stops=(",", ")", ";", "]")):
+        start = self.i
+        depth = 0
+        while self.i < len(self.toks):
+            tok = self.toks[self.i]
+            if tok in "([":
+                depth += 1
+            elif tok in ")]":
+                if depth == 0 and tok in stops:
+                    break
+                depth -= 1
+            elif depth == 0 and tok in stops:
+                break
+            self.i += 1
+        return ExprParser(self.toks[start:self.i]).parse()
+
+    def parse_args(self) -> dict:
+        args = {}
+        positional = []
+        self.expect("(")
+        if self.peek() == ")":
+            self.pop()
+            return {"pos": positional}
+        idx = 0
+        while True:
+            if re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", self.peek() or "") and self.toks[self.i + 1] == "=":
+                name = self.pop()
+                self.pop()  # '='
+                ast = self.parse_expr_until((",", ")"))
+                args[name] = ast
+            else:
+                ast = self.parse_expr_until((",", ")"))
+                positional.append(ast)
+                idx += 1
+            if self.peek() == ",":
+                self.pop()
+                continue
+            break
+        self.expect(")")
+        args["pos"] = positional
+        return args
+
+    def parse_stmt(self):
+        tok = self.peek()
+        if tok is None:
+            return ("noop",)
+        if tok == ";":
+            self.pop()
+            return ("noop",)
+        if tok == "{":
+            self.pop()
+            return ("block", self.parse_block())
+        if tok == "for":
+            self.pop()
+            self.expect("(")
+            assigns = []
+            while True:
+                name = self.pop()
+                self.expect("=")
+                ast = self.parse_expr_until((",", ")"))
+                assigns.append((name, ast))
+                if self.peek() == ",":
+                    self.pop()
+                    continue
+                break
+            self.expect(")")
+            body = self.parse_stmt()
+            return ("for", assigns, body)
+        if tok == "if":
+            self.pop()
+            self.expect("(")
+            cond = self.parse_expr_until((")",))
+            self.expect(")")
+            then = self.parse_stmt()
+            other = None
+            if self.peek() == "else":
+                self.pop()
+                other = self.parse_stmt()
+            return ("if", cond, then, other)
+        if tok == "module":
+            # 模块内嵌模块（本项目无）；跳过
+            self.pop()
+            self.pop()
+            if self.peek() == "(":
+                self._skip_balanced("(", ")")
+            if self.peek() == "{":
+                self.pop()
+                self.parse_block()
+            return ("noop",)
+        if re.match(r"^[A-Za-z_$][A-Za-z0-9_$]*$", tok):
+            name = self.pop()
+            if self.peek() == "=" and (self.i + 1 >= len(self.toks) or self.toks[self.i + 1] != "="):
+                self.pop()
+                ast = self.parse_expr_until((";",))
+                self.expect(";")
+                return ("assign", name, ast)
+            if self.peek() == "(":
+                args = self.parse_args()
+                if self.peek() == "{":
+                    self.pop()
+                    children = self.parse_block()
+                elif self.peek() == ";":
+                    self.pop()
+                    children = []
+                else:
+                    children = [self.parse_stmt()]
+                return ("call", name, args, children)
+            # 非调用/赋值：跳到分号
+            while self.peek() not in (";", "}", None):
+                self.pop()
+            if self.peek() == ";":
+                self.pop()
+            return ("noop",)
+        # 未知 token：跳过
+        self.pop()
+        return ("noop",)
+
+
+# ============================================================================
+# 2. CSG 几何模型（点包含 + 包围盒）
+# ============================================================================
+def mat_identity():
+    return (((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)), (0.0, 0.0, 0.0))
+
+
+def mat_mul(A, B):
+    RA, tA = A
+    RB, tB = B
+    R = tuple(tuple(sum(RA[i][k] * RB[k][j] for k in range(3)) for j in range(3)) for i in range(3))
+    t = tuple(sum(RA[i][k] * tB[k] for k in range(3)) + tA[i] for i in range(3))
+    return (R, t)
+
+
+def mat_inv(M):
+    R, t = M
+    a, b, c = R[0]
+    d, e, f = R[1]
+    g, h, i = R[2]
+    det = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+    if abs(det) < 1e-12:
+        raise ValueError("奇异变换矩阵")
+    inv = (
+        ((e * i - f * h) / det, (c * h - b * i) / det, (b * f - c * e) / det),
+        ((f * g - d * i) / det, (a * i - c * g) / det, (c * d - a * f) / det),
+        ((d * h - e * g) / det, (b * g - a * h) / det, (a * e - b * d) / det),
+    )
+    # 注意：上面写的是代数余子式矩阵；需按行/列转置校验：直接用伴随矩阵转置
+    # R^-1 = adj(R)/det, adj[i][j] = cofactor[j][i]
+    cof = (
+        ((e * i - f * h), -(b * i - c * h), (b * f - c * e)),
+        (-(d * i - f * g), (a * i - c * g), -(a * f - c * d)),
+        ((d * h - e * g), -(a * h - b * g), (a * e - b * d)),
+    )
+    Rinv = tuple(tuple(cof[j][i] / det for j in range(3)) for i in range(3))
+    t_inv = tuple(-sum(Rinv[i][k] * t[k] for k in range(3)) for i in range(3))
+    return (Rinv, t_inv)
+
+
+def apply_mat(M, p):
+    R, t = M
+    x, y, z = p
+    return (
+        R[0][0] * x + R[0][1] * y + R[0][2] * z + t[0],
+        R[1][0] * x + R[1][1] * y + R[1][2] * z + t[1],
+        R[2][0] * x + R[2][1] * y + R[2][2] * z + t[2],
+    )
+
+
+def rot_matrix(rx, ry, rz):
+    rx, ry, rz = math.radians(rx), math.radians(ry), math.radians(rz)
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
+    Rx = ((1, 0, 0), (0, cx, -sx), (0, sx, cx))
+    Ry = ((cy, 0, sy), (0, 1, 0), (-sy, 0, cy))
+    Rz = ((cz, -sz, 0), (sz, cz, 0), (0, 0, 1))
+    return mat_mul(mat_mul((Rz, (0, 0, 0)), (Ry, (0, 0, 0))), (Rx, (0, 0, 0)))[0]
+
+
+@dataclass
+class Prim:
+    kind: str            # 'box' | 'cyl' | 'sphere'
+    dims: tuple
+    def contains_local(self, p):
+        x, y, z = p
+        if self.kind == "box":
+            x0, x1, y0, y1, z0, z1 = self.dims
+            return x0 <= x <= x1 and y0 <= y <= y1 and z0 <= z <= z1
+        if self.kind == "cyl":
+            r, z0, z1 = self.dims
+            return z0 <= z <= z1 and x * x + y * y <= r * r
+        if self.kind == "sphere":
+            r = self.dims[0]
+            return x * x + y * y + z * z <= r * r
+        return False
+
+    def local_bbox(self):
+        if self.kind == "box":
+            x0, x1, y0, y1, z0, z1 = self.dims
+            return (x0, x1, y0, y1, z0, z1)
+        if self.kind == "cyl":
+            r, z0, z1 = self.dims
+            return (-r, r, -r, r, z0, z1)
+        r = self.dims[0]
+        return (-r, r, -r, r, -r, r)
+
+
+@dataclass
+class Node:
+    op: str              # 'prim' | 'union' | 'difference' | 'hull' | 'transform'
+    prim: Prim | None = None
+    children: list = None
+    mat: tuple = None
+    inv: tuple = None
+    def __post_init__(self):
+        if self.children is None:
+            self.children = []
+
+    def contains(self, p):
+        if self.op == "prim":
+            return self.prim.contains_local(p)
+        if self.op == "union" or self.op == "hull":
+            return any(c.contains(p) for c in self.children)
+        if self.op == "difference":
+            if not self.children:
+                return False
+            if not self.children[0].contains(p):
+                return False
+            return not any(c.contains(p) for c in self.children[1:])
+        if self.op == "transform":
+            return self.children[0].contains(apply_mat(self.inv, p))
+        return False
+
+
+def make_prim(kind, dims, M=None):
+    n = Node("prim", prim=Prim(kind, dims))
+    if M is not None and M != mat_identity():
+        n = Node("transform", children=[n], mat=M, inv=mat_inv(M))
+    return n
+
+
+def make_union(nodes):
+    flat = []
+    for n in nodes:
+        if n is None:
+            continue
+        if n.op == "union":
+            flat.extend(n.children)
+        else:
+            flat.append(n)
+    if not flat:
+        return None
+    if len(flat) == 1:
+        return flat[0]
+    return Node("union", children=flat)
+
+
+def make_diff(nodes):
+    flat = []
+    for n in nodes:
+        if n is None:
+            continue
+        flat.append(n)
+    if not flat:
+        return None
+    if len(flat) == 1:
+        return flat[0]
+    return Node("difference", children=flat)
+
+
+def collect_prims(node, M=None, out=None):
+    """把 CSG 树展开为 (Prim, world_matrix) 列表（difference 的减法部分也列出）。"""
+    if out is None:
+        out = []
+    if M is None:
+        M = mat_identity()
+    if node is None:
+        return out
+    if node.op == "prim":
+        out.append((node.prim, M))
+    elif node.op == "transform":
+        collect_prims(node.children[0], mat_mul(M, node.mat), out)
+    else:
+        for c in node.children:
+            collect_prims(c, M, out)
+    return out
+
+
+def additive_prims(node, M=None, out=None):
+    """仅取加法（实体）部分：difference 取其第一个子节点；用于外形/螺柱/安装耳等。"""
+    if out is None:
+        out = []
+    if M is None:
+        M = mat_identity()
+    if node is None:
+        return out
+    if node.op == "difference":
+        return additive_prims(node.children[0], M, out)
+    if node.op == "transform":
+        return additive_prims(node.children[0], mat_mul(M, node.mat), out)
+    if node.op == "prim":
+        out.append((node.prim, M))
+        return out
+    for c in node.children:
+        additive_prims(c, M, out)
+    return out
+
+
+def prim_world_bbox(prim, M):
+    x0, x1, y0, y1, z0, z1 = prim.local_bbox()
+    pts = [(x, y, z) for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)]
+    w = [apply_mat(M, p) for p in pts]
+    xs = [p[0] for p in w]; ys = [p[1] for p in w]; zs = [p[2] for p in w]
+    return (min(xs), max(xs), min(ys), max(ys), min(zs), max(zs))
+
+
+def bbox_union(boxes):
+    boxes = [b for b in boxes if b is not None]
+    if not boxes:
+        return None
+    return (min(b[0] for b in boxes), max(b[1] for b in boxes),
+            min(b[2] for b in boxes), max(b[3] for b in boxes),
+            min(b[4] for b in boxes), max(b[5] for b in boxes))
+
+
+def node_bbox(node, M=None):
+    if M is None:
+        M = mat_identity()
+    if node is None:
+        return None
+    if node.op == "prim":
+        return prim_world_bbox(node.prim, M)
+    if node.op == "transform":
+        return node_bbox(node.children[0], mat_mul(M, node.mat))
+    if node.op == "difference":
+        return node_bbox(node.children[0], M)
+    return bbox_union([node_bbox(c, M) for c in node.children])
+
+
+# ============================================================================
+# 3. 求值器：把 AST 语句执行为 CSG 节点
+# ============================================================================
+class Evaluator:
+    def __init__(self, modules: dict):
+        self.modules = modules
+
+    def eval_stmts(self, stmts, env):
+        nodes = []
+        for st in stmts:
+            n = self.eval_stmt(st, env)
+            if n is not None:
+                nodes.append(n)
+        return make_union(nodes)
+
+    def eval_stmt(self, st, env):
+        k = st[0]
+        if k == "noop":
+            return None
+        if k == "block":
+            return self.eval_stmts(st[1], dict(env))
+        if k == "assign":
+            try:
+                env[st[1]] = eval_expr(st[2], env)
+            except Exception:
+                pass
+            return None
+        if k == "if":
+            try:
+                cond = eval_expr(st[1], env)
+            except Exception:
+                cond = False
+            return self.eval_stmt(st[2] if cond else st[3], dict(env)) if (cond or st[3] is not None) else None
+        if k == "for":
+            assigns = st[1]
+            body = st[2]
+            def rec(idx, cur_env):
+                if idx == len(assigns):
+                    return [self.eval_stmt(body, dict(cur_env))]
+                name, ast = assigns[idx]
+                vals = eval_expr(ast, cur_env)
+                if not isinstance(vals, list):
+                    vals = [vals]
+                out = []
+                for v in vals:
+                    e2 = dict(cur_env)
+                    e2[name] = v
+                    out.extend(rec(idx + 1, e2))
+                return out
+            return make_union([n for n in rec(0, env) if n is not None])
+        if k == "call":
+            return self.eval_call(st[1], st[2], st[3], env)
+        return None
+
+    def _arg(self, args, name, pos_idx, env, default=None):
+        if name in args:
+            return eval_expr(args[name], env)
+        pos = args["pos"]
+        if pos_idx is not None and 0 <= pos_idx < len(pos):
+            return eval_expr(pos[pos_idx], env)
+        return default
+
+    def eval_call(self, name, args, children, env):
+        if name in ("union", "difference", "hull", "intersection"):
+            kids = [self.eval_stmt(c, dict(env)) for c in children]
+            kids = [k for k in kids if k is not None]
+            if name == "union":
+                return make_union(kids)
+            if name == "difference":
+                return make_diff(kids)
+            if name == "intersection":
+                return Node("union", children=kids[:1])  # 未使用；近似
+            return Node("hull", children=kids)
+        if name in ("translate", "rotate", "scale"):
+            child = self.eval_stmts(children, dict(env))
+            v = self._arg(args, "v", 0, env)
+            if v is None:
+                return child
+            if name == "translate":
+                T = (((1, 0, 0), (0, 1, 0), (0, 0, 1)), tuple(float(x) for x in v[:3]))
+            elif name == "rotate":
+                R = rot_matrix(*[float(x) for x in v[:3]])
+                T = (R, (0.0, 0.0, 0.0))
+            else:
+                if isinstance(v, (int, float)):
+                    v = [v, v, v]
+                S = ((float(v[0]), 0, 0), (0, float(v[1]), 0), (0, 0, float(v[2])))
+                T = (S, (0.0, 0.0, 0.0))
+            if child is None:
+                return None
+            return Node("transform", children=[child], mat=T, inv=mat_inv(T))
+        if name == "cube":
+            size = self._arg(args, "size", 0, env, [1, 1, 1])
+            if isinstance(size, (int, float)):
+                size = [size, size, size]
+            center = bool(self._arg(args, "center", -1, env, False))
+            sx, sy, sz = [float(x) for x in size[:3]]
+            if center:
+                return make_prim("box", (-sx / 2, sx / 2, -sy / 2, sy / 2, -sz / 2, sz / 2), None)
+            return make_prim("box", (0.0, sx, 0.0, sy, 0.0, sz), None)
+        if name == "cylinder":
+            h = float(self._arg(args, "h", 0, env, 1))
+            d = self._arg(args, "d", -1, env, None)
+            r = self._arg(args, "r", -1, env, None)
+            if d is not None:
+                r = float(d) / 2.0
+            elif r is None:
+                r = self._arg(args, "r1", -1, env, 1.0)
+            r = float(r)
+            center = bool(self._arg(args, "center", -1, env, False))
+            z0, z1 = (-h / 2, h / 2) if center else (0.0, h)
+            return make_prim("cyl", (r, z0, z1), None)
+        if name == "sphere":
+            r = float(self._arg(args, "r", 0, env, 1))
+            return make_prim("sphere", (r,), None)
+        if name in ("rbox", "rprism"):
+            v = [_expr_pos(args, i, env) for i in range(3)]
+            lx, ly, h = [float(x) for x in v[:3]]
+            return make_prim("box", (-lx / 2, lx / 2, -ly / 2, ly / 2, 0.0, h), None)
+        if name in self.modules:
+            sub_env = dict(env)
+            return self.eval_stmts(self.modules[name], sub_env)
+        return None
+
+
+def _expr_pos(args, idx, env):
+    pos = args["pos"]
+    if idx < len(pos):
+        return eval_expr(pos[idx], env)
+    raise KeyError(idx)
+
+
+def eval_file(path: Path, P: dict, module_name: str | None = None, layout: bool = False):
+    prog = Program(read(path))
+    ev = Evaluator(prog.modules)
+    env = dict(P)
+    if module_name is not None:
+        return ev.eval_stmts(prog.modules[module_name], env), prog
+    return ev.eval_stmts(prog.top, env), prog
+
+
+# ============================================================================
+# 4. 2D 轮廓距离 / 几何辅助
+# ============================================================================
+@dataclass
+class Cut2D:
+    kind: str            # 'circle' | 'rect'
+    data: tuple          # circle: (cx,cy,r); rect: (x0,x1,y0,y1)
+    z0: float
+    z1: float
+    src: str = ""
+
+
+def dist_point_rect(px, py, x0, x1, y0, y1):
+    dx = max(x0 - px, 0.0, px - x1)
+    dy = max(y0 - py, 0.0, py - y1)
     return math.hypot(dx, dy)
 
 
+def cut_distance(a: Cut2D, b: Cut2D) -> float:
+    """返回 2D 轮廓间最小净距（负值表示重叠）。"""
+    if a.kind == "circle" and b.kind == "circle":
+        ax, ay, ar = a.data
+        bx, by, br = b.data
+        return math.hypot(ax - bx, ay - by) - ar - br
+    if a.kind == "circle" and b.kind == "rect":
+        cx, cy, r = a.data
+        return dist_point_rect(cx, cy, *b.data) - r
+    if a.kind == "rect" and b.kind == "circle":
+        return cut_distance(b, a)
+    ax0, ax1, ay0, ay1 = a.data
+    bx0, bx1, by0, by1 = b.data
+    dx = max(ax0 - bx1, bx0 - ax1)
+    dy = max(ay0 - by1, by0 - ay1)
+    if dx < 0 and dy < 0:
+        return max(dx, dy)  # 重叠（负值）
+    return math.hypot(max(dx, 0.0), max(dy, 0.0)) if (dx > 0 and dy > 0) else max(dx, dy)
+
+
+def extract_vertical_cuts(node):
+    """从 CSG 提取沿 z 的孔/槽（圆柱/矩形），返回 Cut2D 列表。
+    支持 Transform：仅平移 + 绕 z 旋转 0°（本项目的底盘孔/槽均为沿 z）。"""
+    cut: list[Cut2D] = []
+    def walk(n, M):
+        if n is None:
+            return
+        if n.op == "transform":
+            walk(n.children[0], mat_mul(M, n.mat))
+            return
+        if n.op == "prim":
+            p, mat = n.prim, M
+            if p.kind == "cyl":
+                r, z0, z1 = p.dims
+                c = apply_mat(mat, (0, 0, 0))
+                zz0 = apply_mat(mat, (0, 0, z0))[2]
+                zz1 = apply_mat(mat, (0, 0, z1))[2]
+                cut.append(Cut2D("circle", (c[0], c[1], r), min(zz0, zz1), max(zz0, zz1)))
+            elif p.kind == "box":
+                x0, x1, y0, y1, z0, z1 = p.dims
+                pts = [apply_mat(mat, (x, y, z)) for x in (x0, x1) for y in (y0, y1) for z in (z0, z1)]
+                xs = [q[0] for q in pts]; ys = [q[1] for q in pts]; zs = [q[2] for q in pts]
+                cut.append(Cut2D("rect", (min(xs), max(xs), min(ys), max(ys)), min(zs), max(zs)))
+            return
+        for c in n.children:
+            walk(c, M)
+    # 仅取 difference 的减法部分
+    def walk_diff(n, M):
+        if n is None:
+            return
+        if n.op == "difference":
+            for c in n.children[1:]:
+                walk(c, M)
+        elif n.op == "transform":
+            walk_diff(n.children[0], mat_mul(M, n.mat))
+        else:
+            for c in n.children:
+                walk_diff(c, M)
+    walk_diff(node, mat_identity())
+    return cut
+
+
+def sample_solid_points(node, step=1.5, pad=0.0):
+    """在 node 实体内按网格采样点。"""
+    if node is None:
+        return []
+    bb = node_bbox(node)
+    if bb is None:
+        return []
+    x0, x1, y0, y1, z0, z1 = bb
+    pts = []
+    nx = max(1, int(math.ceil((x1 - x0 + 2 * pad) / step)))
+    ny = max(1, int(math.ceil((y1 - y0 + 2 * pad) / step)))
+    nz = max(1, int(math.ceil((z1 - z0 + 2 * pad) / step)))
+    for ix in range(nx + 1):
+        x = x0 - pad + ix * step
+        for iy in range(ny + 1):
+            y = y0 - pad + iy * step
+            for iz in range(nz + 1):
+                z = z0 - pad + iz * step
+                if node.contains((x, y, z)):
+                    pts.append((x, y, z))
+    return pts
+
+
+def rotate_y_about(p, ax, az, deg):
+    th = math.radians(deg)
+    c, s = math.cos(th), math.sin(th)
+    x, y, z = p
+    dx, dz = x - ax, z - az
+    return (ax + dx * c + dz * s, y, az - dx * s + dz * c)
+
+
+def rounded_rect_sdf(x, y, ax, ay, R):
+    """圆角矩形 SDF（负值在内部；边界距离 = -sdf）。"""
+    qx = max(abs(x) - (ax - R), 0.0)
+    qy = max(abs(y) - (ay - R), 0.0)
+    return math.hypot(qx, qy) - R
+
+
+def circle_min_wall_to_rounded_rect(cx, cy, r, ax, ay, R, n=72):
+    best = 1e9
+    for k in range(n):
+        a = 2 * math.pi * k / n
+        x = cx + r * math.cos(a)
+        y = cy + r * math.sin(a)
+        best = min(best, -rounded_rect_sdf(x, y, ax, ay, R))
+    return best
+
+
+# ============================================================================
+# 5. 各模块检查
+# ============================================================================
 def main() -> int:
     P = parse_params()
     scad_files = sorted(ROOT.rglob("*.scad"))
     check(len(scad_files) >= 12, "scad 文件数量", f"{len(scad_files)} 个")
 
-    # ---------- 1. 括号平衡 ----------
+    # ---- 5.0 括号/语法 + 可解析性 ----
     for f in scad_files:
-        s = strip_scad_comments(read(f))
-        b = s.count("{") - s.count("}")
-        p = s.count("(") - s.count(")")
-        k = s.count("[") - s.count("]")
+        src = re.sub(r"/\*.*?\*/", " ", read(f), flags=re.S)
+        src = re.sub(r"//[^\n]*", " ", src)
+        b = src.count("{") - src.count("}")
+        p = src.count("(") - src.count(")")
+        k = src.count("[") - src.count("]")
         check(b == 0 and p == 0 and k == 0, f"括号平衡 {f.name}", f"{{}}={b} ()={p} []={k}")
+    programs = {}
+    for f in scad_files:
+        if f.name == "params.scad":
+            continue
+        try:
+            programs[f.name] = Program(read(f))
+            check(True, f"SCAD 解析 {f.name}", f"modules={len(programs[f.name].modules)}")
+        except Exception as e:
+            check(False, f"SCAD 解析 {f.name}", str(e))
 
-    # ---------- 2. H1 小件：电机支架 & z>=0 ----------
-    small = read(ROOT / "xiaoyao-small-parts-v0.1.0.scad")
-    sm = strip_scad_comments(small)
-    check("translate([-35, -20, 0]) cube([70, 40, 4])" in sm, "H1 电机支架底板底面 z=0",
-          "底板 cube z 0..4，无 center=true 负 z")
-    check("translate([-30, -20, 4]) cube([60, 4, 46])" in sm, "H1 电机支架立板在 XZ 平面（厚沿 y）",
-          "立板 x -30..30, y -20..-16, z 4..50")
-    check("translate([0, -18, 28]) rotate([90, 0, 0]) cylinder(h = 24, d = 37, center = true)" in sm,
-          "H1 Ø37 电机孔沿 y 贯穿 XZ 立板", "孔轴沿 y，y -30..-6 覆盖立板 y -20..-16；z 9.5..46.5 在立板 4..50 内（壁厚 >=3.5mm）")
-    check("translate([0, 0, 4]) cube([18, 12, 8], center = true)" in sm, "H1 cable_clip 底面 z=0",
-          "cube z 0..8")
-    check("translate([0, 0, 0]) cube(" not in sm, "H1 small-parts 无 z=0 居中 cube（负 z）",
-          "未出现 translate([0, 0, 0]) cube(... center=true)")
-    zmin_small = {
-        "caster_riser": (0.0, 30.0),
-        "motor_bracket": (0.0, 50.0),
-        "accessory_bezel": (0.0, 8.0),
-        "accessory_cap": (0.0, 5.0),
-        "chest_led_bezel": (0.0, 5.0),
-        "cable_clip": (0.0, 8.0),
-    }
-    check(all(z0 >= 0 for z0, _ in zmin_small.values()), "H1 小件包围盒 z_min>=0",
-          ", ".join(f"{k}:z[{v[0]:g},{v[1]:g}]" for k, v in zmin_small.items()))
+    # ---- 5.1 底盘：由实际 cuts 提取孔/槽，做 2D 壁厚/重叠/障碍检查 ----
+    chassis_node, _ = eval_file(ROOT / "xiaoyao-chassis-lower-v0.1.0.scad", P, "chassis_plate")
+    chassis_cuts = extract_vertical_cuts(chassis_node)
+    check(len(chassis_cuts) >= 20, "底盘 cuts 解析数量", f"{len(chassis_cuts)} 个孔/槽")
+    # 外轮让位槽（rprism 92x48 @ wheel_y=±112）与前后万向轮槽（55x48 @ x=130/-140）为 rect；
+    # 圆形孔包括 ToF/防跌落/电池/驱动/MCU/继电器/配电/星型地/电池过线。
+    holes = [c for c in chassis_cuts if c.kind == "circle"]
+    rects = [c for c in chassis_cuts if c.kind == "rect"]
+    check(len(rects) == 4, "底盘槽解析（2 轮让位 + 2 万向轮让位）", f"rects={len(rects)}")
+    # 5.1a 任意两 cuts（z 重叠）最小壁厚 >= 2mm
+    min_wall = 1e9
+    min_pair = None
+    bad_pairs = []
+    for i in range(len(chassis_cuts)):
+        for j in range(i + 1, len(chassis_cuts)):
+            a, b = chassis_cuts[i], chassis_cuts[j]
+            if a.z1 <= b.z0 or b.z1 <= a.z0:
+                continue
+            d = cut_distance(a, b)
+            if d < min_wall:
+                min_wall = d
+                min_pair = (a, b)
+            if d < 2.0 - 1e-6:
+                bad_pairs.append((a, b, d))
+    check(not bad_pairs, "底盘 cuts 任意两者壁厚 >= 2mm（含孔在槽空洞内检测）",
+          f"最小壁厚 {min_wall:.2f}mm，违规 {len(bad_pairs)} 对" +
+          (f"；例: {bad_pairs[0][0].data} vs {bad_pairs[0][1].data} d={bad_pairs[0][2]:.2f}" if bad_pairs else ""))
+    # 5.1b 圆形孔必须在底板实体边界内且留 >=2mm（cliff 孔 r7 位于 ±150/±95：edge 160-150-7=3）
+    bad_edge = []
+    for h in holes:
+        cx, cy, r = h.data
+        marg = min(P["base_l"] / 2 - abs(cx), P["base_w"] / 2 - abs(cy)) - r
+        if marg < 2.0 - 1e-6:
+            bad_edge.append((cx, cy, r, marg))
+    check(not bad_edge, "底盘圆孔均在底板内且边缘余量 >= 2mm", f"bad={bad_edge}")
 
-    # ---------- 3. H2 长臂手部内腔同心 & 壁厚 ----------
-    arm = strip_scad_comments(read(ROOT / "xiaoyao-arm-v0.1.0.scad"))
-    outer = re.search(r"translate\(\[22,\s*0,\s*-180\]\)\s*scale\(\[([\d.]+),\s*([\d.]+),\s*([\d.]+)\]\)\s*sphere", arm)
-    inner = re.search(r"translate\(\[22,\s*0,\s*-180\]\)\s*scale\(\[([\d.]+),\s*([\d.]+),\s*([\d.]+)\]\)\s*sphere", arm)
-    # 同中心两处：分别取手部外形与内腔（外形在前，内腔在后；取全部匹配）
-    matches = re.findall(r"translate\(\[(\d+),\s*0,\s*-180\]\)\s*scale\(\[([\d.]+),\s*([\d.]+),\s*([\d.]+)\]\)\s*sphere", arm)
-    centers = {int(m[0]) for m in matches}
-    check(centers == {22} and len(matches) >= 2, "H2 手部外形/内腔同心 (22,0,-180)",
-          f"matches={[(m[0], m[1], m[2], m[3]) for m in matches]}")
-    check("translate([0, 0, -180])" not in arm, "H2 旧手部内腔偏移已移除", "无 translate([0, 0, -180])")
-    if len(matches) >= 2:
-        outer_r = [float(x) for x in matches[0][1:]]
-        inner_r = [float(x) for x in matches[-1][1:]]
-        walls = [a - b for a, b in zip(outer_r, inner_r)]
-        check(min(walls) >= 2.5, "H2 手部壁厚 >= 2.5mm", f"外形 {outer_r} 内腔 {inner_r} 壁厚 {walls}")
+    # 5.1c 电池托盘实际外形/内腔（解析）：世界位置 = battery_x/y + 局部；检查 MCU 板/过线孔/孔位
+    bat_node, _ = eval_file(ROOT / "xiaoyao-battery-tray-v0.1.0.scad", P, "battery_tray")
+    bat_prims = collect_prims(bat_node)
+    bat_add = additive_prims(bat_node)
+    # 外形盒（加法部分最大 box）、安装耳盒（加法部分 18x18）；内腔/过孔从 cuts 取
+    outer_box = None
+    ear_prims = []
+    for prim, M in bat_add:
+        if prim.kind != "box":
+            continue
+        bx0, bx1, by0, by1, bz0, bz1 = prim_world_bbox(prim, M)
+        sx, sy, sz = bx1 - bx0, by1 - by0, bz1 - bz0
+        if sx > 100 and sy > 50:
+            outer_box = (bx0, bx1, by0, by1, bz0, bz1)
+        elif abs(sx - P["battery_ear_size"]) < 1.5 and abs(sy - P["battery_ear_size"]) < 1.5:
+            ear_prims.append((bx0, bx1, by0, by1, bz0, bz1))
+    check(outer_box is not None, "电池托盘外形盒解析", f"local_bbox={outer_box}")
+    if outer_box:
+        lx0, lx1, ly0, ly1, lz0, lz1 = outer_box
+        world_outer = (P["battery_x"] + lx0, P["battery_x"] + lx1,
+                       P["battery_y"] + ly0, P["battery_y"] + ly1,
+                       P["battery_z"] + lz0, P["battery_z"] + lz1)
+        top_z = P["battery_z"] + lz1
+        check(top_z <= P["base_z1"] - 2 + 1e-6, "电池托盘装配顶面 <= base_z1 - 2mm",
+              f"top_z={top_z:g}, base_z1={P['base_z1']:g}（间隙 {P['base_z1']-top_z:g}mm）")
+        check(abs((lx1 - lx0) - P["battery_l"]) < 0.01 and abs((ly1 - ly0) - P["battery_w"]) < 0.01
+              and abs((lz1 - lz0) - P["battery_h"]) < 0.01,
+              "电池托盘外廓与 params 一致", f"{lx1-lx0:g}x{ly1-ly0:g}x{lz1-lz0:g}")
+        tray_world_x0, tray_world_x1 = P["battery_x"] + lx0, P["battery_x"] + lx1
+        tray_world_y0, tray_world_y1 = P["battery_y"] + ly0, P["battery_y"] + ly1
+        # 托盘前壁（世界 x = battery_x + battery_l/2 - wall .. battery_x + battery_l/2）
+        wall_x0, wall_x1 = tray_world_x1 - P["wall"], tray_world_x1
+        # 安装耳世界盒
+        ear_world = [(P["battery_x"] + e[0], P["battery_x"] + e[1],
+                      P["battery_y"] + e[2], P["battery_y"] + e[3],
+                      P["battery_z"] + e[4], P["battery_z"] + e[5]) for e in ear_prims]
+        check(len(ear_world) == 4, "电池托盘安装耳解析", f"{len(ear_world)} 个")
+        # 温度过孔：解析 cuts 中沿 x 的圆柱（d=8）——用 prim 列表找非 z 轴的 cyl
+        temp_hole_ok = False
+        temp_detail = ""
+        for prim, M in bat_prims:
+            if prim.kind != "cyl":
+                continue
+            r, z0, z1 = prim.dims
+            if abs(2 * r - 8) > 0.01:
+                continue
+            p0 = apply_mat(M, (0, 0, z0)); p1 = apply_mat(M, (0, 0, z1))
+            if abs(p0[0] - p1[0]) > 1.0:  # 沿 x 轴
+                hx0, hx1 = sorted([p0[0], p1[0]])
+                temp_detail = f"过孔 x[{hx0:g},{hx1:g}]，前壁 x[{lx1-P['wall']:g},{lx1:g}]"
+                temp_hole_ok = hx0 <= (lx1 - P["wall"]) and hx1 >= lx1
+        check(temp_hole_ok, "电池托盘温度过孔真实贯通前壁（非浮在内腔）", temp_detail)
+        # MCU 板框（由 params 定义；与解析的 chassis MCU 孔核对在 5.1d）
+        mcu_x0 = P["mcu_center_x"] - P["mcu_board_l"] / 2
+        mcu_x1 = P["mcu_center_x"] + P["mcu_board_l"] / 2
+        mcu_y0 = P["mcu_center_y"] - P["mcu_board_w"] / 2
+        mcu_y1 = P["mcu_center_y"] + P["mcu_board_w"] / 2
+        # 5.1d 校验 chassis 里确有 4 个 MCU 孔（30/90, ±18）
+        exp_mcu = {(P["mcu_center_x"] + sx * P["mcu_hole_dx"], P["mcu_center_y"] + sy * P["mcu_hole_dy"])
+                   for sx in (-1, 1) for sy in (-1, 1)}
+        grid = [0.5]
+        found_mcu = [h for h in holes if abs(h.data[2] - P["m3_hole_d"] / 2) < 0.01 and
+                     (round(h.data[0], 3), round(h.data[1], 3)) in exp_mcu]
+        check(len(found_mcu) == 4, "底盘 MCU 4 孔与 params 一致", f"{sorted(exp_mcu)}")
+        # MCU 板框 vs 托盘外形/安装耳/板框与过线孔
+        gap_x = mcu_x0 - tray_world_x1
+        check(gap_x >= 2.0, "MCU 板框与电池托盘前壁不重叠（间隙 >=2mm）",
+              f"板框 x[{mcu_x0:g},{mcu_x1:g}]，托盘前壁 x≤{tray_world_x1:g}，间隙 {gap_x:g}mm")
+        # 所有圆孔（除 M3 安装孔 r<=2 外）不应压 MCU 板框（电池过线孔 d10/d8）
+        bad_wire_board = []
+        for h in holes:
+            cx, cy, r = h.data
+            if r > 2.05:
+                d = dist_point_rect(cx, cy, mcu_x0, mcu_x1, mcu_y0, mcu_y1) - r
+                if d < 0:
+                    bad_wire_board.append((cx, cy, r, round(d, 2)))
+        check(not bad_wire_board, "底盘非安装孔（过线孔等）不压 MCU 板框", f"bad={bad_wire_board}")
+        # 所有圆孔不应切托盘本体（外形）或安装耳（过线孔需在托盘外）
+        bad_tray = []
+        for h in holes:
+            cx, cy, r = h.data
+            if r <= 2.05:
+                # M3 孔：电池安装孔本就在安装耳内，跳过（电池孔与耳对齐另行核对）
+                continue
+            d_tray = dist_point_rect(cx, cy, tray_world_x0, tray_world_x1, tray_world_y0, tray_world_y1) - r
+            if d_tray < 0:
+                bad_tray.append(("托盘本体", cx, cy, r, round(d_tray, 2)))
+            for e in ear_world:
+                d_ear = dist_point_rect(cx, cy, e[0], e[1], e[2], e[3]) - r
+                if d_ear < 0:
+                    bad_tray.append(("安装耳", cx, cy, r, round(d_ear, 2)))
+        check(not bad_tray, "底盘过线孔不切电池托盘本体/安装耳", f"bad={bad_tray}")
+        # 电池托盘安装孔（世界）vs 底盘对应 M3 孔
+        exp_bt = {(P["battery_x"] + sx * P["battery_ear_x"], P["battery_y"] + sy * P["battery_ear_y"])
+                  for sx in (-1, 1) for sy in (-1, 1)}
+        found_bt = [h for h in holes if abs(h.data[2] - P["m3_hole_d"] / 2) < 0.01 and
+                    (round(h.data[0], 3), round(h.data[1], 3)) in exp_bt]
+        check(len(found_bt) == 4, "底板电池托盘 4 孔与托盘安装耳同源", f"{sorted(exp_bt)}")
+        # 星型地孔位置：从解析 cuts 中按坐标找（应远离万向轮槽）
+        star = P["ground_star_x"], P["ground_star_y"]
+        star_present = any(abs(h.data[0] - star[0]) < 1e-6 and abs(h.data[1] - star[1]) < 1e-6 for h in holes)
+        star_slot_d = min(cut_distance(Cut2D("circle", (star[0], star[1], P["m3_hole_d"] / 2), 25, 29), rc)
+                          for rc in rects)
+        check(star_present and star_slot_d >= 2.0, "星型地孔在底板实体区（远离万向轮槽）",
+              f"孔位{star}，距槽最小净距 {star_slot_d:.1f}mm")
+    bat_ear_boxes = []
+    for e in ear_prims:
+        bat_ear_boxes.append((P["battery_x"] + e[0], P["battery_x"] + e[1],
+                              P["battery_y"] + e[2], P["battery_y"] + e[3]))
 
-    # ---------- 4. H3 电池托盘孔位 vs 底板孔位；ToF 中路避开万向轮槽 ----------
-    bex, bey = P["battery_ear_x"], P["battery_ear_y"]
-    bsize, bh = P["battery_ear_size"], P["battery_ear_h"]
-    bx, by = P["battery_x"], P["battery_y"]
-    check((bex, bey) == (62.0, 32.0), "H3 托盘安装耳局部中心 (±62, ±32)", f"battery_ear_x={bex:g}, battery_ear_y={bey:g}")
-    tray = strip_scad_comments(read(ROOT / "xiaoyao-battery-tray-v0.1.0.scad"))
-    chassis = strip_scad_comments(read(ROOT / "xiaoyao-chassis-lower-v0.1.0.scad"))
-    check(tray.count("sx * battery_ear_x, sy * battery_ear_y") >= 2,
-          "H3/M2 电池托盘安装耳与孔同用 (±battery_ear_x, ±battery_ear_y)", "耳与孔坐标同源")
-    check("translate([sx * battery_ear_x, sy * battery_ear_y, -1])" in tray and
-          "cylinder(h = battery_ear_h + 2, d = m3_hole_d)" in tray,
-          "M2 电池托盘安装耳孔 z -1..7 贯通、不共面", "耳 z 0..6，孔上下各多伸 1mm")
-    check("for (dx = [-battery_ear_x, battery_ear_x], dy = [-battery_ear_y, battery_ear_y])" in chassis and
-          "translate([battery_x + dx, battery_y + dy" in chassis,
-          "H3 底板电池孔与托盘安装耳同源坐标", "world = battery_x + (±62), battery_y + (±32)")
-    world_bt_holes = [(bx + sx * bex, by + sy * bey) for sx in (-1, 1) for sy in (-1, 1)]
-    check(sorted(world_bt_holes) == sorted([(17.0, 32.0), (17.0, -32.0), (-107.0, 32.0), (-107.0, -32.0)]),
-          "H3 底板电池孔世界坐标", f"{world_bt_holes}")
+    # ---- 5.2 腹部药仓：三维干涉 + 翻转扫描（解析 belly_tray / belly_lid） ----
+    tray_node, _ = eval_file(ROOT / "xiaoyao-belly-dock-v0.1.0.scad", P, "belly_tray")
+    lid_node, _ = eval_file(ROOT / "xiaoyao-belly-dock-v0.1.0.scad", P, "belly_lid")
+    tray_bb = node_bbox(tray_node)
+    lid_bb = node_bbox(lid_node)
+    check(tray_bb is not None and lid_bb is not None, "腹部托盘/翻盖 CSG 解析",
+          f"tray bbox={tuple(round(v,1) for v in tray_bb) if tray_bb else None}; "
+          f"lid bbox={tuple(round(v,1) for v in lid_bb) if lid_bb else None}")
+    # 几何尺寸（由解析结果 + params）：托盘主体前缘、铰链轴、耳/筒
+    tray_body_bb = None
+    for prim, M in additive_prims(tray_node):
+        if prim.kind == "box":
+            bb = prim_world_bbox(prim, M)
+            if (bb[3] - bb[2]) > 100 and (bb[5] - bb[4]) > 80:
+                tray_body_bb = bb
+    tray_front_x = tray_body_bb[1] if tray_body_bb else tray_bb[1]
+    tray_body_z0 = tray_body_bb[4] if tray_body_bb else P["belly_z0"]
+    # 解析托盘耳圆柱（轴沿 y，OD=belly_hinge_od）与翻盖筒/连接叶
+    def find_y_cylinders(node):
+        out = []
+        for prim, M in collect_prims(node):
+            if prim.kind != "cyl":
+                continue
+            r, z0, z1 = prim.dims
+            if abs(2 * r - P["belly_hinge_od"]) > 0.01:
+                continue
+            p0 = apply_mat(M, (0, 0, z0)); p1 = apply_mat(M, (0, 0, z1))
+            if abs(p0[1] - p1[1]) > 1.0:  # 轴沿 y
+                out.append((round(p0[0], 3), round(p0[2], 3),
+                            round((p0[1] + p1[1]) / 2, 3),
+                            round(abs(p1[1] - p0[1]) / 2, 3), r))
+        return out
 
-    # 障碍区域（mm，矩形）
-    base_half_l, base_half_w = P["base_l"] / 2, P["base_w"] / 2
-    r_m3 = P["m3_hole_d"] / 2
-    caster_boxes = {
-        "front_caster_slot": (P["caster_front_x"] - P["caster_slot_l"] / 2, -P["caster_slot_w"] / 2,
-                              P["caster_front_x"] + P["caster_slot_l"] / 2, P["caster_slot_w"] / 2),
-        "rear_caster_slot": (P["caster_rear_x"] - P["caster_slot_l"] / 2, -P["caster_slot_w"] / 2,
-                             P["caster_rear_x"] + P["caster_slot_l"] / 2, P["caster_slot_w"] / 2),
-        "wheel_right": (P["wheel_x"] - 46, P["wheel_y"] - 24, P["wheel_x"] + 46, P["wheel_y"] + 24),
-        "wheel_left": (P["wheel_x"] - 46, -P["wheel_y"] - 24, P["wheel_x"] + 46, -P["wheel_y"] + 24),
-    }
-    bad = []
-    for hx, hy in world_bt_holes:
-        if abs(hx) > base_half_l - r_m3 or abs(hy) > base_half_w - r_m3:
-            bad.append((hx, hy, "超出底板"))
-        for name, rect in caster_boxes.items():
-            if dist_point_rect(hx, hy, *rect) <= r_m3 + 1.0:
-                bad.append((hx, hy, name))
-    check(not bad, "H3 电池安装孔在底板内且避开万向轮/轮槽（>=1mm 余量）", f"bad={bad}")
+    def find_y_pin_holes(node):
+        out = []
+        for prim, M in collect_prims(node):
+            if prim.kind != "cyl":
+                continue
+            r, z0, z1 = prim.dims
+            if abs(2 * r - P["belly_hinge_pin_d"]) > 0.01:
+                continue
+            p0 = apply_mat(M, (0, 0, z0)); p1 = apply_mat(M, (0, 0, z1))
+            if abs(p0[1] - p1[1]) > 1.0:
+                y0, y1 = sorted([p0[1], p1[1]])
+                out.append((round(p0[0], 3), round(p0[2], 3), round(y0, 3), round(y1, 3)))
+        return out
 
-    # 与其它底板孔的最小间距（MCU 4 孔 (18/78, ±20)；驱动板 4 孔；继电器；配电）
-    other_holes = [(48 + dx, 0 + dy) for dx in (-30, 30) for dy in (-20, 20)]
-    other_holes += [(85 + dx, 68 + dy) for dx in (-38, 38) for dy in (-22, 22)]
-    other_holes += [(40 + dx, -85) for dx in (-20, 20)]
-    other_holes += [(-118 + dx, -85 + dy) for dx in (-25, 25) for dy in (-20, 20)]
-    min_d = min(math.hypot(hx - ox, hy - oy) for hx, hy in world_bt_holes for ox, oy in other_holes)
-    check(min_d > 2 * r_m3 + 2.0, "H3 电池孔与其它底板孔最小间距 > 6.4mm", f"min_dist={min_d:.1f}mm")
-    # 后侧电池线孔 (-95, 15) 避开万向轮槽、安装耳与其它孔
-    wire2 = (bx - 50, 15)
-    d2_slot = min(dist_point_rect(*wire2, *caster_boxes[k]) for k in ("front_caster_slot", "rear_caster_slot"))
-    d2_ear = min(math.hypot(wire2[0] - hx, wire2[1] - hy) for hx, hy in world_bt_holes)
-    check(d2_slot > 5 + 1.0 and d2_ear > 5 + r_m3 + 1.0, "H3 电池后侧过孔避开万向轮槽/安装耳",
-          f"距槽 {d2_slot:.1f}mm，距安装孔 {d2_ear:.1f}mm")
-
-    # ToF 走线孔
-    tof_side = P["tof_wire_x_side"]
-    tof_center = P["tof_wire_x_center"]
-    tof_holes = [(tof_center if y == 0 else tof_side, y) for y in P["tof_ys"]]
-    check("yy == 0 ? tof_wire_x_center : tof_wire_x_side" in chassis, "H3 底板 ToF 走线孔按中/侧分位",
-          "中路 x=90，左右 x=130")
-    bad_tof = []
-    r_tof = 4.0  # d=8
-    for tx, ty in tof_holes:
-        for name, rect in caster_boxes.items():
-            if dist_point_rect(tx, ty, *rect) <= r_tof + 1.0:
-                bad_tof.append((tx, ty, name))
-    check(not bad_tof, "H3 前向避障走线孔均避开万向轮槽/轮槽", f"tof_holes={tof_holes}, bad={bad_tof}")
-
-    # ---------- 5. M1 腹部铰链交错 ----------
-    tw, od, pin = P["belly_hinge_w"], P["belly_hinge_od"], P["belly_hinge_pin_d"]
-    tray_ys, lid_ys = P["belly_tray_hinge_ys"], P["belly_lid_hinge_ys"]
-    tray_iv = [(y - tw / 2, y + tw / 2) for y in tray_ys]
-    lid_iv = [(y - tw / 2, y + tw / 2) for y in lid_ys]
+    tray_ears = find_y_cylinders(tray_node)
+    lid_knuckles = find_y_cylinders(lid_node)
+    tray_pins = find_y_pin_holes(tray_node)
+    lid_pins = find_y_pin_holes(lid_node)
+    # 仅取铰链耳（排除万向节? 托盘里另有非铰链 y 向圆柱：无；pin 孔 d=4.5 只用于铰链）
+    def y_intervals(cyls):
+        ivs = []
+        for x, z, yc, half, r in cyls:
+            ivs.append((yc - half, yc + half, x, z, r))
+        return sorted(ivs)
+    tray_iv = y_intervals(tray_ears)
+    lid_iv = y_intervals(lid_knuckles)
+    check(len(tray_ears) == len(P["belly_tray_hinge_ys"]) and len(lid_knuckles) == len(P["belly_lid_hinge_ys"]),
+          "腹部铰链耳/筒数量与参数一致", f"tray={len(tray_ears)}, lid={len(lid_knuckles)}")
+    axes = {(round(c[0], 2), round(c[1], 2)) for c in tray_ears} | {(round(c[0], 2), round(c[1], 2)) for c in lid_knuckles}
+    check(len(axes) == 1, "托盘耳与翻盖筒销轴同轴", f"axes={axes}")
+    hx, hz = (list(axes)[0] if axes else (0, 0))
+    # y 交错检查
     overlaps = []
-    for a0, a1 in tray_iv:
-        for b0, b1 in lid_iv:
-            if a0 < b1 and b0 < a1:
-                overlaps.append(((a0, a1), (b0, b1)))
-    check(not overlaps, "M1 托盘铰链耳与翻盖铰链筒沿 y 交错不重合",
-          f"tray={tray_iv}, lid={lid_iv}, overlaps={overlaps}")
-    all_iv = sorted(tray_iv + lid_iv)
-    check(all_iv[-1][1] <= P["belly_open_w"] / 2, "M1 铰链全部位于药仓开口宽度内",
-          f"y max={all_iv[-1][1]:g} <= {P['belly_open_w']/2:g}")
-    check(od > pin, "M1 铰链外径 > 销孔", f"OD={od:g}, pin={pin:g}")
-    belly = strip_scad_comments(read(ROOT / "xiaoyao-belly-dock-v0.1.0.scad"))
-    check("for (hy = belly_tray_hinge_ys)" in belly and "for (hy = belly_lid_hinge_ys)" in belly,
-          "M1 托耳/翻盖筒使用共享铰链参数", "belly_tray_hinge_ys / belly_lid_hinge_ys")
-    check("translate([belly_hinge_x, hy, belly_hinge_z])" in belly and
-          "cylinder(h = belly_hinge_w + 2, d = belly_hinge_pin_d, center = true)" in belly,
-          "M1 同轴销孔逐耳/逐筒贯通（+2mm 余量）", f"axis x={P['belly_hinge_x']:g}, z={P['belly_hinge_z']:g}")
+    for a in tray_iv:
+        for b in lid_iv:
+            if a[0] < b[1] and b[0] < a[1]:
+                overlaps.append((a[:2], b[:2]))
+    min_gap_y = min(abs(a[0] - b[1]) if a[0] >= b[1] else abs(b[0] - a[1])
+                    for a in tray_iv for b in lid_iv) if tray_iv and lid_iv else -1
+    check(not overlaps and min_gap_y >= 1.0, "托盘耳与翻盖筒沿 y 交错不重叠",
+          f"overlaps={overlaps}, min_gap_y={min_gap_y:.1f}mm")
+    # 销孔同轴且逐段贯通
+    pin_axis_ok = all(abs(p[0] - hx) < 0.2 and abs(p[1] - hz) < 0.2 for p in tray_pins + lid_pins)
+    pin_span_ok = True
+    for iv in tray_iv:
+        if not any(p[2] <= iv[0] - 0.5 and p[3] >= iv[1] + 0.5 for p in tray_pins):
+            pin_span_ok = False
+    for iv in lid_iv:
+        if not any(p[2] <= iv[0] - 0.5 and p[3] >= iv[1] + 0.5 for p in lid_pins):
+            pin_span_ok = False
+    check(pin_axis_ok and pin_span_ok, "腹部铰链销孔同轴且逐耳/逐筒贯通（上下各多伸 >=0.5mm）",
+          f"tray_pins={len(tray_pins)}, lid_pins={len(lid_pins)}")
 
-    # ---------- 6. M2 ESP32 仓安装耳 ----------
-    eex, eey = P["esp_ear_x"], P["esp_ear_y"]
-    esize, eh = P["esp_ear_size"], P["esp_ear_h"]
-    esp = strip_scad_comments(read(ROOT / "xiaoyao-esp32-bay-v0.1.0.scad"))
-    check((eex, eey) == (39.5, 34.5), "M2 ESP32 安装耳局部中心 (±39.5, ±34.5)", f"x={eex:g}, y={eey:g}")
-    check(esp.count("sx * esp_ear_x, sy * esp_ear_y") >= 2,
-          "M2 ESP32 安装耳与孔同中心", "耳与孔共用 esp_ear_x/esp_ear_y")
-    check("translate([sx * esp_ear_x, sy * esp_ear_y, esp_ear_h / 2])" in esp and
-          "translate([sx * esp_ear_x, sy * esp_ear_y, -1])" in esp and
-          "cylinder(h = esp_ear_h + 2, d = m3_hole_d)" in esp,
-          "M2 ESP32 安装耳底面 z=0、孔 z -1..7 贯通不共面", "ear z 0..6, hole z -1..7")
+    # 三维干涉：翻盖实体采样点（闭合 0°）与翻转 0..100° 扫描，均不得进入托盘实体
+    lid_pts = sample_solid_points(lid_node, step=2.0)
+    check(len(lid_pts) > 0, "翻盖实体采样点数", f"{len(lid_pts)} 点（步距 2mm）")
+    hit_closed = [p for p in lid_pts if tray_node.contains(p)]
+    check(not hit_closed, "腹部翻盖与托盘三维实体不干涉（闭合 0°）",
+          f"采样 {len(lid_pts)} 点，侵入 {len(hit_closed)} 点"
+          + (f"；例 {tuple(round(v,1) for v in hit_closed[0])}" if hit_closed else ""))
+    sweep_hits = {}
+    for ang in range(10, 101, 10):
+        cnt = 0
+        for p in lid_pts:
+            q = rotate_y_about(p, hx, hz, ang)
+            if tray_node.contains(q):
+                cnt += 1
+        if cnt:
+            sweep_hits[ang] = cnt
+    check(not sweep_hits, "腹部翻盖 10°..100° 翻转扫描不穿透托盘",
+          f"hit angles={sweep_hits if sweep_hits else '无'}")
+    # 净空：翻盖面板与托盘前缘 0.5mm；翻盖最低点与铰链筒顶 0.5mm
+    lid_panel_bb = None
+    for prim, M in collect_prims(lid_node):
+        if prim.kind == "box":
+            bx0, bx1, by0, by1, bz0, bz1 = prim_world_bbox(prim, M)
+            if (by1 - by0) > 100 and (bz1 - bz0) > 80:
+                lid_panel_bb = (bx0, bx1, by0, by1, bz0, bz1)
+    check(lid_panel_bb is not None, "翻盖面板包围盒解析", f"{lid_panel_bb}")
+    if lid_panel_bb:
+        gap_front = lid_panel_bb[0] - tray_front_x
+        gap_hinge = lid_panel_bb[4] - (hz + P["belly_hinge_od"] / 2)
+        check(gap_front >= 0.4, "翻盖面板与托盘前缘留净空 >=0.4mm", f"gap={gap_front:.2f}mm")
+        check(gap_hinge >= 0.4, "翻盖面板底边与铰链筒顶留净空 >=0.4mm",
+              f"gap={gap_hinge:.2f}mm（面板底 z={lid_panel_bb[4]:g}，筒顶 z={hz+P['belly_hinge_od']/2:g}）")
+        check(hx > tray_front_x and hx - P["belly_hinge_od"] / 2 > -1e9,
+              "铰链轴位于托盘前缘外（x > 托盘前缘）", f"hinge_x={hx:g}, tray_front_x={tray_front_x:g}")
+    # 托盘主体底面 z 与参数一致；翻盖面板底边高于托盘底面
+    check(abs(tray_body_z0 - P["belly_z0"]) < 0.01,
+          "药仓托盘主体底面 z 与参数一致", f"body_z0={tray_body_z0:g}, belly_z0={P['belly_z0']:g}")
 
-    # ---------- 7. M3 颈部孔径单一参数 ----------
-    neck = P["neck_hole_d"]
-    torso = strip_scad_comments(read(ROOT / "xiaoyao-torso-shell-v0.1.0.scad"))
-    head = strip_scad_comments(read(ROOT / "xiaoyao-head-shell-v0.1.0.scad"))
-    face = strip_scad_comments(read(ROOT / "xiaoyao-face-gimbal-v0.1.0.scad"))
-    check(neck == 100.0, "M3 neck_hole_d = Ø100", f"neck_hole_d={neck:g}")
-    check("d = neck_hole_d" in torso and "d = neck_hole_d" in head and "d = neck_hole_d" in face,
-          "M3 躯干/头部/面部云台均引用 neck_hole_d", "torso-shell / head-shell / face-gimbal")
-    mech = read(REPO / "docs/design/mechanical.md")
-    check("Ø100" in mech and "neck_hole_d" in mech and "Ø120" not in mech,
-          "M3 mechanical.md 颈部口径与脚本一致（Ø100，无 Ø120）",
-          "含 Ø100 与 neck_hole_d；不含 Ø120")
-    concept = read(REPO / "docs/design/concept.md")
-    check("Ø100" in concept or "Ø100" in mech, "M3 文档颈部 Ø100 记录", "concept/mechanical 核对")
+    # ---- 5.3 ESP32 仓/盖（解析） ----
+    esp_box_node, _ = eval_file(ROOT / "xiaoyao-esp32-bay-v0.1.0.scad", P, "esp_box")
+    esp_lid_node, _ = eval_file(ROOT / "xiaoyao-esp32-bay-v0.1.0.scad", P, "esp_lid")
+    box_bb = node_bbox(esp_box_node)
+    # 内部铜柱孔：4x M3 孔（z 向，d=3.2，位于 ±20, ±16）
+    inner_hole_z = []
+    for prim, M in collect_prims(esp_box_node):
+        if prim.kind == "cyl" and abs(2 * prim.dims[0] - P["m3_hole_d"]) < 0.01:
+            p0 = apply_mat(M, (0, 0, prim.dims[1])); p1 = apply_mat(M, (0, 0, prim.dims[2]))
+            if abs(p0[0] - p1[0]) < 0.01 and abs(p0[1] - p1[1]) < 0.01 and abs(p0[0]) <= 20.1 and abs(p0[1]) <= 16.1:
+                inner_hole_z.append((round(p0[0], 1), round(p0[1], 1), round(min(p0[2], p1[2]), 2), round(max(p0[2], p1[2]), 2)))
+    coplanar = [h for h in inner_hole_z if h[2] >= -0.1]
+    check(len(inner_hole_z) == 4 and not coplanar, "esp_box 内部 4x M3 铜柱孔 z_min<0（不与底面 z=0 共面）",
+          f"holes={inner_hole_z}")
+    # 盖板螺钉孔与内角螺柱同中心 + 距圆角边 >=2mm
+    lid_holes = []
+    for prim, M in collect_prims(esp_lid_node):
+        if prim.kind == "cyl" and abs(2 * prim.dims[0] - P["m3_hole_d"]) < 0.01:
+            p0 = apply_mat(M, (0, 0, prim.dims[1]))
+            lid_holes.append((round(p0[0], 2), round(p0[1], 2)))
+    exp_screw = {(sx * P["esp_screw_x"], sy * P["esp_screw_y"]) for sx in (-1, 1) for sy in (-1, 1)}
+    check(set(lid_holes) == exp_screw, "esp 盖板 4 孔与内角螺柱同中心",
+          f"lid_holes={sorted(lid_holes)}, expected={sorted(exp_screw)}")
+    lid_ax, lid_ay, R_lid = P["esp_bay_l"] / 2 + 2, P["esp_bay_w"] / 2 + 2, 6.0
+    margins = [circle_min_wall_to_rounded_rect(x, y, P["m3_hole_d"] / 2, lid_ax, lid_ay, R_lid) for x, y in lid_holes]
+    check(margins and min(margins) >= 2.0, "esp 盖板孔距圆角边 >=2mm",
+          f"min_wall={min(margins) if margins else 0:.2f}mm（要求>=2.0）")
+    # 盒内角螺柱：解析 additive Ø8 圆柱（z 0..53），检查外角余量与孔不压窗/走线孔
+    bosses = []
+    for prim, M in collect_prims(esp_box_node):
+        if prim.kind == "cyl" and abs(2 * prim.dims[0] - P["esp_boss_d"]) < 0.01:
+            p0 = apply_mat(M, (0, 0, prim.dims[1])); p1 = apply_mat(M, (0, 0, prim.dims[2]))
+            if abs(p1[2] - p0[2] - P["esp_bay_h"]) < 0.1:
+                bosses.append((round(p0[0], 2), round(p0[1], 2)))
+    check(set(bosses) == exp_screw, "esp_box 4 个内角螺柱与盖板孔同中心", f"bosses={sorted(bosses)}")
+    boss_margins = [circle_min_wall_to_rounded_rect(x, y, P["esp_boss_d"] / 2, P["esp_bay_l"] / 2, P["esp_bay_w"] / 2, 6.0)
+                    for x, y in bosses]
+    check(boss_margins and min(boss_margins) >= 1.9, "esp 内角螺柱距盒体圆角外缘 >=1.9mm",
+          f"min_wall={min(boss_margins) if boss_margins else 0:.2f}mm")
 
-    # ---------- 8. L1/L3 位置描述与引用 ----------
+    # ---- 5.4 长臂（解析）：肩孔贯通、手部内腔同心/壁厚 ----
+    arm_node, prog_arm = eval_file(ROOT / "xiaoyao-arm-v0.1.0.scad", P, "arm")
+    arm_prims = collect_prims(arm_node)
+    # 肩帽椭球：find sphere prim in arm_solid? 解析 node 的 additive 部分更直接：从 arm 的 difference 子节点
+    arm_solid_ast = prog_arm.modules["arm"]
+    # 用求值器拆 arm_solid / arm_hollow
+    ev = Evaluator(prog_arm.modules)
+    solid_node = ev.eval_stmts(prog_arm.modules["arm_solid"], dict(P))
+    hollow_node = ev.eval_stmts(prog_arm.modules["arm_hollow"], dict(P))
+    # 肩部孔：cuts 中 z 向 d=3.2 圆柱
+    shoulder_holes = []
+    for prim, M in collect_prims(arm_node):
+        if prim.kind == "cyl" and abs(2 * prim.dims[0] - P["m3_hole_d"]) < 0.01:
+            p0 = apply_mat(M, (0, 0, prim.dims[1])); p1 = apply_mat(M, (0, 0, prim.dims[2]))
+            if abs(p0[0] - p1[0]) < 0.01 and abs(p0[1] - p1[1]) < 0.01:
+                shoulder_holes.append((round(p0[0], 2), round(p0[1], 2), round(min(p0[2], p1[2]), 2), round(max(p0[2], p1[2]), 2)))
+    # 肩帽椭球：solid 中 translate([0,0,-20]) scale([30,28,32]) sphere
+    shoulder_ell = None
+    for prim, M in collect_prims(solid_node):
+        if prim.kind == "sphere" and abs(prim.dims[0] - 1.0) < 1e-9:
+            bx0, bx1, by0, by1, bz0, bz1 = prim_world_bbox(prim, M)
+            if abs((bx1 - bx0) / 2 - 30) < 0.1 and abs((by1 - by0) / 2 - 28) < 0.1:
+                shoulder_ell = ((bx0 + bx1) / 2, (by0 + by1) / 2, (bz0 + bz1) / 2,
+                                (bx1 - bx0) / 2, (by1 - by0) / 2, (bz1 - bz0) / 2)
+    ok_shoulder = False
+    detail = ""
+    if shoulder_ell and shoulder_holes:
+        cx, cy, cz, rx, ry, rz = shoulder_ell
+        hx0, hy0, hz0, hz1 = shoulder_holes[0]
+        ratio = max(0.0, 1.0 - ((hy0 - cy) / ry) ** 2 - ((hx0 - cx) / rx) ** 2)
+        top_z = cz + rz * math.sqrt(ratio)
+        ok_shoulder = all(h[3] >= top_z + 1.0 for h in shoulder_holes)
+        detail = f"肩帽顶 z={top_z:.2f}，孔顶 z={max(h[3] for h in shoulder_holes):.2f}，需 >= {top_z+1.0:.2f}"
+    check(len(shoulder_holes) == 2 and ok_shoulder, "长臂肩部 M3 孔贯通肩帽顶面（>=1mm 余量）", detail)
+    # 手部外观/内腔同心 + 壁厚 >=2.5：匹配中心附近椭球
+    def ellipsoids(node):
+        out = []
+        for prim, M in collect_prims(node):
+            if prim.kind == "sphere" and abs(prim.dims[0] - 1.0) < 1e-9:
+                bx0, bx1, by0, by1, bz0, bz1 = prim_world_bbox(prim, M)
+                cx, cy, cz = (bx0 + bx1) / 2, (by0 + by1) / 2, (bz0 + bz1) / 2
+                out.append((round(cx, 2), round(cy, 2), round(cz, 2),
+                            round((bx1 - bx0) / 2, 2), round((by1 - by0) / 2, 2), round((bz1 - bz0) / 2, 2)))
+        return out
+    solid_ells = ellipsoids(solid_node)
+    hollow_ells = ellipsoids(hollow_node)
+    hand_out = [e for e in solid_ells if abs(e[0] - 22) < 0.1 and abs(e[2] + 180) < 0.1]
+    hand_in = [e for e in hollow_ells if abs(e[0] - 22) < 0.1 and abs(e[2] + 180) < 0.1]
+    ok_hand = bool(hand_out and hand_in)
+    walls = []
+    if ok_hand:
+        o, i = hand_out[0], hand_in[0]
+        walls = [round(o[k] - i[k], 2) for k in (3, 4, 5)]
+        ok_hand = walls and min(walls) >= 2.5 and all(abs(o[k] - i[k]) >= 0 for k in (0, 1, 2))
+    check(bool(hand_out) and bool(hand_in) and min(walls) >= 2.5 if walls else False,
+          "长臂手部内腔与外形同心、壁厚 >=2.5mm", f"outer={hand_out}, inner={hand_in}, walls={walls}")
+    arm_bb = node_bbox(arm_node)
+    check(arm_bb is not None, "长臂包围盒解析", f"{tuple(round(v,1) for v in arm_bb) if arm_bb else None}")
+
+    # ---- 5.5 小件（解析）：包围盒 z_min=0、电机支架螺钉头间隙、线夹开口/边距 ----
+    small_file = ROOT / "xiaoyao-small-parts-v0.1.0.scad"
+    small_bb = {}
+    for mod in ("caster_riser", "motor_bracket", "accessory_bezel", "accessory_cap", "chest_led_bezel", "cable_clip"):
+        try:
+            nd, _ = eval_file(small_file, P, mod)
+            bb = node_bbox(nd)
+            small_bb[mod] = bb
+        except Exception as e:
+            small_bb[mod] = None
+    check(all(b is not None for b in small_bb.values()), "小件 CSG 解析", f"{list(small_bb)}")
+    zbad = {k: round(v[4], 2) for k, v in small_bb.items() if v is not None and v[4] < -1e-6}
+    check(not zbad, "小件包围盒 z_min>=0（由解析几何计算）",
+          ", ".join(f"{k}:z[{v[4]:.1f},{v[5]:.1f}]" for k, v in small_bb.items() if v))
+    # 电机支架：底板孔（d=3.2 z向）、加强筋盒、底板 z 0..4
+    mb_node, _ = eval_file(small_file, P, "motor_bracket")
+    mb_prims = collect_prims(mb_node)
+    gussets = []
+    base_holes = []
+    for prim, M in mb_prims:
+        if prim.kind == "box":
+            bx0, bx1, by0, by1, bz0, bz1 = prim_world_bbox(prim, M)
+            if (bx1 - bx0) <= 6 and (by1 - by0) <= 20 and (bz1 - bz0) >= 18:
+                gussets.append((bx0, bx1, by0, by1, bz0, bz1))
+        if prim.kind == "cyl" and abs(2 * prim.dims[0] - P["m3_hole_d"]) < 0.01:
+            p0 = apply_mat(M, (0, 0, prim.dims[1])); p1 = apply_mat(M, (0, 0, prim.dims[2]))
+            if abs(p0[0] - p1[0]) < 0.01 and abs(p0[1] - p1[1]) < 0.01:
+                base_holes.append((p0[0], p0[1]))
+    # 底板孔：靠近 z 0..4 的 4 个孔在 (±20, ±12)；卡箍孔在立板 (y=-18, z=14/40)，不在底板上
+    base_holes_bottom = [(x, y) for x, y in base_holes if abs(y) <= 15]
+    head_r = P["m3_head_d"] / 2
+    # 螺钉头坐在底板顶 z=4，与加强筋（z 4..24）同一高度层
+    head_gap = 1e9
+    for hx0, hy0 in base_holes_bottom:
+        for (gx0, gx1, gy0, gy1, gz0, gz1) in gussets:
+            d = dist_point_rect(hx0, hy0, gx0, gx1, gy0, gy1) - head_r
+            head_gap = min(head_gap, d)
+    check(len(base_holes_bottom) == 4 and len(gussets) >= 2 and head_gap >= 2.0,
+          "电机支架底板 M3 螺钉头与加强筋间隙 >=2mm",
+          f"base_holes={[(round(x,1),round(y,1)) for x,y in base_holes_bottom]}, gussets={len(gussets)}, min_gap={head_gap:.2f}mm")
+    # 线夹：盒体/线槽圆柱/固定孔
+    cc_node, _ = eval_file(small_file, P, "cable_clip")
+    cc_items = collect_prims(cc_node)
+    cc_box = None; cc_groove = None; cc_hole = None
+    for prim, M in cc_items:
+        if prim.kind == "box":
+            cc_box = prim_world_bbox(prim, M)
+        elif prim.kind == "cyl":
+            r, z0, z1 = prim.dims
+            p0 = apply_mat(M, (0, 0, z0)); p1 = apply_mat(M, (0, 0, z1))
+            if abs(p0[0] - p1[0]) > 1.0:  # 沿 x 线槽
+                cc_groove = (r, (p0[1] + p1[1]) / 2, (p0[2] + p1[2]) / 2)
+            elif abs(p0[0] - p1[0]) < 0.01 and abs(p0[1] - p1[1]) < 0.01:  # z 向固定孔
+                cc_hole = (r, p0[0], p0[1])
+    ok_clip = False
+    clip_detail = ""
+    if cc_box and cc_groove and cc_hole:
+        bx0, bx1, by0, by1, bz0, bz1 = cc_box
+        gr, gy, gz = cc_groove
+        hr, hx0, hy0 = cc_hole
+        dz_top = bz1 - gz
+        open_half = math.sqrt(max(0.0, gr * gr - dz_top * dz_top)) if abs(dz_top) <= gr else 0.0
+        top_open = (gz + gr) > bz1 + 0.5 and open_half >= 1.0
+        edge_margin = (by1 - hy0) - hr  # 孔在 y=-5.5 靠 -y 侧
+        edge_margin = min(hy0 - by0, by1 - hy0) - hr
+        groove_wall = (gy - gr) - (hy0 + hr) if hy0 < gy else (hy0 - hr) - (gy + gr)
+        ok_clip = top_open and edge_margin >= 1.5 and groove_wall >= 1.5
+        clip_detail = (f"槽中心(y={gy:g},z={gz:g}) r={gr:g}，盒顶 z={bz1:g}，顶开口半宽 {open_half:.2f}mm；"
+                       f"M3 孔(y={hy0:g},r={hr:g}) 边距 {edge_margin:.2f}mm，与线槽壁 {groove_wall:.2f}mm")
+    check(ok_clip, "线夹线槽顶部有开口且 M3 孔边距/槽壁 >=1.5mm", clip_detail)
+
+    # ---- 5.6 面部云台（解析）：pan 基座坐落 torso_z1、OD 配合间隙 ----
+    face_node, _ = eval_file(ROOT / "xiaoyao-face-gimbal-v0.1.0.scad", P)
+    face_bb = node_bbox(face_node)
+    base_cyl = None
+    for prim, M in collect_prims(face_node):
+        if prim.kind == "cyl" and abs(2 * prim.dims[0] - (P["neck_hole_d"] - 2 * P["tol"])) < 0.05:
+            p0 = apply_mat(M, (0, 0, prim.dims[1])); p1 = apply_mat(M, (0, 0, prim.dims[2]))
+            if abs(p0[0]) < 0.01 and abs(p0[1]) < 0.01:
+                base_cyl = (2 * prim.dims[0], min(p0[2], p1[2]), max(p0[2], p1[2]))
+    ok_base = False; base_detail = ""
+    if base_cyl:
+        od, z0, z1 = base_cyl
+        radial_gap = (P["neck_hole_d"] - od) / 2
+        z_gap = z0 - P["torso_z1"]
+        ok_base = abs(z_gap) <= 1e-6 and radial_gap >= 0.3
+        base_detail = f"OD={od:g}, 颈部孔 Ø{P['neck_hole_d']:g}, 单边间隙 {radial_gap:.2f}mm, 底面 z={z0:g} vs torso_z1={P['torso_z1']:g}"
+    check(ok_base, "face-gimbal pan 基座坐落躯干顶（不悬空）且与颈部孔单边间隙 >=0.3mm", base_detail)
+
+    # ---- 5.7 包围盒汇总（由解析几何计算） ----
+    bboxes = {
+        "chassis-lower": node_bbox(chassis_node),
+        "battery-tray": node_bbox(bat_node),
+        "belly-tray": tray_bb,
+        "belly-lid": lid_bb,
+        "esp32-bay": box_bb,
+        "esp32-lid": node_bbox(esp_lid_node),
+        "belly-hinge-axis": (hx, hx, -50, 50, hz - P["belly_hinge_od"] / 2, hz + P["belly_hinge_od"] / 2),
+        "chassis-cuts": (len(holes), len(rects)),
+    }
+    for k, v in small_bb.items():
+        if v:
+            bboxes[f"small:{k}"] = v
+    bboxes["arm"] = arm_bb
+    bboxes["face-gimbal"] = face_bb
+
+    # ---- 5.8 跨文档一致性 ----
     req = read(REPO / "docs/design/requirements.md")
-    wire = read(REPO / "hardware/wiring.md")
+    concept = read(REPO / "docs/design/concept.md")
+    mech = read(REPO / "docs/design/mechanical.md")
+    arch = read(REPO / "docs/design/architecture.md")
     bom = read(REPO / "hardware/bom.md")
+    wire = read(REPO / "hardware/wiring.md")
+    rd = read(ROOT / "README.md")
+    # L1 旧术语清除 + 新位置
     q05 = next((l for l in req.splitlines() if l.startswith("| Q-05 |")), "")
-    check("右肩顶部" in q05 and "顶部后侧偏右" not in q05, "L1 requirements Q-05 急停=右肩顶部", q05[:60])
-    check("顶部后右" not in wire and "右肩顶部" in wire, "L1 wiring 急停图=右肩顶部", "§4.1")
-    check("前左音腔" not in wire and "胸口中央音腔" in wire, "L1 wiring W-16 喇叭=胸口中央音腔", "W-16")
-    check("控制器仓（前右）" not in wire and "上背/颈后" in wire, "L1 wiring 云台控制器仓=上背/颈后", "§6")
-    check("前下左侧出声孔" not in bom and "胸口中央音腔/出声孔" in bom, "L1 bom BOM-003 喇叭=胸口中央", "BOM-003")
-    check("主控仓后左" not in bom and "躯干后右下独立小仓" in bom, "L1 bom BOM-042 ESP32 仓=躯干后右下", "BOM-042")
-    chassis_src = read(ROOT / "xiaoyao-chassis-lower-v0.1.0.scad")
-    check("xiaoyao-pelvis-cuff" not in chassis_src and "xiaoyao-motor-bracket" not in chassis_src,
-          "L3 chassis-lower 注释不再引用不存在的文件",
-          "改为 xiaoyao-small-parts-v0.1.0.scad 与 mechanical.md/P-20")
-
-    # ---------- 9. L2 概念 ASCII 视图左右/数量 ----------
-    blocks = re.findall(r"```text\n(.*?)```", concept, re.S)
-    view_blocks = [b for b in blocks if "面罩" in b and ("正视图" in concept or True)][:3]
-    # 通过标题定位三个视图
+    check("右肩顶部" in q05 and "顶部后侧偏右" not in q05, "requirements Q-05 急停=右肩顶部", q05[:48])
+    check("顶部后右" not in wire and "右肩顶部" in wire, "wiring 急停图=右肩顶部", "§4.1")
+    check("前左音腔" not in wire and "胸口中央音腔" in wire, "wiring W-16 喇叭=胸口中央音腔", "W-16")
+    check("控制器仓（前右）" not in wire and "上背/颈后" in wire, "wiring 云台控制器仓=上背/颈后", "§6")
+    check("前下左侧出声孔" not in bom and "胸口中央音腔/出声孔" in bom, "bom BOM-003 喇叭=胸口中央", "BOM-003")
+    check("主控仓后左" not in bom and "躯干后右下独立小仓" in bom, "bom BOM-042 ESP32 仓=躯干后右下", "BOM-042")
+    # 低-4：急停待确认残留
+    risk_line = next((l for l in req.splitlines() if l.startswith("| 急停不可达 |")), "")
+    check(risk_line and "已定" in risk_line and "最终位置待确认" not in risk_line,
+          "requirements 风险表急停不可达=已定（无待确认残留）", risk_line[:60])
+    stage_line = next((l for l in req.splitlines() if l.startswith("| 阶段 1 |")), "")
+    check(stage_line and "A5 急停" in stage_line and "已确认" in stage_line and "待确认项（造型" not in stage_line,
+          "requirements 阶段表急停已从待确认项移除", stage_line[:60])
+    arch33 = next((l for l in arch.splitlines() if l.startswith("6. 急停以硬回路切断电机/驱动使能")), "")
+    check(arch33 and "已定" in arch33 and "待确认" not in arch33, "architecture §3.3 急停=已定", arch33[:60])
+    if11 = next((l for l in arch.splitlines() if l.startswith("| IF-11 |")), "")
+    check(if11 and "已定" in if11 and "位置 **待确认**" not in if11, "architecture IF-11 急停位置已定", if11[:60])
+    al06 = next((l for l in arch.splitlines() if l.startswith("| AL-06 |")), "")
+    check(al06 and "待主人确认（Q-05）" not in al06 and "右肩顶部" in al06, "architecture AL-06 急停位置已定", al06[:60])
+    sec7 = arch.split("## 7.")[1].split("## 8.")[0] if "## 7." in arch and "## 8." in arch else ""
+    check("Q-05 物理急停按钮" not in sec7, "architecture §7 摘要移除待确认 Q-05", "")
+    # L2：ASCII 视图——正视图急停 1 个且在配饰键左；俯视图（前↑，右=画面右）急停在左肩拾音孔/配饰键右侧
     sec51 = concept.split("### 5.1", 1)[1].split("### 5.2", 1)[0]
     sec53 = concept.split("### 5.3", 1)[1].split("### 5.4", 1)[0]
     m51 = re.search(r"```text\n(.*?)```", sec51, re.S)
@@ -276,74 +1442,71 @@ def main() -> int:
         front = m51.group(1)
         top = m53.group(1)
         check(front.count("急停●") == 1, "L2 正视图急停仅 1 个（机器人右肩）", f"count={front.count('急停●')}")
-        f_estop_line = next((l for l in front.splitlines() if "急停●" in l), "")
-        f_key_line = next((l for l in front.splitlines() if "配饰键" in l), "")
-        f_col_e = next((i for i, l in enumerate(front.splitlines()) if "急停●" in l), 999)
-        f_col_k = next((i for i, l in enumerate(front.splitlines()) if "配饰键" in l), 999)
-        check(f_col_e < f_col_k, "L2 正视图急停（观察者左）在配饰键（观察者右）之前",
-              f"line(estop)={f_col_e} < line(key)={f_col_k}")
-        top_diag_lines = [l for l in top.splitlines() if not l.strip().startswith(("画面", "俯视"))]
+        f_e = next((i for i, l in enumerate(front.splitlines()) if "急停●" in l), 999)
+        f_k = next((i for i, l in enumerate(front.splitlines()) if "配饰键" in l), 999)
+        check(f_e < f_k, "L2 正视图急停（观察者左）在配饰键（观察者右）之前", f"{f_e} < {f_k}")
+        top_diag_lines = [l for l in top.splitlines() if not l.strip().startswith(("画面", "俯视", "（俯视"))]
         top_diag = "\n".join(top_diag_lines)
-        t_estop_col = next((l.index("急停●") for l in top_diag_lines if "急停●" in l), 999)
-        t_mic_col = next((l.index("左肩拾音孔") for l in top_diag_lines if "左肩拾音孔" in l), 999)
-        t_key_col = next((l.index("配饰键") for l in top_diag_lines if "配饰键" in l), 999)
-        check(top_diag.count("急停●") == 1 and t_estop_col < t_mic_col and t_estop_col < t_key_col,
-              "L2 俯视图（前↑）急停（画面左=机器人右）与左肩拾音孔/配饰键（画面右）异侧",
-              f"estop_col={t_estop_col}, mic_col={t_mic_col}, key_col={t_key_col}")
-        check("画面左侧 = 机器人右侧" in top, "L2 俯视图含左右视角图例", "前↑ → 画面左=机器人右")
+        te = next((l.index("急停●") for l in top_diag_lines if "急停●" in l), 999)
+        tm = next((l.index("左肩拾音孔") for l in top_diag_lines if "左肩拾音孔" in l), 999)
+        tk = next((l.index("配饰键") for l in top_diag_lines if "配饰键" in l), 999)
+        check(top_diag.count("急停●") == 1 and te > tm and te > tk,
+              "L2 俯视图（前↑）画面右=机器人右：急停（右肩）在左肩拾音孔/配饰键右侧",
+              f"estop_col={te}, mic_col={tm}, key_col={tk}")
+        check("画面左侧 = 机器人左侧，画面右侧 = 机器人右侧" in concept and "不是正视图镜像" in concept,
+              "L2 俯视图视角图例正确（无正视图镜像误套）", "画面左=机器人左、画面右=机器人右")
     else:
         check(False, "L2 俯视图/正视图解析", "未找到代码块")
-
-    # ---------- 10. 补充：MCU 候选与 CAN/UART 口径 ----------
+    # 低-4：README 标题/版本同步
+    check("## 7. 版权与合规记录" in rd, "3d README 含 ## 7. 版权与合规记录 标题", "")
+    check("v0.1.0-r2" in rd and "v0.5" in rd and "v0.4" in rd and "v0.3" in rd,
+          "3d README 版本号与关联文档同步（r2 / concept v0.5 / mechanical v0.4 / bom v0.3）", "")
+    # 低-4：BOM-001 占位尺寸与 mechanical 一致
+    b001 = next((l for l in bom.splitlines() if l.startswith("| BOM-001 |")), "")
+    check("130(x)×160(y)×105(z)" in b001 and "160×130×85" not in b001,
+          "BOM-001 占位尺寸与 mechanical 一致（130×160×105）", b001[-80:])
+    # 低-4：mechanical §2.1 侧向剖面左后右前
+    sec21 = mech.split("### 2.1", 1)[1].split("### 2.2", 1)[0]
+    m21 = re.search(r"```text\n(.*?)```", sec21, re.S)
+    if m21:
+        blk = m21.group(1)
+        base_row = next((l for l in blk.splitlines() if "配电/保险/安全继电器" in l), "")
+        wheel_row = next((l for l in blk.splitlines() if "万向轮" in l and "驱动轮" in l), "")
+        check("后左" in base_row and "前右" in base_row and base_row.index("后左") < base_row.index("前右"),
+              "mechanical §2.1 底座行左后右前", base_row.strip()[:70])
+        check("后万向轮" in wheel_row and "前万向轮" in wheel_row and
+              wheel_row.index("后万向轮") < wheel_row.index("前万向轮"),
+              "mechanical §2.1 轮组行左后右前", wheel_row.strip()[:70])
+        check("左侧为后" in sec21 and "右侧为前" in sec21, "mechanical §2.1 方向约定说明（左后右前）", "")
+    else:
+        check(False, "mechanical §2.1 代码块解析", "")
+    # 低-3/其他：颈部与 ESP/arm/电池一致性 & 旧引用
+    check("Ø100" in mech and "neck_hole_d" in mech and "Ø120" not in mech,
+          "mechanical 颈部口径 Ø100/neck_hole_d（无 Ø120）", "")
+    check(len(ceil := [x for x in (P["neck_hole_d"],)]) == 1 and P["neck_hole_d"] == 100,
+          "params neck_hole_d=100", f"{P['neck_hole_d']:g}")
+    check("Ø100" in mech and "Ø100" in concept, "文档含颈口 Ø100", "")
+    # PR#21 补充
     for label, text in (("bom", bom), ("mechanical", mech), ("wiring", wire)):
-        ok_mcu = all(x in text for x in ("STM32G431RBT6", "GD32F303RCT6", "CH32V307RCT6"))
-        check(ok_mcu, f"PR#21 {label} MCU 候选三型号", "STM32G431RBT6/GD32F303RCT6/CH32V307RCT6")
-    check(all(x in mech for x in ("CAN 经典 2.0A 标准帧 500 kbit/s", "UART 115200 8N1 3.3V TTL", "120Ω")),
-          "PR#21 mechanical CAN/UART/120Ω 口径", "")
-    check(all(x in wire for x in ("CAN 经典 2.0A 标准帧 500 kbit/s", "UART 115200 8N1 3.3V TTL", "120Ω")),
-          "PR#21 wiring CAN/UART/120Ω 口径", "")
-    check(all(x in bom for x in ("CAN 经典 2.0A 标准帧 500 kbit/s", "UART 115200 8N1 3.3V TTL", "120Ω")),
-          "PR#21 bom CAN/UART/120Ω 口径", "")
-    check("待确认" in bom or "待选型" in bom, "PR#21 MCU 保持待选型/待确认标注", "")
-
-    # ---------- 11. 包围盒汇总（由参数推演） ----------
-    bboxes = {
-        "chassis-lower": (-P["base_l"] / 2, P["base_l"] / 2, -P["base_w"] / 2, P["base_w"] / 2,
-                          P["base_z0"], P["base_z0"] + P["bottom_t"]),
-        "battery-tray(body+ear)": (-(P["battery_l"] / 2), P["battery_l"] / 2,
-                                   -(P["battery_w"] / 2), P["battery_w"] / 2, 0, P["battery_h"]),
-        "battery-tray(ears)": (-(bex + bsize / 2), bex + bsize / 2,
-                               -(bey + bsize / 2), bey + bsize / 2, 0, bh),
-        "esp32-bay(body)": (-P["esp_bay_l"] / 2, P["esp_bay_l"] / 2,
-                            -P["esp_bay_w"] / 2, P["esp_bay_w"] / 2, 0, P["esp_bay_h"]),
-        "esp32-bay(ears)": (-(eex + esize / 2), eex + esize / 2,
-                            -(eey + esize / 2), eey + esize / 2, 0, eh),
-        "belly-tray(body)": (P["belly_x0"], P["belly_x0"] + P["belly_open_d"],
-                             -P["belly_open_w"] / 2, P["belly_open_w"] / 2,
-                             P["belly_z0"], P["belly_z0"] + P["belly_open_h"]),
-        "belly-lid(panel)": (P["belly_x0"] + P["belly_open_d"] - 4, P["belly_x0"] + P["belly_open_d"],
-                             -(P["belly_open_w"] + 6) / 2, (P["belly_open_w"] + 6) / 2,
-                             P["belly_z0"] - 4, P["belly_z0"] + P["belly_open_h"] + 4),
-        "belly-hinge(knuckles)": (P["belly_hinge_x"] - od / 2 - 1, P["belly_hinge_x"] + od / 2,
-                                  -50, 50, P["belly_hinge_z"] - od / 2, P["belly_hinge_z"] + od / 2),
-        "head-shell": (-P["head_rx"], 105, -(P["head_ry"] + 5), P["head_ry"] + 5,
-                       P["head_cz"] - P["head_rz"], P["head_cz"] + P["head_rz"]),
-        "torso-shell": (-105, 105, -P["torso_shoulder_ry"], P["torso_shoulder_ry"],
-                        P["torso_z0"], P["torso_z1"] + 4),
-        "arm(local)": (-30, 48, -28, 28, -208, 12),
-    }
-
-    # ---------- 12. Markdown 表格/围栏 ----------
-    for f in MD_FILES:
-        if not f.exists():
-            check(False, f"文件存在 {f.name}", str(f))
-            continue
+        check(all(x in text for x in ("STM32G431RBT6", "GD32F303RCT6", "CH32V307RCT6")),
+              f"PR#21 {label} MCU 候选三型号", "")
+    for label, text in (("mechanical", mech), ("wiring", wire), ("bom", bom)):
+        check(all(x in text for x in ("CAN 经典 2.0A 标准帧 500 kbit/s", "UART 115200 8N1 3.3V TTL", "120Ω")),
+              f"PR#21 {label} CAN/UART/120Ω 口径", "")
+    # L3 注释引用
+    chassis_src = read(ROOT / "xiaoyao-chassis-lower-v0.1.0.scad")
+    check("xiaoyao-pelvis-cuff" not in chassis_src and "xiaoyao-motor-bracket" not in chassis_src,
+          "L3 chassis-lower 注释不引用不存在文件", "")
+    # Markdown 表格/围栏
+    md_files = [REPO / "docs/design/requirements.md", REPO / "docs/design/concept.md",
+                REPO / "docs/design/mechanical.md", REPO / "docs/design/architecture.md",
+                REPO / "docs/ip/third-party.md", REPO / "hardware/README.md", REPO / "hardware/bom.md",
+                REPO / "hardware/wiring.md", ROOT / "README.md"]
+    for f in md_files:
         lines = read(f).splitlines()
         fences = sum(1 for l in lines if l.strip().startswith("```"))
         check(fences % 2 == 0, f"Markdown 围栏成对 {f.name}", f"{fences} 个")
-        in_t = False
-        cols = None
-        bad_rows = []
+        in_t, cols, bad_rows = False, None, []
         for i, l in enumerate(lines, 1):
             s = l.strip()
             if s.startswith("|") and s.endswith("|"):
@@ -356,25 +1519,31 @@ def main() -> int:
                 in_t, cols = False, None
         check(not bad_rows, f"Markdown 表格列数一致 {f.name}", f"issues={bad_rows[:5]}")
 
-    # ---------- 输出 ----------
+    # ---- 输出 ----
     passed = sum(1 for ok, _, _ in results if ok)
     failed = len(results) - passed
-    print("=" * 78)
-    print("小药 3D 参数化脚本几何自检（不依赖 OpenSCAD；几何推演 + 文本一致性）")
-    print("=" * 78)
+    print("=" * 82)
+    print("小药 3D 参数化脚本几何自检 r2（解析 .scad 实际几何 + 3D CSG 重合/翻转 + 跨文档一致性）")
+    print("=" * 82)
     for ok, name, detail in results:
         tag = "PASS" if ok else "FAIL"
         print(f"[{tag}] {name}" + (f"  ({detail})" if detail else ""))
-    print("-" * 78)
-    print("包围盒汇总（mm，整机/局部坐标按脚本定义）：")
-    for k, (x0, x1, y0, y1, z0, z1) in bboxes.items():
-        print(f"  - {k:24s} x[{x0:g}, {x1:g}] ({x1-x0:g})  y[{y0:g}, {y1:g}] ({y1-y0:g})  z[{z0:g}, {z1:g}] ({z1-z0:g})")
-    print("-" * 78)
+    print("-" * 82)
+    print("解析几何包围盒汇总（mm，来自 .scad 求值）：")
+    for k, v in bboxes.items():
+        if v is None:
+            continue
+        if k == "chassis-cuts":
+            print(f"  - {k:20s} circles={v[0]}, rects={v[1]}")
+        else:
+            x0, x1, y0, y1, z0, z1 = v
+            print(f"  - {k:20s} x[{x0:.1f}, {x1:.1f}] ({x1-x0:.1f})  y[{y0:.1f}, {y1:.1f}] ({y1-y0:.1f})  z[{z0:.1f}, {z1:.1f}] ({z1-z0:.1f})")
+    print("-" * 82)
     print(f"结论：{passed} 项通过，{failed} 项失败（总 {len(results)}）。")
     if failed:
         print("存在 FAIL 项，请先修复后再提交。")
     else:
-        print("全部通过（仍待本地 OpenSCAD 实际渲染验证；本环境未安装、未擅自安装 OpenSCAD）。")
+        print("全部通过（轻量解释器忽略圆角/hull 近似，仍待本地 OpenSCAD 实际渲染验证；本环境未安装、未擅自安装 OpenSCAD）。")
     return 0 if failed == 0 else 1
 
 

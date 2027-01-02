@@ -66,7 +66,7 @@ hardware/
 
 ## 6. 相关文档
 
-- `docs/design/requirements.md`：需求、约束、阶段计划、主人确认结果与待确认项（v0.4）。
+- `docs/design/requirements.md`：需求、约束、阶段计划、主人确认结果与待确认项（v0.5）。
 - `docs/design/architecture.md`：系统框图、供电树、接口表、结构布局、与硬件嵌入式对齐点。
 - `docs/design/concept.md`：阶段 3 概念外观（原创大猩猩形象）。
 - `docs/design/mechanical.md`：阶段 4 内部结构与布局、3D 打印件与标准件清单、EM-01~EM-10 对齐。
@@ -82,3 +82,4 @@ hardware/
 | v0.1 | 2027-01-02 | 初始化目录规划与命名约定（占位） | 外观与版权 |
 | v0.2 | 2027-01-02 | 阶段 3~5 + 3D 前置：按主人最终决定采用原创大猩猩形象；新增 `bom.md`、`wiring.md`、`3d/`（OpenSCAD 参数化源）并更新目录结构、命名词表、验证项与相关文档索引 | 外观与版权 |
 | v0.3 | 2027-01-02 | 按 PR #20 审核修订 H1~H3/M1~M4/L1~L3；新增 `3d/tools/check_scad_geometry.py` 自检脚本；bom/wiring 同步 PR #21 MCU 候选与 CAN/UART 口径 | 外观与版权 |
+| v0.4 | 2027-01-02 | 第二轮复审修订：3D 几何高-1/高-2/中-3/低-1~3 修复，自检脚本重写为解析 `.scad` 实际几何（115 项通过）；README/文档版本同步 | 外观与版权 |

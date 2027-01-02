@@ -57,9 +57,9 @@ module arm() {
     difference() {
         arm_solid();
         arm_hollow();
-        // 肩部 2x M3 固定孔（用于固定在躯干肩部加强座）
+        // 肩部 2x M3 固定孔（用于固定在躯干肩部加强座；z -24..14 贯通肩帽顶面，原 z 顶 +7 被肩帽顶 +8.91 封死）
         for (yy = [-12, 12]) {
-            translate([0, yy, -8]) cylinder(h = 30, d = m3_hole_d, center = true);
+            translate([0, yy, -24]) cylinder(h = 38, d = m3_hole_d);
         }
         // 指缝（手部底面指节之间）
         for (yy = [-6, 6]) {

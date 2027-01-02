@@ -39,8 +39,8 @@ module motor_bracket() {
         for (xx = [-24, 24], zz = [14, 40]) {
             translate([xx, -18, zz]) rotate([90, 0, 0]) cylinder(h = 24, d = m3_hole_d, center = true);
         }
-        // 底板 4x M3 固定孔（沿 z 贯穿底板）
-        for (xx = [-22, 22], yy = [-12, 12]) {
+        // 底板 4x M3 固定孔（沿 z 贯穿底板；x=±20 使 M3 螺钉头与加强筋留 >=2.8mm 间隙）
+        for (xx = [-20, 20], yy = [-12, 12]) {
             translate([xx, yy, -1]) cylinder(h = 8, d = m3_hole_d);
         }
     }
@@ -76,13 +76,14 @@ module chest_led_bezel() {
 }
 
 // ---- 简易线夹（可选），底面贴 z=0 ----
+// 线槽中心 (y=2.5, z=8)、Ø6，顶面 z=9 处开口约 5.66mm；M3 孔 y=-5.5，边距 1.9mm、与线槽壁 3.4mm
 module cable_clip() {
     difference() {
-        translate([0, 0, 4]) cube([18, 12, 8], center = true);  // z 0..8
-        // 线槽（沿 x 贯通，Ø6，中心 z=5，顶部开口）
-        translate([0, 2, 5]) rotate([0, 90, 0]) cylinder(h = 20, d = 6, center = true);
-        // M3 固定孔（沿 z 贯通）
-        translate([0, -4, -1]) cylinder(h = 10, d = 3.2);
+        translate([0, 0, 4.5]) cube([18, 18, 9], center = true);  // x ±9, y ±9, z 0..9
+        // 线槽（沿 x 贯通，Ø6，中心 (y=2.5, z=8)，顶部开口）
+        translate([0, 2.5, 8]) rotate([0, 90, 0]) cylinder(h = 20, d = 6, center = true);
+        // M3 固定孔（沿 z 贯通，y=-5.5）
+        translate([0, -5.5, -1]) cylinder(h = 11, d = 3.2);
     }
 }
 

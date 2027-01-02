@@ -100,14 +100,21 @@ belly_z0 = 150;
 belly_x0 = 35;          // 前表面内深
 hinge_z = 150;
 door_open_deg = 100;
-// 腹部药仓下铰链：托盘耳与翻盖筒沿 y 轴交错布置，共用同一销轴
-belly_hinge_x = belly_x0 + belly_open_d - 4; // 101
-belly_hinge_z = belly_z0 - 2;                // 148
-belly_hinge_w = 10;                          // 每个耳/筒沿 y 宽度
-belly_hinge_od = 10;                         // 耳/筒外径
-belly_hinge_pin_d = 4.5;                     // 销轴孔（销 Ø4）
-belly_tray_hinge_ys = [-30, 0, 30];          // 托盘铰链耳中心 y
-belly_lid_hinge_ys = [-45, -15, 15, 45];     // 翻盖铰链筒中心 y（与托盘交错）
+// 腹部药仓下铰链：托盘耳与翻盖筒沿 y 轴交错布置，共用同一销轴；
+// 销轴中心位于托盘前缘外（x=107）、托盘底面下（z=144.5），铰链筒顶 z=149.5 与托盘底 z=150 留 0.5mm；
+// 翻盖面板位于托盘前缘外 0.5mm（x=105.5..109.5，z=150..244），与托盘主体/铰链耳留让位净空。
+belly_hinge_x = belly_x0 + belly_open_d + 2;  // 107
+belly_hinge_z = belly_z0 - 5.5;               // 144.5
+belly_hinge_w = 10;                           // 每个耳/筒沿 y 宽度
+belly_hinge_od = 10;                          // 耳/筒外径
+belly_hinge_pin_d = 4.5;                      // 销轴孔（销 Ø4）
+belly_tray_hinge_ys = [-30, 0, 30];           // 托盘铰链耳中心 y
+belly_lid_hinge_ys = [-45, -15, 15, 45];      // 翻盖铰链筒中心 y（与托盘交错，间隙 5mm）
+belly_lid_x0 = belly_x0 + belly_open_d + 0.5; // 105.5（距托盘前缘 0.5mm）
+belly_lid_t = 4;                              // 翻盖面板厚
+belly_lid_z0 = belly_z0;                      // 150（距铰链筒顶 0.5mm）
+belly_lid_z1 = belly_z0 + belly_open_h + 4;   // 244
+belly_lid_y_half = belly_open_w / 2 + 3;      // 68
 
 // ---- 胸口扬声器 / 左肩 M260C / 出风 ----
 speaker_y = 32;
@@ -120,28 +127,50 @@ exhaust_z0 = 258;
 exhaust_z1 = 312;
 
 // ---- 底座内 / 躯干内设备占位 ----
-battery_l = 120; battery_w = 60; battery_h = 80;
+// 电池托盘高度 74：装配顶面 z=29+74=103，低于 base_z1=105 留 2mm 间隙（原 80 会顶到 109）
+battery_l = 120; battery_w = 60; battery_h = 74;
 battery_x = -45; battery_y = 0; battery_z = 29;
 // 电池托盘四角安装耳（与 chassis-lower 底板孔同源）：局部中心 (±62, ±32)，底面 z=0
 battery_ear_x = battery_l / 2 + 2;   // 62
 battery_ear_y = battery_w / 2 + 2;   // 32
 battery_ear_size = 18;
 battery_ear_h = 6;
+// 底盘 MCU 板（约 70x50，中心 x=60；孔距 60x36；板框 x 25..95, y -25..25）
+mcu_center_x = 60; mcu_center_y = 0;
+mcu_hole_dx = 30; mcu_hole_dy = 18;
+mcu_board_l = 70; mcu_board_w = 50;
+// 底板电池线/充电线过孔（避开托盘壁、托盘安装耳、MCU 板、万向轮槽与其它孔）
+battery_wire_front_x = battery_x + 66; // 21
+battery_wire_front_y = 50;
+battery_wire_rear_x = battery_x - 70;  // -115
+battery_wire_rear_y = 50;
+battery_wire_d = 10;
+// 星型地汇接端子 M3 孔（底板实体区，避开后万向轮槽 x[-167.5,-112.5], y[-24,24]）
+ground_star_x = -100;
+ground_star_y = 50;
+// 急停硬回路安全继电器座孔中心 y
+relay_hole_y = -65;
 esp_bay_l = 75; esp_bay_w = 65; esp_bay_h = 53;
 // ESP32 仓四角安装耳：局部中心 (±39.5, ±34.5)，底面 z=0
 esp_ear_x = esp_bay_l / 2 + 2;       // 39.5
 esp_ear_y = esp_bay_w / 2 + 2;       // 34.5
 esp_ear_size = 16;
 esp_ear_h = 6;
+// 盖板螺柱与盖板螺钉同位（盒内角柱 Ø8；避开圆角与内腔）
+esp_screw_x = esp_bay_l / 2 - 6;     // 31.5
+esp_screw_y = esp_bay_w / 2 - 6;     // 26.5
+esp_boss_d = 8;
 gimbal_bay_l = 60; gimbal_bay_w = 70; gimbal_bay_h = 60;
 
 // ---- 前向避障 / 防跌落 ----
 tof_ys = [-90, 0, 90];
 tof_z = 45;
 tof_d = 14;
-// 前向传感器走线孔 x：左右路在 x=130，中路避开前万向轮槽（x 102.5..157.5）放到 x=90
-tof_wire_x_side = 130;
-tof_wire_x_center = 90;
+// 前向传感器走线孔：左右路 (135, ±90) 避开驱动板孔与防跌落孔；
+// 中路 (98, 32) 避开前万向轮槽、MCU 板、驱动板与托盘
+tof_wire_x_side = 135;
+tof_wire_x_center = 98;
+tof_wire_y_center = 32;
 
 // ---- 打印/装配 ----
 tol = 0.35;

@@ -28,8 +28,9 @@ module face_panel() {
 
 module face_gimbal() {
     union() {
-        // ---- 颈部 pan 基座（z 332..341，与颈部开口同源 neck_hole_d = Ø100）----
-        translate([0, 0, 332]) cylinder(h = 9, d = neck_hole_d);
+        // ---- 颈部 pan 基座（z 330..341，坐落于躯干顶 z=torso_z1=330；OD = neck_hole_d - 2*tol = 99.3，
+        //      与 Ø100 颈部开口单边配合间隙 0.35mm，避免零间隙与悬空）----
+        translate([0, 0, torso_z1]) cylinder(h = 11, d = neck_hole_d - 2 * tol);
         // pan 转盘（z 341..347，Ø70）
         translate([0, 0, 341]) cylinder(h = 6, d = 70);
         // 立柱/支架（连接转盘到面部模块，简化 U 形）
