@@ -1064,6 +1064,12 @@ def main(openscad_bin: str | None = None) -> int:
     # 圆形孔包括 ToF/防跌落/电池/驱动/MCU/继电器/配电/星型地/电池过线。
     holes = [c for c in chassis_cuts if c.kind == "circle"]
     rects = [c for c in chassis_cuts if c.kind == "rect"]
+    # Q27：下视防跌落 1 路（底盘仅 1 个 φ14 下视开孔，位于 (112,-55)）
+    cliff_holes = [h for h in holes if abs(2 * h.data[2] - P["cliff_drop_d"]) < 0.01]
+    check(len(cliff_holes) == 1 and abs(cliff_holes[0].data[0] - P["cliff_drop_x"]) < 0.01
+          and abs(cliff_holes[0].data[1] - P["cliff_drop_y"]) < 0.01,
+          "Q27 底视防跌落仅 1 个开孔 (cliff_drop_x/y=112,-55, Ø14)",
+          f"cliff_holes={[(h.data[0],h.data[1],2*h.data[2]) for h in cliff_holes]}")
     check(len(rects) == 4, "底盘槽解析（2 轮让位 + 2 万向轮让位）", f"rects={len(rects)}")
     # 5.1a 任意两 cuts（z 重叠）最小壁厚 >= 2mm
     min_wall = 1e9
@@ -1616,8 +1622,8 @@ def main(openscad_bin: str | None = None) -> int:
         check(False, "L2 俯视图/正视图解析", "未找到代码块")
     # 低-4：README 标题/版本同步
     check("## 7. 版权与合规记录" in rd, "3d README 含 ## 7. 版权与合规记录 标题", "")
-    check("v0.1.0-r4" in rd and "requirements.md` v0.6" in rd and "concept.md` v0.6" in rd and "mechanical.md` v0.5" in rd and "bom.md` v0.4" in rd,
-          "3d README 版本号与关联文档同步（r4 / requirements v0.6 / concept v0.6 / mechanical v0.5 / bom v0.4）", "")
+    check("v0.1.0-r5" in rd and "requirements.md` v0.7" in rd and "concept.md` v0.7" in rd and "mechanical.md` v0.6" in rd and "bom.md` v0.5" in rd and "wiring.md` v0.3" in rd,
+          "3d README 版本号与关联文档同步（r5 / requirements v0.7 / concept v0.7 / mechanical v0.6 / bom v0.5 / wiring v0.3）", "")
     # 低-4：BOM-001 占位尺寸与 mechanical 一致
     b001 = next((l for l in bom.splitlines() if l.startswith("| BOM-001 |")), "")
     check("130(x)×160(y)×105(z)" in b001 and "160×130×85" not in b001,
@@ -1643,10 +1649,26 @@ def main(openscad_bin: str | None = None) -> int:
     check(len(ceil := [x for x in (P["neck_hole_d"],)]) == 1 and P["neck_hole_d"] == 100,
           "params neck_hole_d=100", f"{P['neck_hole_d']:g}")
     check("Ø100" in mech and "Ø100" in concept, "文档含颈口 Ø100", "")
-    # PR#21 补充
+    # Q23/Q26/Q27 主人确认回填检查
+    for label, text in (("bom", bom), ("mechanical", mech), ("wiring", wire)):
+        check("STM32G431RBT6" in text and "已定" in text and "Q23" in text,
+              f"Q23 {label} 底盘 MCU 已定 STM32G431RBT6", "")
+    check("云台" in mech and "独立控制器" in mech and "GIMBAL_ACK" in mech and "0x402" in mech,
+          "Q23 mechanical 云台独立控制器 + 独立 GIMBAL_ACK 0x402/0x93", "")
+    check("云台" in bom and "独立控制器" in bom and "GIMBAL_ACK" in bom and "0x402" in bom,
+          "Q23 bom 云台独立控制器 BOM-022 + 独立 GIMBAL_ACK", "")
+    for label, text in (("bom", bom), ("mechanical", mech), ("wiring", wire), ("requirements", req)):
+        ok_q26 = all(x in text for x in ("独立设备", "外置安装", "机器人电池供电")) and "不需要 MCU 扩展接口" in text
+        check(ok_q26, f"Q26 {label} 药盒=独立设备/外置安装/机器人电池供电/不需 MCU 扩展接口", "")
+    for label, text in (("bom", bom), ("mechanical", mech), ("wiring", wire), ("requirements", req)):
+        ok_q27 = all(x in text for x in ("ToF + 超声波组合", "前向 3 路", "下视 1 路", "D_stop=300mm", "D_slow=500mm"))
+        check(ok_q27, f"Q27 {label} 避障=ToF+超声波组合/前向3路/下视1路/阈值占位300/500mm", "")
+    check("### 7.1.1 主人后续确认" in req and "Q23" in req and "Q26" in req and "Q27" in req,
+          "requirements §7.1.1 已回填 Q23/Q26/Q27 确认小结", "")
+    # PR#21 补充（保留备选备注与口径检查；以已定 STM32G431RBT6 为准）
     for label, text in (("bom", bom), ("mechanical", mech), ("wiring", wire)):
         check(all(x in text for x in ("STM32G431RBT6", "GD32F303RCT6", "CH32V307RCT6")),
-              f"PR#21 {label} MCU 候选三型号", "")
+              f"PR#21 {label} MCU 型号/备选备注（STM32G431RBT6 + GD32/CH32 备选）", "")
     for label, text in (("mechanical", mech), ("wiring", wire), ("bom", bom)):
         check(all(x in text for x in ("CAN 经典 2.0A 标准帧 500 kbit/s", "UART 115200 8N1 3.3V TTL", "120Ω")),
               f"PR#21 {label} CAN/UART/120Ω 口径", "")
