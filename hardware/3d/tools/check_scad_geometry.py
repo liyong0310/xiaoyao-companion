@@ -1622,8 +1622,8 @@ def main(openscad_bin: str | None = None) -> int:
         check(False, "L2 俯视图/正视图解析", "未找到代码块")
     # 低-4：README 标题/版本同步
     check("## 7. 版权与合规记录" in rd, "3d README 含 ## 7. 版权与合规记录 标题", "")
-    check("v0.1.0-r5" in rd and "requirements.md` v0.8" in rd and "concept.md` v0.7" in rd and "mechanical.md` v0.7" in rd and "bom.md` v0.6" in rd and "wiring.md` v0.4" in rd,
-          "3d README 版本号与关联文档同步（r5 / requirements v0.8 / concept v0.7 / mechanical v0.7 / bom v0.6 / wiring v0.4）", "")
+    check("v0.1.0-r6" in rd and "requirements.md` v0.9" in rd and "architecture.md` v0.7" in rd and "concept.md` v0.8" in rd and "mechanical.md` v0.8" in rd and "bom.md` v0.7" in rd and "wiring.md` v0.5" in rd,
+          "3d README 版本号与关联文档同步（r6 / requirements v0.9 / architecture v0.7 / concept v0.8 / mechanical v0.8 / bom v0.7 / wiring v0.5）", "")
     # 低-4：BOM-001 占位尺寸与 mechanical 一致
     b001 = next((l for l in bom.splitlines() if l.startswith("| BOM-001 |")), "")
     check("130(x)×160(y)×105(z)" in b001 and "160×130×85" not in b001,
@@ -1676,28 +1676,134 @@ def main(openscad_bin: str | None = None) -> int:
     chassis_src = read(ROOT / "xiaoyao-chassis-lower-v0.1.0.scad")
     check("xiaoyao-pelvis-cuff" not in chassis_src and "xiaoyao-motor-bracket" not in chassis_src,
           "L3 chassis-lower 注释不引用不存在文件", "")
-    # 药盒双模式架构关系（2027-01-02 主人补充）
+    # 药盒双模式架构关系 + 同步与自动故障转移（2027-01-02 主人补充 / 最新要求） + 增量复审中-1/中-2/低-1~3
     hw_readme = read(REPO / "hardware/README.md")
     tp = read(REPO / "docs/ip/third-party.md")
     check("### 3.4 药盒双模式关系" in req and "独立模式" in req and "陪伴模式" in req
           and "阿里云" in req and "Jetson 本地存储" in req and "本期接入" in req
           and "本期不实现" not in req,
           "requirements §3.4 药盒双模式（独立模式/陪伴模式/切换）且无「本期不实现」滞后表述", "")
-    check(all(x in req for x in ["DM-01", "DM-02", "DM-03", "DM-04", "DM-05", "DM-06", "DM-07"])
-          and "Q-21（新增）" in req and "### 7.1.2" in req,
-          "requirements 药盒双模式关键设计点 DM-01~DM-07 + §7.1.2 + Q-21", "")
+    check(all(x in req for x in ["DM-01", "DM-02", "DM-03", "DM-04", "DM-05", "DM-06", "DM-07", "DM-08"])
+          and "Q-22（新增；原 Q-21 撞号修正）" in req and "### 7.1.2" in req,
+          "requirements 药盒双模式/同步设计点 DM-01~DM-08 + §7.1.2 + Q-22", "")
+    # 中-1 分期口径：v1 基线（PR #22 v1.0）vs 二期目标态
+    check("分期口径（v1 基线 vs 二期目标态" in req and "仅播报/回执" in req and "默认不落盘" in req
+          and "companion 不存计划" in req and "不改 `/api/v1` HTTP" in req and "手机端不展示" in req
+          and "PR #22" in req and "docs/protocol-medicine.md" in req and "二期目标态" in req,
+          "中-1 requirements 分期口径：v1 基线（仅播报/回执/不落盘/不存计划/不改 HTTP/手机不展示）vs 二期目标态", "")
+    check("分期口径（v1 基线 vs 二期目标态" in arch and "仅播报/回执" in arch and "默认不落盘" in arch
+          and "companion 不存计划" in arch and "不改 `/api/v1` HTTP" in arch and "手机端不展示" in arch
+          and "PR #22" in arch and "docs/protocol-medicine.md" in arch and "二期目标态" in arch,
+          "中-1 architecture 分期口径：v1 基线（PR #22 v1.0）vs 二期目标态", "")
+    # 同步与自动故障转移（主人 2027-01-02 最新要求）
+    check(all(x in req for x in ["同步与自动故障转移", "自动故障转移", "主端点", "备端点",
+                                 "同步桥接", "本地云端", "离线缓存", "补传", "增量同步", "回切"])
+          and "阿里云 MQTT/HTTP" in req and "Jetson 本地 broker/服务" in req,
+          "requirements §3.4 同步与自动故障转移（同步/主备端点/自动故障转移/回切/本地云端+桥接/离线缓存补传）", "")
+    check(all(x in arch for x in ["同步与自动故障转移", "自动故障转移", "主端点", "备端点",
+                                  "同步桥接", "本地云端", "离线缓存", "增量同步", "回切路径"])
+          and "阿里云 MQTT/HTTP" in arch and "Jetson 本地 broker/服务" in arch,
+          "architecture §2.1 同步与自动故障转移数据流（主/备端点、回切路径、本地云端+桥接、离线补传）", "")
+    # 中-2 + 主人已确认 5 项：DM 三层拆分（已确认原则 / v1 基线（PR #22 v1.0）/ 待细化工程细节）
+    for label, text in (("requirements", req), ("architecture", arch)):
+        dm_three_ok = all(x in text for x in [
+            "已确认原则", "v1 基线", "待细化工程细节",
+            # 已确认口径
+            "双向同步", "药盒为数据源", "最新 ts 取胜", "脱敏", "自动回切", "阿里云主端点",
+            "连续 3 次", "10~30", "参数可配", "至少 7 天事件", "FIFO", "msgId", "增量补传",
+            "companion 内模块", "companion/medicine", "手机端 v1 暂不改", "iot-smart-medicine-box",
+            "阿里云 MQTT/HTTP", "Jetson 本地 broker/服务",
+            # v1 基线（PR #22 v1.0）
+            "Jetson 本地 `mosquitto`", "TLS 8883", "ACL", "不落盘", "本地计划", "不改", "PR #22",
+            # 待细化工程细节
+            "ts 相等", "tie-breaker", "冲突日志保留期", "回切回滞", "凭据", "缓存容量上限", "D-01~D-15",
+            "DM-08",
+        ])
+        check(dm_three_ok, f"中-2 {label} DM 三层拆分：已确认原则（5 项+数据模型/手机端/主备端点）+ v1 基线（PR #22 v1.0）+ 待细化工程细节", "")
+    check("### 3.4 药盒双模式关系" in req
+          and "已确认原则（2027-01-02 主人确认，已定口径）" in req
+          and "待确认" not in req.split("已确认原则（2027-01-02 主人确认，已定口径）", 1)[1].split("**两种模式与切换关系**", 1)[0],
+          "主人确认的 5 项 + 数据模型/手机端/主备端点列为已确认原则（不在已确认块标待确认）", "")
+    check("已确认原则（2027-01-02 主人确认，已定口径）" in arch
+          and "待确认" not in arch.split("已确认原则（2027-01-02 主人确认，已定口径）", 1)[1].split("**角色与端点**", 1)[0],
+          "architecture 已确认原则块不含待确认标记", "")
+    check("手机端 v1 暂不改" in req and "手机端 v1 暂不改" in arch
+          and "本地云端服务" in req and "companion 内模块" in req
+          and "companion 内模块" in arch,
+          "已确认：本地云端服务=companion 内模块（与 companion/medicine 集成）、手机端 v1 暂不改", "")
     check("### 2.1 药盒与陪伴机器人双模式架构与数据流" in arch and "独立模式" in arch and "陪伴模式" in arch
           and "替代阿里云端角色" in arch and "本地接收" in arch and "本地存储" in arch,
           "architecture §2.1 双模式架构/数据流/Jetson 替代云端角色/本地存储", "")
-    check(all(x in arch for x in ["DM-01", "DM-02", "DM-03", "DM-04", "DM-05", "DM-06", "DM-07"])
+    check(all(x in arch for x in ["DM-01", "DM-02", "DM-03", "DM-04", "DM-05", "DM-06", "DM-07", "DM-08"])
+          and "Q-22" in arch.split("## 7.")[1].split("## 8.")[0]
+          and "Q-21 药盒" not in arch
           and "本期不实现" not in arch,
-          "architecture 双模式待确认清单 DM-01~DM-07；无「本期不实现」残留", "")
-    check("双模式" in mech and "无物理变更" in mech, "mechanical 药盒双模式说明（无物理变更，沿用 Q26）", "")
-    check("双模式" in bom and "无需物理变更" in bom, "bom 药盒双模式说明（无需物理变更，沿用 Q26）", "")
-    check("双模式" in wire and "无新增线束/物理变更" in wire, "wiring 药盒双模式说明（无新增线束/物理变更）", "")
-    check("双模式" in hw_readme and "无需物理变更" in hw_readme, "hardware/README 药盒双模式说明（无需物理变更）", "")
-    check("T-006" in tp and "medicine-box-mqtt-design.md" in tp and "未复制" in tp,
-          "docs/ip/third-party.md 登记内部只读参考 T-006（未入库未复制）", "")
+          "architecture 待确认清单 DM-01~DM-08 与 §7 Q-22 引用；无「本期不实现」残留", "")
+    # 数据模型映射章节（architecture §2.2）
+    check("### 2.2 药盒数据模型映射" in arch and "待与 iot-smart-medicine-box 现有代码/协议核对" in arch
+          and "xiaoyao/medicine" in arch and "v1.x" in arch and "终端开发主导" in arch,
+          "architecture §2.2 数据模型映射草案：对齐 iot-smart-medicine-box、待核对、xiaoyao/medicine v1.x 扩展定位", "")
+    check(all(x in arch for x in ["POST /events", "GET /api/events", "/api/med/confirmed", "/med/upload",
+                                  "medbox/", "drafts", "raw_ocr", "pending.jsonl", "events.jsonl",
+                                  "服药事件", "用药计划", "OCR", "差异清单"]),
+          "architecture §2.2 只读对齐 iot-smart-medicine-box 现有模型（事件/计划/OCR/状态/命令/离线缓存/差异清单）", "")
+    check("双模式" in mech and "无物理变更" in mech and "同步与自动故障转移" in mech,
+          "mechanical 药盒双模式/同步与故障转移说明（软件/云端架构，无物理变更，沿用 Q26）", "")
+    check("双模式" in bom and "无需物理变更" in bom and "同步与自动故障转移" in bom,
+          "bom 药盒双模式/同步与故障转移说明（无需物理变更，沿用 Q26）", "")
+    check("双模式" in wire and "无新增线束/物理变更" in wire and "自动故障转移" in wire,
+          "wiring 药盒双模式/同步与故障转移说明（无新增线束/物理变更）", "")
+    check("双模式" in hw_readme and "无需物理变更" in hw_readme and "自动故障转移" in hw_readme,
+          "hardware/README 药盒双模式/同步与故障转移说明（无需物理变更）", "")
+    # 低-2 引用：T-006 补充指向 PR #22 docs/protocol-medicine.md v1.0；新增 T-007
+    check("T-006" in tp and "medicine-box-mqtt-design.md" in tp and "未复制" in tp
+          and "PR #22" in tp and "docs/protocol-medicine.md" in tp and "v1.0" in tp,
+          "低-2 third-party T-006 补充指向 PR #22 docs/protocol-medicine.md v1.0（未入库未复制）", "")
+    check("T-007" in tp and "iot-smart-medicine-box" in tp and "只读" in tp and "未复制" in tp,
+          "third-party 登记 T-007 iot-smart-medicine-box 仓库只读参考（未复制未入库）", "")
+    check("PR #22" in req.split("### 3.4", 1)[1].split("## 4.", 1)[0]
+          and "docs/protocol-medicine.md" in req and "T-007" in req,
+          "低-2 requirements §3.4 引用 PR #22 与 T-007", "")
+    check("PR #22" in arch.split("### 2.1", 1)[1] and "docs/protocol-medicine.md" in arch and "T-007" in arch,
+          "低-2 architecture §2.1/§2.2 引用 PR #22 与 T-007", "")
+    # 低-1 编号唯一性：Q-20（B12 OTA）、Q-21（B10 云台 CAN 应答）、Q-22（新增项）不撞号；新项位于 Q-19 之后
+    q20 = [l for l in req.splitlines() if l.startswith("| B12 / Q-20") or l.startswith("| Q-20")]
+    q21 = [l for l in req.splitlines() if l.startswith("| B10 / Q-21") or l.startswith("| Q-21")]
+    q22 = [l for l in req.splitlines() if l.startswith("| Q-22")]
+    q19_idx = next((i for i, l in enumerate(req.splitlines()) if l.startswith("| Q-19")), -1)
+    q22_idx = next((i for i, l in enumerate(req.splitlines()) if l.startswith("| Q-22")), -1)
+    check(len(q20) == 1 and len(q21) == 1 and len(q22) == 1 and q19_idx >= 0 and q22_idx > q19_idx
+          and "Q-21（新增）" not in req and "Q-20（新增）" not in req,
+          "低-1 Q 编号唯一（Q-20=B12 OTA、Q-21=B10 云台 CAN 应答、Q-22 新增项在 Q-19 之后）",
+          f"q20={len(q20)} q21={len(q21)} q22={len(q22)} q19={q19_idx} q22idx={q22_idx}")
+    # 低-3 wiring 残留清理 + 变更记录顺序（正文不含变更记录中的历史说明）
+    wire_body = wire.split("## 10. 变更记录")[0]
+    check("4P 信号预留" not in wire_body and "2P/4P 连接器" not in wire_body and "药盒串口（若用）" not in wire_body
+          and "4P/MCU" not in wire_body.replace("无 4P 信号/MCU 扩展接口", ""),
+          "低-3 wiring 正文清理 4P 信号/2P/4P 连接器/药盒串口旧残留（仅 2P 电源 + 外置安装，Q26）", "")
+    check("4P 信号预留" not in bom and "双模式" in bom and "无需物理变更" in bom,
+          "low-3 bom 无 4P 信号预留残留", "")
+    # 变更记录行按版本升序（requirements / architecture / mechanical / bom / wiring / hardware README / concept）
+    def _changelog_versions(text: str) -> list:
+        m = re.search(r"^##\s+\d+\.\s*(?:待确认与)?变更记录\s*$", text, re.M)
+        sec = text[m.end():] if m else ""
+        out = []
+        for l in sec.splitlines():
+            mm = re.match(r"^\|\s*v(\d+(?:\.\d+)*)", l)
+            if mm:
+                out.append(tuple(int(x) for x in mm.group(1).split(".")))
+        return out
+    for label, text in (("requirements", req), ("architecture", arch), ("mechanical", mech),
+                        ("bom", bom), ("wiring", wire), ("hardware README", hw_readme), ("concept", concept)):
+        vs = _changelog_versions(text)
+        check(len(vs) >= 3 and vs == sorted(vs), f"低-3 {label} 变更记录版本升序", f"{vs}")
+    # v1 基线/二期目标态与 PR #22 文件一致性（只读引用，不复制字段）
+    check("plan/set" in req and "plan/state" in req and "reminder/triggered" in req and "reminder/result" in req
+          and "time/sync" in req and "XIAOYAO_REMOTE_TOKEN" in req and "xiaoyao/power*" in req,
+          "v1 基线/二期术语与 PR #22 v1.0 一致（v1 启用主题/预留主题/凭据隔离）", "")
+    check("4P" not in req.split("### 3.4", 1)[1].split("## 4.", 1)[0].replace("4P 信号/串口/MCU 扩展预留", "")
+          .replace("不预留 4P 信号/串口/CAN/MCU 扩展接口", ""),
+          "requirements §3.4 无药盒 4P 信号扩展残留（仅 2P 电源，Q26）", "")
 
     # Markdown 表格/围栏
     md_files = [REPO / "docs/design/requirements.md", REPO / "docs/design/concept.md",

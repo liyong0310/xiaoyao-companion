@@ -1,14 +1,14 @@
-# hardware/3d/ —— 小药「大猩猩」造型 3D 参数化源文件（阶段 6 前置，v0.1.0-r5）
+# hardware/3d/ —— 小药「大猩猩」造型 3D 参数化源文件（阶段 6 前置，v0.1.0-r6）
 
 | 项目 | 内容 |
 |---|---|
 | 文档编号 | XY-HW-3D-001 |
-| 版本 | v0.1.0-r5（初稿，参数化 OpenSCAD 源文件；已用 OpenSCAD 2021.01 渲染验证全部 12 个 .scad，11 个零件导出 STL 成功；已回填 Q23/Q26/Q27：底盘下视防跌落 1 孔） |
+| 版本 | v0.1.0-r6（初稿，参数化 OpenSCAD 源文件；已用 OpenSCAD 2021.01 渲染验证全部 12 个 .scad，11 个零件导出 STL 成功；已回填 Q23/Q26/Q27：底盘下视防跌落 1 孔；r6 仅文档/自检同步（药盒同步与故障转移 + 复审中-1/中-2/低-1~3），**无几何变更**） |
 | 日期 | 2027-01-02 |
 | 负责方 | 「外观与版权」bot |
 | 造型 | 原创拟人化「大猩猩」形象（主人 2027-01-02 最终决定；此前方案作废） |
 | 版权标注 | **内部资料，保留所有权利**（主人 2027-01-02 确认 A8） |
-| 关联文档 | `docs/design/requirements.md` v0.8、`docs/design/concept.md` v0.7、`docs/design/mechanical.md` v0.7、`hardware/bom.md` v0.6、`hardware/wiring.md` v0.4、`docs/ip/third-party.md` |
+| 关联文档 | `docs/design/requirements.md` v0.9、`docs/design/architecture.md` v0.7、`docs/design/concept.md` v0.8、`docs/design/mechanical.md` v0.8、`hardware/bom.md` v0.7、`hardware/wiring.md` v0.5、`docs/ip/third-party.md` |
 
 > **重要说明（如实标注）**
 > - 本目录交付的是**文本可版本化的 OpenSCAD 参数化源文件（.scad）**，**不是** STL/STEP 大二进制，也**没有**在仓库中放 STL/3MF 成品。
@@ -103,10 +103,10 @@ hardware/3d/
 ### 6.1.1 自检脚本（解析 .scad 实际几何 + 可选 OpenSCAD CLI 渲染）
 
 - 脚本：`hardware/3d/tools/check_scad_geometry.py`（纯 Python；内置轻量 OpenSCAD 子集解释器：module/for/if/赋值、translate/rotate/scale、union/difference/hull、cube/cylinder/sphere/rbox/rprism 与同文件模块调用；可选调用 OpenSCAD CLI 实际渲染）。
-- 运行（不启用 CLI，141 项）：`python hardware/3d/tools/check_scad_geometry.py`
-- 运行（启用 OpenSCAD CLI，155 项）：`python hardware/3d/tools/check_scad_geometry.py --openscad "<openscad 可执行文件路径>"`（如便携版 `%LOCALAPPDATA%\openscad-portable\zipapp\openscad-2021.01\openscad.com`，或设置 `OPENSCAD_BIN` / PATH 中的 `openscad.com`）。
-- 当前结果：**无 CLI 141 项通过 / 0 失败；启用 OpenSCAD 2021.01 后 155 项通过 / 0 失败**（r5 后新增 9 项药盒双模式/文档同步检查；STL 表为 r5 渲染结果，几何未变）。
-- 几何检查内容（全部由解析出的 CSG/几何计算，不硬编码恒真断言）：12 个 `.scad` 括号平衡与解析；底盘 29 个孔/槽（25 圆孔 + 4 槽）的 2D 壁厚/障碍/孔位（最小壁厚 5.18mm；MCU 孔 (33/93,±18)、MCU 板框 x28..98 与托盘前壁/安装耳净距 13/2mm、星型地孔 (-100,50)、ToF 孔 (135,±90)/(98,32)、电池过线孔 (21/-115,50)、Q27 下视仅 1 孔 (112,−55) Ø14）；电池托盘 120×60×74（顶 z=103）、温度过孔贯通前壁；腹部药仓托盘/翻盖 CSG 三维干涉与 0..100° 翻转扫描（6766 采样点 0 侵入、净空 0.5mm/5mm 交错）；ESP32 仓铜柱孔不共面、内角螺柱/盖板孔 (±31.5,±26.5) 距圆角 6.0mm；长臂手部同心/壁厚、肩孔贯通；小件包围盒 z_min=0、电机支架底板螺钉头间隙 2.8mm、立板卡箍孔 x=±22 与加强筋内侧间隙 0.8mm（旧 x=±24 干涉 -1.2mm）、线夹开口 2.83mm/边距 1.9mm；face-gimbal 基座 OD99.3@z330（单边间隙 0.35mm）；以及跨文档一致性（急停/喇叭/仓位置、俯视图左右、README/版本、BOM-001 尺寸、mechanical §2.1 方向、急停待确认残留、PR #21 口径、**Q23/Q26/Q27 确认回填（STM32G431RBT6、云台独立控制器、药盒独立设备外置电池供电无 MCU 扩展接口、避障 ToF+超声前向 3 路+下视 1 路、D_stop=300mm/D_slow=500mm）**、**药盒双模式架构关系（requirements §3.4 / architecture §2.1：独立模式→阿里云默认 / 陪伴模式→Jetson 替代云端、本地存储/查询/提醒、DM-01~DM-07 待确认）**、Markdown 表格/围栏）。
+- 运行（不启用 CLI，167 项）：`python hardware/3d/tools/check_scad_geometry.py`
+- 运行（启用 OpenSCAD CLI，181 项）：`python hardware/3d/tools/check_scad_geometry.py --openscad "<openscad 可执行文件路径>"`（如便携版 `%LOCALAPPDATA%\openscad-portable\zipapp\openscad-2021.01\openscad.com`，或设置 `OPENSCAD_BIN` / PATH 中的 `openscad.com`）。
+- 当前结果：**无 CLI 167 项通过 / 0 失败；启用 OpenSCAD 2021.01 后 181 项通过 / 0 失败**（r6 新增药盒同步/自动故障转移/已确认 5 项口径/数据模型映射/v1 基线分期/DM 三层拆分/编号与引用检查；STL 表为 r5 渲染结果，r6 无几何变更、未重渲染）。
+- 几何检查内容（全部由解析出的 CSG/几何计算，不硬编码恒真断言）：12 个 `.scad` 括号平衡与解析；底盘 29 个孔/槽（25 圆孔 + 4 槽）的 2D 壁厚/障碍/孔位（最小壁厚 5.18mm；MCU 孔 (33/93,±18)、MCU 板框 x28..98 与托盘前壁/安装耳净距 13/2mm、星型地孔 (-100,50)、ToF 孔 (135,±90)/(98,32)、电池过线孔 (21/-115,50)、Q27 下视仅 1 孔 (112,−55) Ø14）；电池托盘 120×60×74（顶 z=103）、温度过孔贯通前壁；腹部药仓托盘/翻盖 CSG 三维干涉与 0..100° 翻转扫描（6766 采样点 0 侵入、净空 0.5mm/5mm 交错）；ESP32 仓铜柱孔不共面、内角螺柱/盖板孔 (±31.5,±26.5) 距圆角 6.0mm；长臂手部同心/壁厚、肩孔贯通；小件包围盒 z_min=0、电机支架底板螺钉头间隙 2.8mm、立板卡箍孔 x=±22 与加强筋内侧间隙 0.8mm（旧 x=±24 干涉 -1.2mm）、线夹开口 2.83mm/边距 1.9mm；face-gimbal 基座 OD99.3@z330（单边间隙 0.35mm）；以及跨文档一致性（急停/喇叭/仓位置、俯视图左右、README/版本、BOM-001 尺寸、mechanical §2.1 方向、急停待确认残留、PR #21 口径、**Q23/Q26/Q27 确认回填（STM32G431RBT6、云台独立控制器、药盒独立设备外置电池供电无 MCU 扩展接口、避障 ToF+超声前向 3 路+下视 1 路、D_stop=300mm/D_slow=500mm）**、**药盒双模式/同步与自动故障转移（requirements §3.4 / architecture §2.1/§2.2：独立模式→阿里云默认 / 陪伴模式→Jetson 替代云端；v1 基线 PR #22 `docs/protocol-medicine.md` v1.0 vs 二期目标态分期；主人已确认 5 项：双向同步按最新 ts 取胜+脱敏冲突日志、失联恢复自动回切阿里云主端点、连续 3 次失败或约 10~30s 超时可配自动切备端点、离线缓存≥7 天 FIFO 按 msgId 幂等去重连上陪伴机器人即增量补传、本地云端为 companion 内模块；数据模型优先复用/对齐 iot-smart-medicine-box 现有 Flask+MQTT 模型；手机端 v1 暂不改；数据模型映射草案；DM-01~DM-08 三层拆分：已确认原则 / v1 基线 / 待细化工程细节）**、**编号/引用/残留（Q-22 唯一性、T-006→PR #22、T-007、wiring 无 4P 信号/2P/4P 残留、变更记录升序）**、Markdown 表格/围栏）。
 - 局限：轻量解释器忽略 `rbox/rprism` 圆角（按包围盒处理）、`hull` 按并集近似；**以下 OpenSCAD 渲染与 STL 实测为最终判据**。
 
 ### 6.1.2 OpenSCAD 2021.01 实际渲染结果（12 个 .scad）
@@ -156,3 +156,4 @@ hardware/3d/
 | v0.1.0-r3 | 2027-01-02 | **OpenSCAD 2021.01 渲染验证**：官方便携版（winget 安装器取消 0x800704c7 后改 zip）逐个渲染全部 12 个 `.scad`，11 个零件 rc=0 导出 STL 成功（约 12.2MB，临时目录不入库），`params.scad` 为空预期；STL 切片/射线/布尔核对 36 项全过（含高-1 旧几何对照 124KB 非空 vs 新几何 empty）；渲染验证中发现 MCU x=60 与托盘安装耳 1×2mm 交叠，调整为 x=63（板框 28..98，孔 33/93），板框-耳净距 2mm；自检脚本新增可选 `--openscad` CLI 渲染校验（130 项全过；无 CLI 116 项全过）；README/文档版本同步，SCAD 头注释更新为已渲染验证 | 外观与版权 |
 | v0.1.0-r4 | 2027-01-02 | 第三轮复审修订：清理 README 宿主机个人绝对路径（改为 `%LOCALAPPDATA%` / `<openscad 可执行文件路径>`）；删除重复的 `## 7. 版权与合规记录` 标题；`xiaoyao-small-parts` 电机支架立板卡箍孔由 x=±24 内收至 x=±22（下排螺钉头与加强筋内侧 x=±26 间隙 0.8mm，原重叠 1.2mm），自检脚本补查该干涉（117 项无 CLI / 131 项含 OpenSCAD 全过），重新渲染 small-parts STL 882,039B（原 881,886B，bbox 不变） | 外观与版权 |
 | v0.1.0-r5 | 2027-01-02 | **回填主人确认 Q27（及 Q23/Q26 文档同步）**：`params.scad`/`xiaoyao-chassis-lower` 下视防跌落由 4 孔改为 **1 孔 (x=112, y=−55, Ø14)**（对应 Q27「前向 3 路 + 下视 1 路」）；OpenSCAD 2021.01 重渲染 chassis STL 955,637B / 5,732 面（原 1,054,517B / 6,320 面，bbox 不变），STL 切片复检 25 孔全空、最小壁厚 6.40mm；自检脚本新增 Q23/Q26/Q27 与单下视孔检查（无 CLI 132 项 / 含 OpenSCAD 146 项全过）；同步 requirements v0.7 / mechanical v0.6 / bom v0.5 / wiring v0.3 | 外观与版权 |
+| v0.1.0-r6 | 2027-01-02 | **文档与自检同步（无几何变更、未重渲染；STL 表仍为 r5 结果）**：合并主人 2027-01-02「同步与自动故障转移」+ 主人确认 5 项设计点（双向同步最新 ts 取胜+脱敏冲突日志、失联恢复自动回切阿里云主端点、连续 3 次失败或约 10~30s 超时可配自动切备端点、离线缓存≥7 天 FIFO 按 msgId 幂等去重连上陪伴机器人即增量补传、本地云端为 companion 内模块）+ 数据模型路线/手机端 v1 暂不改/主备端点 + PR #20 增量复审中-1/中-2/低-1~3；自检脚本新增 v1 基线/二期目标态分期、DM 三层拆分（已确认原则 / v1 基线 / 待细化工程细节）、数据模型映射（§2.2）、Q-22 编号唯一性、T-006→PR #22 / T-007、wiring 无 4P/2P/4P 残留、变更记录升序、版本同步检查；同步 requirements v0.9 / architecture v0.7 / concept v0.8 / mechanical v0.8 / bom v0.7 / wiring v0.5 | 外观与版权 |
