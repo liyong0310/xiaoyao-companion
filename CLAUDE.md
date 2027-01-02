@@ -5,6 +5,8 @@
 陪伴独居老人的智能机器人：M260C 硬件唤醒词「小药小药」+ 本地语音识别（`arecord` + VAD + `faster-whisper`）+ 语音对话（在线 DeepSeek / 离线 Ollama 自动切换）+ 本地离线 VITS 语音播报（`sherpa-onnx`）。
 
 > 注：用药提醒与云端 MQTT/后端联动属于与 `iot-smart-medicine-box` 的后续集成规划，当前仓库代码暂未包含相关实现。
+>
+> 当前已规划移动底盘、云台摄像头自动跟踪、手机远程接管、ESP32 远程开机（继电器按电源键）等硬件阶段。
 
 ## 代码结构
 
@@ -19,6 +21,8 @@
 | `tests/` | 纯离线 `pytest` 单元测试（无硬件依赖） |
 | `requirements.txt` / `README.md` | Python 依赖声明与使用文档 |
 | mobile/ | 手机端 Flutter APP（远程控制 + 摄像头监控），归「手机端开发」bot 负责，仅该目录归其修改 |
+| `firmware/` | 嵌入式固件与硬件接口文档（底盘 MCU、云台舵机、ESP32 继电器远程开机等），归「硬件嵌入式」bot 负责，仅该目录归其修改 |
+| `hardware/`、`docs/design/`、`docs/ip/` | 外观与内部结构设计、硬件搭建/BOM/接线/3D 打印文档与版权合规，归「外观与版权」bot 负责，仅这些目录归其修改 |
 
 ## 运行
 
