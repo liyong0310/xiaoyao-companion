@@ -12,9 +12,13 @@ static void gimbal_zero(xf_gimbal_t *g)
     }
 }
 
-static int32_t gimbal_abs(int32_t v)
+static uint32_t gimbal_abs(int32_t v)
 {
-    return (v < 0) ? -v : v;
+    /* 避免 abs(INT32_MIN) 溢出 UB */
+    if (v < 0) {
+        return (uint32_t)(-(v + 1)) + 1u;
+    }
+    return (uint32_t)v;
 }
 
 static void gimbal_emit(xf_gimbal_t *g, uint8_t code, uint8_t detail, uint16_t arg, uint32_t now_ms)
@@ -45,6 +49,8 @@ static void gimbal_latch_estop(xf_gimbal_t *g, uint8_t source_bit, uint8_t detai
     g->state = XF_GSTATE_ESTOP_LATCHED;
     g->target_pan_ddeg = g->actual_pan_ddeg;
     g->target_tilt_ddeg = g->actual_tilt_ddeg;
+    g->pan_step_frac = 0u;
+    g->tilt_step_frac = 0u;
     g->cmd_speed_ddeg_s = 0;
     g->torque_enabled = true; /* B5：急停锁存保持位置、不卸力 */
     if (newly) {
@@ -63,25 +69,40 @@ static void gimbal_latch_fault(xf_gimbal_t *g, uint8_t cause_bit, uint8_t fault_
     }
     g->target_pan_ddeg = g->actual_pan_ddeg;
     g->target_tilt_ddeg = g->actual_tilt_ddeg;
+    g->pan_step_frac = 0u;
+    g->tilt_step_frac = 0u;
     g->cmd_speed_ddeg_s = 0;
     g->torque_enabled = true; /* 保持位置，不卸力 */
     gimbal_emit(g, event_code, detail, arg, now_ms);
 }
 
-/* 朝目标角按速度上限推进（0.1°/s * ms / 1000）；到达返回 true */
-static bool gimbal_step_axis(int16_t *actual, int16_t target, uint16_t speed_ddeg_s, uint32_t dt)
+/*
+ * 朝目标角按速度上限推进（0.1°/s * ms / 1000）；到达返回 true。
+ * 使用 *frac（0..999）累积小数余数并用 uint64_t 计算，保证 dt=1ms / 低速时也能按
+ * 累计时间正确步进（不会因单次 max_step 恒为 0 而失速并误触归零超时）。
+ */
+static bool gimbal_step_axis(int16_t *actual, int16_t target, uint16_t speed_ddeg_s, uint32_t dt,
+                             uint32_t *frac)
 {
     int32_t delta = (int32_t)target - (int32_t)(*actual);
-    uint32_t max_step = ((uint32_t)speed_ddeg_s * dt) / 1000u;
-    int32_t adelta = gimbal_abs(delta);
-    if (adelta == 0) {
+    uint32_t adelta;
+    uint64_t acc;
+    uint32_t max_step;
+
+    if (delta == 0) {
+        *frac = 0u;
         return true;
     }
+    adelta = gimbal_abs(delta);
+    acc = (uint64_t)(*frac) + (uint64_t)speed_ddeg_s * (uint64_t)dt;
+    max_step = (uint32_t)(acc / 1000u);
+    *frac = (uint32_t)(acc % 1000u);
     if (max_step == 0u) {
         return false;
     }
-    if ((uint32_t)adelta <= max_step) {
+    if (adelta <= max_step) {
         *actual = target;
+        *frac = 0u;
         return true;
     }
     if (delta > 0) {
@@ -89,7 +110,11 @@ static bool gimbal_step_axis(int16_t *actual, int16_t target, uint16_t speed_dde
     } else {
         *actual = (int16_t)((int32_t)(*actual) - (int32_t)max_step);
     }
-    return (*actual == target);
+    if (*actual == target) {
+        *frac = 0u;
+        return true;
+    }
+    return false;
 }
 
 void xf_gimbal_init(xf_gimbal_t *g, uint32_t now_ms)
@@ -119,6 +144,7 @@ void xf_gimbal_boot_complete(xf_gimbal_t *g, uint32_t now_ms)
         return;
     }
     g->last_valid_rx_ms = now_ms;
+    g->last_tick_ms = now_ms;
     if (g->state == XF_GSTATE_BOOT) {
         if (g->physical_estop_active) {
             g->estop_state |= XF_ESTOP_SRC_PHYSICAL;
@@ -201,18 +227,28 @@ void xf_gimbal_report_servo_fault(xf_gimbal_t *g, uint8_t servo_id, uint16_t cod
 
 void xf_gimbal_clear_fault_cause(xf_gimbal_t *g, uint8_t cause_bit)
 {
+    uint8_t clear_mask = 0u;
     if (g == 0) {
         return;
     }
+    /* 按位清除：支持一次传入多个原因位（如 BLOCKED|LIMIT） */
     g->fault_cause_mask &= (uint8_t)(~cause_bit);
-    if (cause_bit == XF_GCAUSE_BLOCKED || cause_bit == XF_GCAUSE_LIMIT) {
-        g->fault_flags &= (uint8_t)(~(XF_GFAULT_BLOCKED | XF_GFAULT_LIMIT));
+
+    if (cause_bit & (XF_GCAUSE_BLOCKED | XF_GCAUSE_LIMIT)) {
+        clear_mask |= (uint8_t)(XF_GFAULT_BLOCKED | XF_GFAULT_LIMIT);
     }
-    if (cause_bit == XF_GCAUSE_SERVO) {
-        g->fault_flags &= (uint8_t)(~XF_GFAULT_SERVO);
+    if (cause_bit & XF_GCAUSE_SERVO) {
+        clear_mask |= XF_GFAULT_SERVO;
     }
-    if (cause_bit == XF_GCAUSE_HOME_FAILED) {
-        g->fault_flags &= (uint8_t)(~XF_GFAULT_HOME_FAILED);
+    if (cause_bit & XF_GCAUSE_HOME_FAILED) {
+        clear_mask |= XF_GFAULT_HOME_FAILED;
+    }
+
+    /* FAULT_LATCHED / ESTOP_LATCHED 下保留故障指示直到 CLEAR_ESTOP；
+     * 仅 BLOCKED_LIMIT/IDLE_HOLD 等未锁存态才同步清除 fault_flags 与锁存位。 */
+    if (g->state != XF_GSTATE_FAULT_LATCHED && g->state != XF_GSTATE_ESTOP_LATCHED) {
+        g->fault_flags &= (uint8_t)(~clear_mask);
+        g->fault_latch_bits &= (uint8_t)(~clear_mask);
     }
     if (g->state == XF_GSTATE_BLOCKED_LIMIT && g->fault_cause_mask == 0u) {
         /* 障碍已消除：退出 BLOCKED_LIMIT 回到保持态，仍需新的目标角度指令才运动 */
@@ -243,6 +279,8 @@ void xf_gimbal_tick(xf_gimbal_t *g, uint32_t now_ms)
             g->state = XF_GSTATE_LOST_HOLD;
             g->target_pan_ddeg = g->actual_pan_ddeg;
             g->target_tilt_ddeg = g->actual_tilt_ddeg;
+            g->pan_step_frac = 0u;
+            g->tilt_step_frac = 0u;
             g->cmd_speed_ddeg_s = 0;
             g->fault_flags |= XF_GFAULT_COMM_LOST;
             g->torque_enabled = true;
@@ -257,6 +295,8 @@ void xf_gimbal_tick(xf_gimbal_t *g, uint32_t now_ms)
             g->state = XF_GSTATE_LOST_HOLD;
             g->target_pan_ddeg = g->actual_pan_ddeg;
             g->target_tilt_ddeg = g->actual_tilt_ddeg;
+            g->pan_step_frac = 0u;
+            g->tilt_step_frac = 0u;
             g->cmd_speed_ddeg_s = 0;
             g->fault_flags |= XF_GFAULT_COMM_LOST;
             g->torque_enabled = true;
@@ -292,8 +332,8 @@ void xf_gimbal_tick(xf_gimbal_t *g, uint32_t now_ms)
             speed = g->max_speed_ddeg_s;
         }
     }
-    arrived_pan = gimbal_step_axis(&g->actual_pan_ddeg, g->target_pan_ddeg, speed, dt);
-    arrived_tilt = gimbal_step_axis(&g->actual_tilt_ddeg, g->target_tilt_ddeg, speed, dt);
+    arrived_pan = gimbal_step_axis(&g->actual_pan_ddeg, g->target_pan_ddeg, speed, dt, &g->pan_step_frac);
+    arrived_tilt = gimbal_step_axis(&g->actual_tilt_ddeg, g->target_tilt_ddeg, speed, dt, &g->tilt_step_frac);
 
     if (arrived_pan && arrived_tilt) {
         if (g->state == XF_GSTATE_HOMING) {
@@ -312,7 +352,7 @@ void xf_gimbal_tick(xf_gimbal_t *g, uint32_t now_ms)
 xf_result_t xf_gimbal_handle_frame(xf_gimbal_t *g, const xf_frame_t *f, uint32_t now_ms, xf_ack_reply_t *ack)
 {
     if (g == 0 || f == 0) {
-        return XF_RES_UNSUPPORTED;
+        return XF_RES_INVALID_ARG;
     }
     if (ack != 0) {
         ack->expect_ack = false;
@@ -473,6 +513,8 @@ xf_result_t xf_gimbal_handle_frame(xf_gimbal_t *g, const xf_frame_t *f, uint32_t
         }
         g->target_pan_ddeg = g->actual_pan_ddeg;
         g->target_tilt_ddeg = g->actual_tilt_ddeg;
+        g->pan_step_frac = 0u;
+        g->tilt_step_frac = 0u;
         g->cmd_speed_ddeg_s = 0;
         g->state = XF_GSTATE_IDLE_HOLD;
         g->last_valid_rx_ms = now_ms;
@@ -524,7 +566,7 @@ xf_result_t xf_gimbal_handle_frame(xf_gimbal_t *g, const xf_frame_t *f, uint32_t
 xf_result_t xf_gimbal_local_clear_estop(xf_gimbal_t *g, uint8_t confirm, uint32_t now_ms)
 {
     if (g == 0) {
-        return XF_RES_UNSUPPORTED;
+        return XF_RES_INVALID_ARG;
     }
     if (confirm != 0xA5u) {
         return XF_RES_REJECTED_CONFIRM;

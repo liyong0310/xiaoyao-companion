@@ -66,6 +66,19 @@ void xf_ota_init(xf_ota_t *o, uint32_t now_ms, uint32_t current_version_code,
     o->max_image_size = (max_image_size == 0u) ? XF_OTA_MAX_IMAGE_SIZE_DEFAULT : max_image_size;
     o->storage = storage;
     o->storage_cap = storage_cap;
+    /* fail-closed 默认值：未显式配置校验钩子/关闭校验前，任何镜像都无法通过 OTA_END */
+    o->require_sha256 = true;
+    o->require_signature = true;
+}
+
+void xf_ota_set_sha256(xf_ota_t *o, bool required, xf_ota_sha256_verify_fn fn, void *ctx)
+{
+    if (o == 0) {
+        return;
+    }
+    o->require_sha256 = required;
+    o->sha256_verify = fn;
+    o->sha256_ctx = ctx;
 }
 
 void xf_ota_set_signature(xf_ota_t *o, bool required, xf_ota_sig_verify_fn fn, void *ctx)
@@ -118,8 +131,18 @@ static xf_result_t ota_handle_begin(xf_ota_t *o, const xf_frame_t *f, uint32_t n
         ota_set_ack(ack, f->cmd, XF_RES_BUSY, XF_OTA_RES_ERR_BUSY);
         return XF_RES_BUSY;
     }
+    if (o->storage == 0 || o->storage_cap == 0u) {
+        /* 无被动槽可用：拒收且不得置 busy */
+        ota_set_ack(ack, f->cmd, XF_RES_FAILED, XF_OTA_RES_ERR_FLASH);
+        return XF_RES_FAILED;
+    }
     if (m.image_size == 0u || m.image_size > o->max_image_size ||
-        (o->storage != 0 && m.image_size > o->storage_cap)) {
+        m.image_size > o->storage_cap) {
+        ota_set_ack(ack, f->cmd, XF_RES_REJECTED_RANGE, XF_OTA_RES_ERR_SIZE);
+        return XF_RES_REJECTED_RANGE;
+    }
+    if ((o->require_sha256 || o->require_signature) && m.image_size <= XF_OTA_TRAILER_SIZE) {
+        /* 要求校验时必须包含 112 字节清单尾部且至少 1 字节 payload */
         ota_set_ack(ack, f->cmd, XF_RES_REJECTED_RANGE, XF_OTA_RES_ERR_SIZE);
         return XF_RES_REJECTED_RANGE;
     }
@@ -151,15 +174,23 @@ static xf_result_t ota_handle_data(xf_ota_t *o, const xf_frame_t *f, uint32_t no
         ota_set_ack(ack, f->cmd, XF_RES_REJECTED_STATE, XF_OTA_RES_ERR_STATE);
         return XF_RES_REJECTED_STATE;
     }
+    if (chunk_len == 0u) {
+        /* 防御：空数据块既不写入也不刷新超时 */
+        ota_set_ack(ack, f->cmd, XF_RES_REJECTED_RANGE, XF_OTA_RES_ERR_SIZE);
+        return XF_RES_REJECTED_RANGE;
+    }
     if (offset != o->bytes_received) {
         ota_set_ack(ack, f->cmd, XF_RES_REJECTED_RANGE, XF_OTA_RES_ERR_OFFSET);
         return XF_RES_REJECTED_RANGE;
     }
-    if ((uint32_t)chunk_len > (o->image_size - o->bytes_received)) {
+    if (o->bytes_received > o->image_size ||
+        (uint32_t)chunk_len > (o->image_size - o->bytes_received)) {
         ota_set_ack(ack, f->cmd, XF_RES_REJECTED_RANGE, XF_OTA_RES_ERR_SIZE);
         return XF_RES_REJECTED_RANGE;
     }
-    if (o->storage == 0 || offset + (uint32_t)chunk_len > o->storage_cap) {
+    if (o->storage == 0 || offset > o->storage_cap ||
+        (uint32_t)chunk_len > (o->storage_cap - offset)) {
+        /* 使用减法判断上界，避免 offset + chunk_len 的 uint32 回绕绕过检查 */
         ota_set_state(o, XF_OTA_STATE_FAILED, XF_OTA_RES_ERR_FLASH);
         ota_set_ack(ack, f->cmd, XF_RES_FAILED, XF_OTA_RES_ERR_FLASH);
         return XF_RES_FAILED;
@@ -214,26 +245,91 @@ static xf_result_t ota_handle_end(xf_ota_t *o, const xf_frame_t *f, uint32_t now
         ota_set_ack(ack, f->cmd, XF_RES_FAILED, XF_OTA_RES_ERR_VERSION);
         return XF_RES_FAILED;
     }
-    if (o->sig_verify != 0) {
-        if (!o->sig_verify(o->storage, o->image_size, o->sig_ctx)) {
+    if (o->require_sha256 || o->require_signature) {
+        const uint8_t *trailer;
+        const uint8_t *payload;
+        uint32_t payload_size;
+        uint32_t trailer_magic;
+        uint32_t trailer_version_code;
+        uint32_t trailer_payload_size;
+        uint8_t trailer_version;
+        uint8_t hash_alg;
+        uint8_t sig_alg;
+        uint8_t reserved;
+
+        if (o->image_size <= XF_OTA_TRAILER_SIZE) {
             ota_set_state(o, XF_OTA_STATE_FAILED, XF_OTA_RES_ERR_SIGNATURE);
             ota_set_ack(ack, f->cmd, XF_RES_FAILED, XF_OTA_RES_ERR_SIGNATURE);
             return XF_RES_FAILED;
         }
-    } else if (o->require_signature) {
-        ota_set_state(o, XF_OTA_STATE_FAILED, XF_OTA_RES_ERR_SIGNATURE);
-        ota_set_ack(ack, f->cmd, XF_RES_FAILED, XF_OTA_RES_ERR_SIGNATURE);
-        return XF_RES_FAILED;
+        payload = o->storage;
+        payload_size = o->image_size - XF_OTA_TRAILER_SIZE;
+        trailer = o->storage + payload_size;
+        trailer_magic = xf_get_u32_le(&trailer[XF_OTA_TRAILER_OFF_MAGIC]);
+        trailer_version = trailer[XF_OTA_TRAILER_OFF_VERSION];
+        hash_alg = trailer[XF_OTA_TRAILER_OFF_HASH_ALG];
+        sig_alg = trailer[XF_OTA_TRAILER_OFF_SIG_ALG];
+        reserved = trailer[XF_OTA_TRAILER_OFF_RESERVED];
+        trailer_version_code = xf_get_u32_le(&trailer[XF_OTA_TRAILER_OFF_FW_VER]);
+        trailer_payload_size = xf_get_u32_le(&trailer[XF_OTA_TRAILER_OFF_PAYLOAD]);
+
+        if (trailer_magic != XF_OTA_TRAILER_MAGIC || trailer_version != XF_OTA_TRAILER_VERSION ||
+            reserved != 0u || trailer_payload_size != payload_size ||
+            hash_alg != XF_OTA_HASH_ALG_SHA256 ||
+            (sig_alg != XF_OTA_SIG_ALG_NONE && sig_alg != XF_OTA_SIG_ALG_ED25519 &&
+             sig_alg != XF_OTA_SIG_ALG_ECDSA_P256)) {
+            ota_set_state(o, XF_OTA_STATE_FAILED, XF_OTA_RES_ERR_SIGNATURE);
+            ota_set_ack(ack, f->cmd, XF_RES_FAILED, XF_OTA_RES_ERR_SIGNATURE);
+            return XF_RES_FAILED;
+        }
+        if (trailer_version_code != m.fw_version_code) {
+            /* 清单版本与 OTA_END 提交版本不一致 */
+            ota_set_state(o, XF_OTA_STATE_FAILED, XF_OTA_RES_ERR_VERSION);
+            ota_set_ack(ack, f->cmd, XF_RES_FAILED, XF_OTA_RES_ERR_VERSION);
+            return XF_RES_FAILED;
+        }
+        if (o->require_signature && sig_alg == XF_OTA_SIG_ALG_NONE) {
+            ota_set_state(o, XF_OTA_STATE_FAILED, XF_OTA_RES_ERR_SIGNATURE);
+            ota_set_ack(ack, f->cmd, XF_RES_FAILED, XF_OTA_RES_ERR_SIGNATURE);
+            return XF_RES_FAILED;
+        }
+        if (o->sha256_verify != 0) {
+            if (!o->sha256_verify(payload, payload_size, &trailer[XF_OTA_TRAILER_OFF_SHA256], o->sha256_ctx)) {
+                ota_set_state(o, XF_OTA_STATE_FAILED, XF_OTA_RES_ERR_SIGNATURE);
+                ota_set_ack(ack, f->cmd, XF_RES_FAILED, XF_OTA_RES_ERR_SIGNATURE);
+                return XF_RES_FAILED;
+            }
+        } else if (o->require_sha256) {
+            ota_set_state(o, XF_OTA_STATE_FAILED, XF_OTA_RES_ERR_SIGNATURE);
+            ota_set_ack(ack, f->cmd, XF_RES_FAILED, XF_OTA_RES_ERR_SIGNATURE);
+            return XF_RES_FAILED;
+        }
+        if (o->sig_verify != 0) {
+            if (!o->sig_verify(payload, payload_size, &trailer[XF_OTA_TRAILER_OFF_SHA256],
+                               &trailer[XF_OTA_TRAILER_OFF_SIGNATURE], sig_alg, o->sig_ctx)) {
+                ota_set_state(o, XF_OTA_STATE_FAILED, XF_OTA_RES_ERR_SIGNATURE);
+                ota_set_ack(ack, f->cmd, XF_RES_FAILED, XF_OTA_RES_ERR_SIGNATURE);
+                return XF_RES_FAILED;
+            }
+        } else if (o->require_signature) {
+            ota_set_state(o, XF_OTA_STATE_FAILED, XF_OTA_RES_ERR_SIGNATURE);
+            ota_set_ack(ack, f->cmd, XF_RES_FAILED, XF_OTA_RES_ERR_SIGNATURE);
+            return XF_RES_FAILED;
+        }
     }
 
     ota_set_state(o, XF_OTA_STATE_READY_TO_APPLY, XF_OTA_RES_OK);
     ota_set_state(o, XF_OTA_STATE_APPLYING, XF_OTA_RES_OK);
-    if (o->flash_apply != 0) {
-        if (!o->flash_apply(o->storage, o->image_size, o->flash_ctx)) {
-            ota_set_state(o, XF_OTA_STATE_FAILED, XF_OTA_RES_ERR_FLASH);
-            ota_set_ack(ack, f->cmd, XF_RES_FAILED, XF_OTA_RES_ERR_FLASH);
-            return XF_RES_FAILED;
-        }
+    if (o->flash_apply == 0) {
+        /* 生产构建必须提供被动槽写入实现：缺失即拒绝，不静默放行 */
+        ota_set_state(o, XF_OTA_STATE_FAILED, XF_OTA_RES_ERR_FLASH);
+        ota_set_ack(ack, f->cmd, XF_RES_FAILED, XF_OTA_RES_ERR_FLASH);
+        return XF_RES_FAILED;
+    }
+    if (!o->flash_apply(o->storage, o->image_size, o->flash_ctx)) {
+        ota_set_state(o, XF_OTA_STATE_FAILED, XF_OTA_RES_ERR_FLASH);
+        ota_set_ack(ack, f->cmd, XF_RES_FAILED, XF_OTA_RES_ERR_FLASH);
+        return XF_RES_FAILED;
     }
     o->target_version_code = m.fw_version_code;
     o->progress_pct = 100u;
@@ -258,6 +354,10 @@ static xf_result_t ota_handle_abort(xf_ota_t *o, const xf_frame_t *f, xf_ack_rep
     }
     ota_set_state(o, XF_OTA_STATE_FAILED, XF_OTA_RES_ERR_ABORTED);
     o->pending_reboot = false;
+    /* 中止后清空进度与接收计数，状态回报不残留半截进度 */
+    o->progress_pct = 0u;
+    o->bytes_received = 0u;
+    o->running_crc = xf_crc32_init();
     ota_set_ack(ack, f->cmd, XF_RES_OK, 0u);
     return XF_RES_OK;
 }
@@ -272,7 +372,7 @@ xf_result_t xf_ota_handle_frame(xf_ota_t *o, const xf_frame_t *f, uint32_t now_m
         ack->ack.detail = 0;
     }
     if (o == 0 || f == 0) {
-        return XF_RES_UNSUPPORTED;
+        return XF_RES_INVALID_ARG;
     }
     cmd = ota_normalize_cmd(f->cmd);
     switch (cmd) {

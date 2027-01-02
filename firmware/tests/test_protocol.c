@@ -93,6 +93,8 @@ static const uart_vector_t k_uart_vectors[] = {
 };
 
 #define UART_VECTOR_COUNT ((int)(sizeof(k_uart_vectors) / sizeof(k_uart_vectors[0])))
+/* 编译期断言（不计入运行时断言数）：契约至少 36 条 UART 示例向量，含 12 条以上短帧 */
+typedef char xf_uart_vector_count_check[(UART_VECTOR_COUNT >= 36) ? 1 : -1];
 
 void test_crc_and_uart_frames(void)
 {
@@ -113,7 +115,6 @@ void test_crc_and_uart_frames(void)
     XF_CHECK(xf_crc16_ccitt_false(check, 0) == 0xFFFFu);
 
     /* 所有 UART 示例帧：编码逐字节匹配 + 解码往返 */
-    XF_CHECK(UART_VECTOR_COUNT >= 12);
     for (i = 0; i < UART_VECTOR_COUNT; ++i) {
         const uart_vector_t *v = &k_uart_vectors[i];
         uint8_t payload[64];
@@ -285,7 +286,7 @@ void test_can_and_messages(void)
             uint8_t cmd = 0;
             XF_CHECK(!xf_cmd_to_can_id(0x0F, &id));
             XF_CHECK(!xf_can_id_to_cmd(0x109u, &cmd));
-            XF_CHECK(!xf_can_id_to_cmd(0x204u, &cmd) == 0);
+            XF_CHECK(xf_can_id_to_cmd(0x204u, &cmd) && cmd == XF_CMD_ACK);
         }
     }
 
@@ -421,7 +422,7 @@ void test_protocol_errors(void)
     XF_CHECK(xf_uart_decode(buf, 3, &d, &consumed) == XF_DEC_INCOMPLETE);
     XF_CHECK(consumed == 3);
 
-    /* 坏 CRC：丢弃整帧；后接合法帧可恢复 */
+    /* 坏 CRC：只跳过 1 字节重新同步（不按不可信 LEN 整帧丢弃），后接合法帧可恢复 */
     for (size_t i = 0; i < vlen; ++i) {
         frame_bytes[i] = valid_bytes[i];
     }
@@ -433,9 +434,79 @@ void test_protocol_errors(void)
         buf[vlen + i] = valid_bytes[i];
     }
     XF_CHECK(xf_uart_decode(buf, vlen * 2, &d, &consumed) == XF_DEC_BAD_CRC);
-    XF_CHECK(consumed == vlen);
-    XF_CHECK(xf_uart_decode(buf + consumed, vlen, &d, &consumed) == XF_DEC_OK);
-    XF_CHECK(d.cmd == 0x09 && d.seq == 0x31 && d.payload[0] == 0x01);
+    XF_CHECK(consumed == 1);
+    {
+        const uint8_t *p = buf;
+        size_t remain = vlen * 2;
+        int got = 0;
+        while (remain > 0) {
+            xf_dec_status_t st = xf_uart_decode(p, remain, &d, &consumed);
+            if (st == XF_DEC_OK) {
+                got = 1;
+                break;
+            }
+            if (consumed == 0) {
+                break;
+            }
+            p += consumed;
+            remain -= consumed;
+        }
+        XF_CHECK(got);
+        XF_CHECK(d.cmd == 0x09 && d.seq == 0x31 && d.payload[0] == 0x01);
+    }
+
+    /* M8：假帧头声明超长 LEN 但 CRC 错，其后紧跟真实 ESTOP 帧，不得吞掉 ESTOP */
+    {
+        uint8_t estop_frame[16];
+        size_t estop_len = 0;
+        xf_frame_t ef;
+        uint8_t stream[96];
+        size_t pos = 0;
+        int got_estop = 0;
+        ef.ver = XF_PROTO_VERSION;
+        ef.cmd = XF_CMD_ESTOP;
+        ef.seq = 0x77;
+        ef.len = 1;
+        ef.payload[0] = 0x00;
+        XF_CHECK(xf_uart_encode(&ef, estop_frame, sizeof(estop_frame), &estop_len));
+        /* 伪造：AA 55 02 02 01 40（LEN=64，需 72 字节），填满垃圾后放真实 ESTOP */
+        stream[pos++] = 0xAA;
+        stream[pos++] = 0x55;
+        stream[pos++] = 0x02;
+        stream[pos++] = 0x02;
+        stream[pos++] = 0x01;
+        stream[pos++] = 0x40;
+        while (pos < 72) {
+            stream[pos++] = 0x00;
+        }
+        /* 伪造帧末尾 CRC 填错（全 0 必然不匹配） */
+        for (size_t i = 0; i < estop_len; ++i) {
+            stream[pos++] = estop_frame[i];
+        }
+        {
+            const uint8_t *p = stream;
+            size_t remain = pos;
+            int bad = 0;
+            while (remain > 0) {
+                xf_dec_status_t st = xf_uart_decode(p, remain, &d, &consumed);
+                if (st == XF_DEC_BAD_CRC) {
+                    bad = 1;
+                } else if (st == XF_DEC_OK) {
+                    if (d.cmd == XF_CMD_ESTOP && d.seq == 0x77) {
+                        got_estop = 1;
+                        break;
+                    }
+                }
+                if (consumed == 0) {
+                    break;
+                }
+                p += consumed;
+                remain -= consumed;
+            }
+            XF_CHECK(bad);
+            XF_CHECK(got_estop);
+        }
+    }
 
     /* 前导垃圾 + 合法帧：先丢弃垃圾，再解出 */
     buf[0] = 0x00;
@@ -512,6 +583,97 @@ void test_protocol_errors(void)
         XF_CHECK(xf_can_decode(0x111u, data, 5, &d) == XF_DEC_OK);
         XF_CHECK(d.cmd == 0x0B && d.len == 5 && d.payload[4] == 0x42);
         XF_CHECK(!xf_can_encode(&f, 0, 0, 0));
+        /* xf_uart_encode 校验命令与长度 */
+        {
+            xf_frame_t badf;
+            uint8_t outb[80];
+            size_t olen = 0;
+            badf.ver = XF_PROTO_VERSION;
+            badf.cmd = 0x0F; /* 未知命令 */
+            badf.seq = 0;
+            badf.len = 0;
+            XF_CHECK(!xf_uart_encode(&badf, outb, sizeof(outb), &olen));
+            badf.cmd = XF_CMD_HEARTBEAT;
+            badf.len = 3; /* 长度错误 */
+            XF_CHECK(!xf_uart_encode(&badf, outb, sizeof(outb), &olen));
+            badf.cmd = XF_CMD_OTA_DATA;
+            badf.len = 64; /* 合法：offset(4)+60 */
+            XF_CHECK(xf_uart_encode(&badf, outb, sizeof(outb), &olen));
+            XF_CHECK(olen == 72);
+        }
+        /* CAN 编码清零剩余字节 */
+        {
+            xf_frame_t cf;
+            uint32_t cid = 0;
+            uint8_t cdlc = 0;
+            uint8_t cdata[8];
+            uint8_t u;
+            for (u = 0; u < 8; ++u) {
+                cdata[u] = 0xEE;
+            }
+            cf.ver = XF_PROTO_VERSION;
+            cf.cmd = XF_CMD_ESTOP;
+            cf.seq = 0;
+            cf.len = 1;
+            cf.payload[0] = 0x00;
+            XF_CHECK(xf_can_encode(&cf, &cid, &cdlc, cdata));
+            XF_CHECK(cid == 0x103u && cdlc == 1 && cdata[0] == 0x00);
+            for (u = 1; u < 8; ++u) {
+                XF_CHECK(cdata[u] == 0x00);
+            }
+        }
+        /* 空指针返回独立错误码，不混用业务状态码 */
+        {
+            uint8_t ob[8];
+            size_t cons = 123;
+            XF_CHECK(xf_uart_decode(0, 0, &d, &cons) == XF_DEC_BAD_ARG && cons == 0);
+            XF_CHECK(xf_uart_decode(valid_bytes, vlen, 0, &cons) == XF_DEC_BAD_ARG);
+            XF_CHECK(xf_uart_decode(valid_bytes, vlen, &d, 0) == XF_DEC_BAD_ARG);
+            XF_CHECK(xf_can_decode(0x103u, 0, 1, &d) == XF_DEC_BAD_ARG);
+            XF_CHECK(xf_can_decode(0x103u, ob, 1, 0) == XF_DEC_BAD_ARG);
+        }
+        /* CRC 空指针防御 */
+        XF_CHECK(xf_crc16_ccitt_false(0, 0) == 0xFFFFu);
+        XF_CHECK(xf_crc16_ccitt_false(0, 5) == 0xFFFFu);
+        XF_CHECK(xf_crc32_update(0x12345678u, 0, 0) == 0x12345678u);
+        XF_CHECK(xf_crc32_update(0x12345678u, 0, 5) == 0x12345678u);
+        XF_CHECK(xf_crc32(0, 0) == 0x00000000u);
+        /* 有符号读取与原值一致（补码极值） */
+        {
+            uint8_t tb[4];
+            tb[0] = 0x00;
+            tb[1] = 0x80;
+            XF_CHECK(xf_get_i16_le(tb) == -32768);
+            tb[0] = 0xFF;
+            tb[1] = 0x7F;
+            XF_CHECK(xf_get_i16_le(tb) == 32767);
+            tb[0] = 0xFF;
+            tb[1] = 0xFF;
+            XF_CHECK(xf_get_i16_le(tb) == -1);
+            tb[0] = 0x00;
+            tb[1] = 0x00;
+            tb[2] = 0x00;
+            tb[3] = 0x80;
+            XF_CHECK(xf_get_i32_le(tb) == (-2147483647 - 1));
+            tb[0] = 0xFF;
+            tb[1] = 0xFF;
+            tb[2] = 0xFF;
+            tb[3] = 0xFF;
+            XF_CHECK(xf_get_i32_le(tb) == -1);
+            tb[0] = 0xFF;
+            tb[1] = 0xFF;
+            tb[2] = 0xFF;
+            tb[3] = 0x7F;
+            XF_CHECK(xf_get_i32_le(tb) == 2147483647);
+        }
+        /* M3 哨兵转换：0..65534 原值；负值或 >=65535 -> 0xFFFF */
+        XF_CHECK(xf_u16_sentinel(0) == 0u);
+        XF_CHECK(xf_u16_sentinel(300) == 300u);
+        XF_CHECK(xf_u16_sentinel(65534) == 65534u);
+        XF_CHECK(xf_u16_sentinel(65535) == 0xFFFFu);
+        XF_CHECK(xf_u16_sentinel(70000) == 0xFFFFu);
+        XF_CHECK(xf_u16_sentinel(-1) == 0xFFFFu);
+        XF_CHECK(xf_u16_sentinel(-2147483647 - 1) == 0xFFFFu);
         f.cmd = 0x02;
         f.len = 7;
         {

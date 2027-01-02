@@ -10,22 +10,33 @@ CC ?= cc
 CFLAGS ?= -std=c99 -Wall -Wextra -Werror -O2 -I../core -I.
 BUILD_DIR ?= build
 
+# Windows（cmd/PowerShell 下的 nmake/mingw32-make）与 POSIX（GNU make）兼容
+ifeq ($(OS),Windows_NT)
+MKDIR_BUILD = if not exist "$(BUILD_DIR)" mkdir "$(BUILD_DIR)"
+RM_BUILD = if exist "$(BUILD_DIR)" rmdir /s /q "$(BUILD_DIR)"
+EXE = .exe
+else
+MKDIR_BUILD = mkdir -p "$(BUILD_DIR)"
+RM_BUILD = rm -rf "$(BUILD_DIR)"
+EXE =
+endif
+
 CORE_SRC = ../core/crc16.c ../core/protocol.c ../core/safety.c ../core/gimbal.c ../core/ota.c
 TEST_SRC = test_protocol.c test_safety.c test_gimbal_ota.c test_runner.c
 SRC = $(CORE_SRC) $(TEST_SRC)
 HDR = ../core/crc16.h ../core/protocol.h ../core/safety.h ../core/gimbal.h ../core/ota.h test_framework.h
-BIN = $(BUILD_DIR)/xf_tests
+BIN = $(BUILD_DIR)/xf_tests$(EXE)
 
 .PHONY: all test clean
 
 all: $(BIN)
 
 $(BIN): $(SRC) $(HDR)
-	@mkdir -p $(BUILD_DIR)
+	@$(MKDIR_BUILD)
 	$(CC) $(CFLAGS) $(SRC) -o $(BIN)
 
 test: $(BIN)
-	./$(BIN)
+	$(BIN)
 
 clean:
-	rm -rf $(BUILD_DIR)
+	@$(RM_BUILD)

@@ -100,7 +100,9 @@ typedef enum {
     XF_RES_REJECTED_CONFIRM = 0x03,
     XF_RES_UNSUPPORTED = 0x04,
     XF_RES_BUSY = 0x05,
-    XF_RES_FAILED = 0x06
+    XF_RES_FAILED = 0x06,
+    /* 以下为内部 API 错误码，不编码到线上帧（不得写入 ACK/OTA_STATUS） */
+    XF_RES_INVALID_ARG = 0x7F
 } xf_result_t;
 
 /* ACK.detail 通用细节码（CLEAR_ESTOP / ARM 等拒绝原因，v0.2 新增） */
@@ -222,6 +224,13 @@ void xf_put_i16_le(uint8_t *p, int16_t v);
 void xf_put_u32_le(uint8_t *p, uint32_t v);
 void xf_put_i32_le(uint8_t *p, int32_t v);
 
+/*
+ * uint16 哨兵转换（ACK.detail / CONFIG_APPLIED.arg 统一规则）：
+ *   value ∈ [0, 65534] -> 原值；否则（含负值或 >= 65535）-> 0xFFFF（不截断）。
+ * 完整 int32 值须通过 GET_CONFIG / CONFIG_VALUE 查询。
+ */
+uint16_t xf_u16_sentinel(int32_t value);
+
 /* ---------- 帧结构 ---------- */
 typedef struct {
     uint8_t ver;
@@ -237,7 +246,8 @@ typedef enum {
     XF_DEC_BAD_VER,
     XF_DEC_BAD_LEN,
     XF_DEC_BAD_CRC,
-    XF_DEC_BAD_ID
+    XF_DEC_BAD_ID,
+    XF_DEC_BAD_ARG      /* 空指针等 API 参数错误（consumed=0） */
 } xf_dec_status_t;
 
 /* ---------- 命令表（UART CMD <-> CAN ID / 长度范围） ---------- */
@@ -250,7 +260,8 @@ bool xf_can_id_to_cmd(uint32_t can_id, uint8_t *cmd);
 /* ---------- UART 帧编解码 ---------- */
 /*
  * 编码：始终写入 XF_PROTO_VERSION（0x02），payload 为 f->payload[0..len)。
- * out_cap 必须 >= 8 + f->len；成功时 *out_len = 8 + f->len。
+ * 校验：cmd 必须在命令表中，len 必须满足该命令 UART 长度范围（OTA_DATA 5..64，其余精确）；
+ * out_cap 必须 >= 8 + f->len；成功时 *out_len = 8 + f->len；参数/命令/长度非法返回 false。
  */
 bool xf_uart_encode(const xf_frame_t *f, uint8_t *out, size_t out_cap, size_t *out_len);
 
@@ -259,16 +270,19 @@ bool xf_uart_encode(const xf_frame_t *f, uint8_t *out, size_t out_cap, size_t *o
  *  - 在 buf 中查找 SOF(AA 55)，跳过前导垃圾（通过 *consumed 报告）；
  *  - 成功：*consumed = 前导垃圾 + 整帧字节数（8 + LEN），返回 XF_DEC_OK；
  *  - XF_DEC_INCOMPLETE：*consumed 为可安全丢弃的字节数（通常 0 或前导垃圾），需追加数据后重试；
- *  - XF_DEC_BAD_VER / XF_DEC_BAD_LEN：*consumed = 1（跳过 1 字节重新同步）；
- *  - XF_DEC_BAD_CRC：*consumed = 前导垃圾 + 整帧字节数（丢弃该候选坏帧）。
+ *  - XF_DEC_BAD_VER / XF_DEC_BAD_LEN / XF_DEC_BAD_CRC：*consumed = 1（只跳过 1 字节重新同步，
+ *    不按不可信 LEN 整帧丢弃，避免假帧头吞掉紧随其后的 ESTOP 等关键帧）；
+ *  - XF_DEC_BAD_ARG：空指针等 API 参数错误，*consumed = 0。
  * 调用方循环：consumed > 0 则丢弃并重试；consumed == 0 且 INCOMPLETE 则等待更多数据。
  */
 xf_dec_status_t xf_uart_decode(const uint8_t *buf, size_t len, xf_frame_t *out, size_t *consumed);
 
 /* ---------- CAN 帧编解码（经典 CAN 2.0A 标准帧） ---------- */
-/* 编码：按 f->cmd 查 CAN ID；长度必须落在该命令 CAN 长度范围内（OTA_DATA 为 5..8）。 */
+/* 编码：按 f->cmd 查 CAN ID；长度必须落在该命令 CAN 长度范围内（OTA_DATA 为 5..8）；
+ * 成功时 data[0..7] 先清零再写入 DLC 字节（剩余字节恒为 0）。 */
 bool xf_can_encode(const xf_frame_t *f, uint32_t *can_id_out, uint8_t *dlc_out, uint8_t data[8]);
-/* 解码：未知 ID -> XF_DEC_BAD_ID；DLC 不匹配 -> XF_DEC_BAD_LEN；成功时 ver=0x02、seq=0。 */
+/* 解码：未知 ID -> XF_DEC_BAD_ID；DLC 不匹配 -> XF_DEC_BAD_LEN；空指针 -> XF_DEC_BAD_ARG；
+ * 成功时 ver=0x02、seq=0。 */
 xf_dec_status_t xf_can_decode(uint32_t can_id, const uint8_t *data, uint8_t dlc, xf_frame_t *out);
 
 /* ---------- 消息载荷结构（与 3.4 / 3.5 / 4.4 / 第 10 节一致） ---------- */

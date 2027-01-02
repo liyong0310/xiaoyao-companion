@@ -76,6 +76,23 @@ static xf_result_t cmd_get_config(xf_safety_t *s, uint8_t param, uint32_t now_ms
     return send_cmd(s, XF_CMD_GET_CONFIG, 0, &param, 1, now_ms, ack);
 }
 
+static bool ota_apply_ok(const uint8_t *image, uint32_t size, void *ctx)
+{
+    (void)image;
+    (void)size;
+    (void)ctx;
+    return true;
+}
+
+/* 测试用显式降级配置：关闭 SHA-256/签名校验（默认 fail-closed）并设置被动槽钩子 */
+static void ota_setup_relaxed(xf_ota_t *ota, uint32_t now_ms, uint8_t *storage, uint32_t cap, uint32_t max_size)
+{
+    xf_ota_init(ota, now_ms, XF_FW_VERSION_CODE, storage, cap, max_size);
+    xf_ota_set_sha256(ota, false, 0, 0);
+    xf_ota_set_signature(ota, false, 0, 0);
+    xf_ota_set_apply_hook(ota, ota_apply_ok, 0);
+}
+
 static void setup_safe(xf_safety_t *s)
 {
     xf_safety_init(s, 0);
@@ -804,7 +821,7 @@ void test_safety_ota_bridge(void)
 
     xf_safety_init(&s, 0);
     xf_safety_boot_complete(&s, 0);
-    xf_ota_init(&ota, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    ota_setup_relaxed(&ota, 0, storage, sizeof(storage), 128);
     xf_safety_attach_ota(&s, &ota);
     XF_CHECK(xf_safety_can_start_ota(&s));
 
@@ -822,7 +839,7 @@ void test_safety_ota_bridge(void)
     /* 回到 SAFE 需 BRAKE？READY -> BRAKE -> BRAKING 不能回 SAFE；新建安全态验证 */
     xf_safety_init(&s, 0);
     xf_safety_boot_complete(&s, 0);
-    xf_ota_init(&ota, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    ota_setup_relaxed(&ota, 0, storage, sizeof(storage), 128);
     xf_safety_attach_ota(&s, &ota);
     XF_CHECK(xf_safety_can_start_ota(&s));
 
@@ -894,9 +911,322 @@ void test_safety_ota_bridge(void)
         xf_ota_t ota2;
         xf_safety_init(&s2, 0);
         xf_safety_boot_complete(&s2, 0);
-        xf_ota_init(&ota2, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+        ota_setup_relaxed(&ota2, 0, storage, sizeof(storage), 128);
         r = send_cmd(&s2, XF_CMD_OTA_BEGIN, 0, pl, 8, 10, &ack);
         XF_CHECK(r == XF_RES_UNSUPPORTED && ack.ack.result == XF_RES_UNSUPPORTED);
         XF_CHECK(xf_safety_can_start_ota(&s2)); /* 未挂接时 SAFE 仍可升级（由集成层挂接 OTA） */
+    }
+}
+
+void test_safety_pr21_fixes(void)
+{
+    xf_safety_t s;
+    xf_ack_reply_t ack;
+    xf_result_t r;
+    uint32_t t;
+    uint32_t i;
+    xf_event_t ev;
+
+    /* ---------- H2：动作上限锁存不能被越界/非法帧/防御性刹车绕过 ---------- */
+    setup_ready(&s);
+    XF_CHECK(cmd_velocity(&s, 200, 0, 0, 0) == XF_RES_OK);
+    XF_CHECK(s.state == XF_STATE_RUNNING);
+    for (t = 10; t <= 2500; t += 10) {
+        /* 不重发速度也能跑 2.5s? 不行：看门狗 300ms 会先触发；每 50ms 重发速度 */
+        if (t % 50 == 0 && t < 2500) {
+            XF_CHECK(cmd_velocity(&s, 200, 0, t, 0) == XF_RES_OK);
+        }
+        xf_safety_tick(&s, t);
+    }
+    XF_CHECK(s.state == XF_STATE_BRAKING);
+    XF_CHECK(s.action_stop_latched);
+    XF_CHECK(s.brake_source == XF_BRAKE_SRC_ACTION_LIMIT);
+    XF_CHECK(s.prev_state_before_brake == (uint8_t)XF_STATE_RUNNING);
+
+    /* 越界指令在 BRAKING 下触发防御性刹车，但不得清除动作上限锁存/覆盖 prev */
+    r = cmd_velocity(&s, 999, 0, 2510, &ack);
+    XF_CHECK(r == XF_RES_REJECTED_RANGE);
+    XF_CHECK(s.state == XF_STATE_BRAKING);
+    XF_CHECK(s.action_stop_latched);
+    XF_CHECK(s.prev_state_before_brake == (uint8_t)XF_STATE_RUNNING);
+    XF_CHECK(s.brake_source == XF_BRAKE_SRC_ACTION_LIMIT);
+    XF_CHECK((s.fault_flags & XF_FAULT_INVALID_CMD) != 0);
+
+    /* 连续非法帧达阈值在 BRAKING 中再次防御性刹车，同样不得清锁存 */
+    for (i = 0; i < 10; ++i) {
+        xf_safety_on_rx_error(&s, 2520 + i, 1, 0);
+    }
+    XF_CHECK(s.state == XF_STATE_BRAKING);
+    XF_CHECK(s.action_stop_latched);
+    XF_CHECK(s.prev_state_before_brake == (uint8_t)XF_STATE_RUNNING);
+    XF_CHECK(s.brake_source == XF_BRAKE_SRC_ACTION_LIMIT);
+
+    /* 非零指令仍被拒；零速指令解除动作上限锁存 */
+    XF_CHECK(cmd_velocity(&s, 100, 0, 2540, 0) == XF_RES_REJECTED_STATE);
+    XF_CHECK(s.action_stop_latched);
+    XF_CHECK(cmd_velocity(&s, 0, 0, 2550, 0) == XF_RES_OK);
+    XF_CHECK(!s.action_stop_latched);
+    XF_CHECK(s.state == XF_STATE_BRAKING);
+    /* 但 INVALID_CMD 未清除前仍拒绝恢复运动（H3） */
+    XF_CHECK(cmd_velocity(&s, 100, 0, 2560, 0) == XF_RES_REJECTED_STATE);
+    XF_CHECK(s.state == XF_STATE_BRAKING);
+
+    /* 进入 ESTOP_LATCHED 会清除动作上限锁存 */
+    setup_ready(&s);
+    XF_CHECK(cmd_velocity(&s, 200, 0, 0, 0) == XF_RES_OK);
+    for (t = 10; t <= 2500; t += 10) {
+        if (t % 50 == 0 && t < 2500) {
+            XF_CHECK(cmd_velocity(&s, 200, 0, t, 0) == XF_RES_OK);
+        }
+        xf_safety_tick(&s, t);
+    }
+    XF_CHECK(s.action_stop_latched);
+    XF_CHECK(cmd_estop(&s, 0, 2510, &ack) == XF_RES_OK);
+    XF_CHECK(s.state == XF_STATE_ESTOP_LATCHED);
+    XF_CHECK(!s.action_stop_latched);
+
+    /* ---------- H3：INVALID_CMD 未按干净窗口清除前拒绝恢复非零运动 ---------- */
+    setup_ready(&s);
+    XF_CHECK(cmd_velocity(&s, 201, 0, 10, 0) == XF_RES_REJECTED_RANGE);
+    XF_CHECK(s.state == XF_STATE_BRAKING);
+    XF_CHECK((s.fault_flags & XF_FAULT_INVALID_CMD) != 0);
+    XF_CHECK(cmd_velocity(&s, 100, 0, 20, 0) == XF_RES_REJECTED_STATE);
+    XF_CHECK(s.state == XF_STATE_BRAKING && s.actual_linear_mm_s == 0);
+    /* 零速指令允许（保持刹车） */
+    XF_CHECK(cmd_velocity(&s, 0, 0, 25, 0) == XF_RES_OK);
+    XF_CHECK(s.state == XF_STATE_BRAKING);
+    /* 心跳恢复通信 + 干净窗口满 1s 后清除 INVALID_CMD */
+    XF_CHECK(cmd_heartbeat(&s, 100) == XF_RES_OK);
+    xf_safety_tick(&s, 1009);
+    XF_CHECK((s.fault_flags & XF_FAULT_INVALID_CMD) != 0);
+    xf_safety_tick(&s, 1010);
+    XF_CHECK((s.fault_flags & XF_FAULT_INVALID_CMD) == 0);
+    XF_CHECK(cmd_velocity(&s, 100, 0, 1020, 0) == XF_RES_OK);
+    XF_CHECK(s.state == XF_STATE_RUNNING);
+
+    /* 阈值路径：READY 下 10 帧非法 -> BRAKING + INVALID_CMD；未清除前合法非零仍被拒 */
+    setup_ready(&s);
+    for (i = 0; i < 10; ++i) {
+        xf_safety_on_rx_error(&s, 10 + i, 1, 0);
+    }
+    XF_CHECK(s.state == XF_STATE_BRAKING && (s.fault_flags & XF_FAULT_INVALID_CMD) != 0);
+    XF_CHECK(cmd_velocity(&s, 100, 0, 30, 0) == XF_RES_REJECTED_STATE);
+    XF_CHECK(s.state == XF_STATE_BRAKING);
+    XF_CHECK(cmd_heartbeat(&s, 100) == XF_RES_OK);
+    xf_safety_tick(&s, 1018); /* 距最后非法帧(19) 999ms，仍未清除 */
+    XF_CHECK(cmd_velocity(&s, 100, 0, 1018, 0) == XF_RES_REJECTED_STATE);
+    xf_safety_tick(&s, 1019); /* 1000ms 且窗口内有合法帧 -> 清除 */
+    XF_CHECK((s.fault_flags & XF_FAULT_INVALID_CMD) == 0);
+    XF_CHECK(cmd_velocity(&s, 100, 0, 1030, 0) == XF_RES_OK);
+    XF_CHECK(s.state == XF_STATE_RUNNING);
+
+    /* ---------- M7：RUNNING 进入降速区实时钳位 + 事件队列（不重复/不丢失） ---------- */
+    {
+        int16_t far_d[1] = { 800 };
+        int16_t slow_d[1] = { 400 };
+        int16_t stop_d[1] = { 250 };
+        setup_ready(&s);
+        xf_safety_set_obstacles(&s, far_d, 1, false, false, 1);
+        XF_CHECK(cmd_velocity(&s, 200, 0, 2, 0) == XF_RES_OK);
+        XF_CHECK(s.actual_linear_mm_s == 200);
+        xf_safety_set_obstacles(&s, slow_d, 1, false, false, 3);
+        XF_CHECK(s.state == XF_STATE_RUNNING);
+        XF_CHECK(s.actual_linear_mm_s == 60); /* 实时钳位到 30% */
+        XF_CHECK(s.cmd_linear_mm_s == 60);
+        XF_CHECK((s.aux_flags & XF_AUX_OBSTACLE_SLOW) != 0);
+        xf_safety_set_obstacles(&s, stop_d, 1, false, false, 4);
+        XF_CHECK(s.state == XF_STATE_BRAKING);
+        XF_CHECK(s.last_event.event_code == XF_EVT_OBSTACLE_STOP &&
+                 s.last_event.detail == 1 && s.last_event.arg == 250);
+    }
+    {
+        /* 越界指令只产生一条 INVALID_CMD_REJECTED（修复重复 emit），队列顺序正确 */
+        setup_ready(&s);
+        r = cmd_velocity(&s, 999, 0, 10, &ack);
+        XF_CHECK(r == XF_RES_REJECTED_RANGE);
+        XF_CHECK(xf_safety_pop_event(&s, &ev));
+        XF_CHECK(ev.event_code == XF_EVT_BRAKE_APPLIED && ev.detail == XF_BRAKE_SRC_DEFENSIVE);
+        XF_CHECK(xf_safety_pop_event(&s, &ev));
+        XF_CHECK(ev.event_code == XF_EVT_INVALID_CMD_REJECTED && ev.detail == 2);
+        XF_CHECK(!xf_safety_pop_event(&s, &ev)); /* 只有两条，无重复 INVALID */
+        XF_CHECK(s.has_event && s.last_event.event_code == XF_EVT_INVALID_CMD_REJECTED);
+    }
+    {
+        /* 连续多次 emit 不丢失：事件队列按序保留 */
+        xf_safety_t s2;
+        uint8_t n = 0;
+        setup_ready(&s2);
+        for (i = 0; i < 20; ++i) {
+            xf_safety_on_rx_error(&s2, 10 + i, 1, (uint16_t)i);
+        }
+        while (xf_safety_pop_event(&s2, &ev)) {
+            n++;
+        }
+        XF_CHECK(n == XF_EVENT_QUEUE_LEN);
+        XF_CHECK(s2.event_dropped == (uint32_t)(20 - XF_EVENT_QUEUE_LEN + 1)); /* 含阈值触发的 BRAKE_APPLIED */
+    }
+
+    /* ---------- 低危：boot_complete 时间基准 / ARM 刷新 / 阈值校验 ---------- */
+    xf_safety_init(&s, 0);
+    xf_safety_boot_complete(&s, 5000);
+    XF_CHECK(s.state == XF_STATE_SAFE);
+    XF_CHECK(s.last_valid_rx_ms == 5000 && s.last_tick_ms == 5000);
+    xf_safety_tick(&s, 5001);
+    XF_CHECK(!s.comm_lost && (s.fault_flags & XF_FAULT_COMM_LOST) == 0);
+
+    xf_safety_init(&s, 0);
+    xf_safety_boot_complete(&s, 0);
+    XF_CHECK(cmd_heartbeat(&s, 100) == XF_RES_OK);
+    XF_CHECK(cmd_arm(&s, 0xA5, 350, &ack) == XF_RES_OK);
+    XF_CHECK(s.last_valid_rx_ms == 350); /* ARM 刷新看门狗基准 */
+    xf_safety_tick(&s, 600);
+    XF_CHECK(s.state == XF_STATE_READY);
+    XF_CHECK((s.fault_flags & XF_FAULT_COMM_LOST) == 0);
+    xf_safety_tick(&s, 651);
+    XF_CHECK((s.fault_flags & XF_FAULT_COMM_LOST) != 0);
+
+    xf_safety_init(&s, 0);
+    XF_CHECK(s.low_battery_warn_mv == XF_DEFAULT_LOW_BATTERY_WARN_MV);
+    XF_CHECK(s.low_battery_crit_mv == XF_DEFAULT_LOW_BATTERY_CRIT_MV);
+    xf_safety_set_battery_thresholds(&s, 11000, 12000); /* crit > warn：非法，忽略 */
+    XF_CHECK(s.low_battery_warn_mv == XF_DEFAULT_LOW_BATTERY_WARN_MV);
+    XF_CHECK(s.low_battery_crit_mv == XF_DEFAULT_LOW_BATTERY_CRIT_MV);
+    xf_safety_set_battery_thresholds(&s, 12000, 10000);
+    XF_CHECK(s.low_battery_warn_mv == 12000 && s.low_battery_crit_mv == 10000);
+
+    /* ---------- M10：BRAKE 在 SAFE/READY/ESTOP_LATCHED 下行为 ---------- */
+    setup_safe(&s);
+    XF_CHECK(cmd_brake(&s, 10) == XF_RES_REJECTED_STATE);
+    XF_CHECK(s.state == XF_STATE_SAFE && s.invalid_count == 1);
+    setup_ready(&s);
+    XF_CHECK(cmd_brake(&s, 10) == XF_RES_OK);
+    XF_CHECK(s.state == XF_STATE_BRAKING);
+    XF_CHECK(s.last_event.event_code == XF_EVT_BRAKE_APPLIED && s.last_event.detail == XF_BRAKE_SRC_CMD);
+    xf_safety_init(&s, 0);
+    xf_safety_boot_complete(&s, 0);
+    XF_CHECK(cmd_estop(&s, 0, 10, &ack) == XF_RES_OK);
+    XF_CHECK(s.state == XF_STATE_ESTOP_LATCHED);
+    XF_CHECK(cmd_brake(&s, 20) == XF_RES_REJECTED_STATE);
+    XF_CHECK(s.state == XF_STATE_ESTOP_LATCHED);
+
+    /* ---------- M10：GET_CONFIG 错长 ---------- */
+    setup_ready(&s);
+    r = send_cmd(&s, XF_CMD_GET_CONFIG, 0, 0, 0, 10, &ack);
+    XF_CHECK(r == XF_RES_REJECTED_RANGE);
+    XF_CHECK(ack.expect_ack && ack.ack.result == XF_RES_REJECTED_RANGE);
+    r = send_cmd(&s, XF_CMD_GET_CONFIG, 0, (const uint8_t *)"\x01\x02", 2, 11, &ack);
+    XF_CHECK(r == XF_RES_REJECTED_RANGE);
+    XF_CHECK(s.last_event.event_code == XF_EVT_INVALID_CMD_REJECTED && s.last_event.detail == 1);
+
+    /* ---------- H5：uint32 时间戳跨 0xFFFFFFFF -> 0 回绕（看门狗） ---------- */
+    xf_safety_init(&s, 0xFFFFFF00u);
+    xf_safety_boot_complete(&s, 0xFFFFFF00u);
+    XF_CHECK(cmd_heartbeat(&s, 0xFFFFFFE0u) == XF_RES_OK);
+    XF_CHECK(cmd_arm(&s, 0xA5, 0xFFFFFFE8u, &ack) == XF_RES_OK);
+    XF_CHECK(cmd_velocity(&s, 100, 0, 0xFFFFFFF0u, 0) == XF_RES_OK);
+    XF_CHECK(s.state == XF_STATE_RUNNING);
+    xf_safety_tick(&s, 0x0000011Cu); /* 0xFFFFFFF0 + 300 -> 回绕后 0x11C，恰好 300ms */
+    XF_CHECK(s.state == XF_STATE_RUNNING);
+    xf_safety_tick(&s, 0x0000011Du); /* 301ms */
+    XF_CHECK(s.state == XF_STATE_BRAKING);
+    XF_CHECK(s.last_event.event_code == XF_EVT_WATCHDOG_BRAKE && s.last_event.arg == 301);
+
+    /* ---------- H5：单次动作 3s 上限跨回绕 ---------- */
+    setup_ready(&s);
+    t = 0xFFFFFF00u;
+    /* 先把 tick 时间基准对齐到回绕前，再开始动作（避免首帧 dt 巨大） */
+    xf_safety_tick(&s, t);
+    XF_CHECK(cmd_velocity(&s, 100, 0, t, 0) == XF_RES_OK);
+    for (i = 1; i <= 300; ++i) {
+        uint32_t now = t + i * 10u;
+        if (i % 10 == 0 && i < 300) {
+            XF_CHECK(cmd_velocity(&s, 100, 0, now, 0) == XF_RES_OK);
+        }
+        xf_safety_tick(&s, now);
+    }
+    XF_CHECK(s.state == XF_STATE_BRAKING);
+    XF_CHECK(s.last_event.event_code == XF_EVT_ACTION_LIMIT_STOP);
+    XF_CHECK(s.last_event.detail == 1 && s.last_event.arg == 3000);
+    XF_CHECK(!s.action_active);
+
+    /* ---------- H5：避障哨兵 0xFFFF（int16 -1）按无效读数/故障处理 + 边界值 ---------- */
+    {
+        int16_t sentinel[1] = { (int16_t)-1 };
+        int16_t stop_exact[1] = { 300 };
+        int16_t slow_just_over[1] = { 301 };
+        int16_t slow_exact[1] = { 500 };
+        int16_t normal[1] = { 501 };
+        int16_t multi[3] = { 800, 250, 600 };
+        int16_t multi_slow[3] = { 800, 400, 600 };
+        setup_ready(&s);
+        xf_safety_set_obstacles(&s, sentinel, 1, false, false, 2);
+        XF_CHECK((s.aux_flags & XF_AUX_OBSTACLE_STOP) != 0);
+        r = cmd_velocity(&s, 100, 0, 3, 0);
+        XF_CHECK(r == XF_RES_REJECTED_STATE);
+        XF_CHECK(s.last_event.event_code == XF_EVT_OBSTACLE_STOP && s.last_event.detail == 2);
+        r = cmd_velocity(&s, -100, 0, 4, 0);
+        XF_CHECK(r == XF_RES_OK);
+
+        setup_ready(&s);
+        xf_safety_set_obstacles(&s, stop_exact, 1, false, false, 2);
+        XF_CHECK((s.aux_flags & XF_AUX_OBSTACLE_STOP) != 0);
+        setup_ready(&s);
+        xf_safety_set_obstacles(&s, slow_just_over, 1, false, false, 2);
+        XF_CHECK((s.aux_flags & XF_AUX_OBSTACLE_SLOW) != 0 && (s.aux_flags & XF_AUX_OBSTACLE_STOP) == 0);
+        setup_ready(&s);
+        xf_safety_set_obstacles(&s, slow_exact, 1, false, false, 2);
+        XF_CHECK((s.aux_flags & XF_AUX_OBSTACLE_SLOW) != 0 && (s.aux_flags & XF_AUX_OBSTACLE_STOP) == 0);
+        setup_ready(&s);
+        xf_safety_set_obstacles(&s, normal, 1, false, false, 2);
+        XF_CHECK((s.aux_flags & (XF_AUX_OBSTACLE_SLOW | XF_AUX_OBSTACLE_STOP)) == 0);
+
+        setup_ready(&s);
+        xf_safety_set_obstacles(&s, multi, 3, false, false, 2);
+        XF_CHECK((s.aux_flags & XF_AUX_OBSTACLE_STOP) != 0);
+        r = cmd_velocity(&s, 100, 0, 3, 0);
+        XF_CHECK(r == XF_RES_REJECTED_STATE);
+        XF_CHECK(s.last_event.event_code == XF_EVT_OBSTACLE_STOP &&
+                 s.last_event.detail == 1 && s.last_event.arg == 250);
+        setup_ready(&s);
+        xf_safety_set_obstacles(&s, multi_slow, 3, false, false, 2);
+        XF_CHECK((s.aux_flags & XF_AUX_OBSTACLE_SLOW) != 0 && (s.aux_flags & XF_AUX_OBSTACLE_STOP) == 0);
+    }
+
+    /* ---------- M10：多状态拒绝 OTA_BEGIN（仅 SAFE 允许） ---------- */
+    {
+        xf_ota_t ota;
+        uint8_t storage[64];
+        uint8_t pl[8];
+        uint32_t crc;
+        ota_setup_relaxed(&ota, 0, storage, sizeof(storage), 64);
+        xf_put_u32_le(&pl[0], 16);
+        xf_put_u32_le(&pl[4], 0u);
+        crc = 0;
+
+        /* READY */
+        xf_safety_init(&s, 0);
+        xf_safety_boot_complete(&s, 0);
+        xf_safety_attach_ota(&s, &ota);
+        XF_CHECK(cmd_heartbeat(&s, 1) == XF_RES_OK);
+        XF_CHECK(cmd_arm(&s, 0xA5, 2, &ack) == XF_RES_OK);
+        XF_CHECK(send_cmd(&s, XF_CMD_OTA_BEGIN, 0, pl, 8, 3, &ack) == XF_RES_REJECTED_STATE);
+        XF_CHECK(ota.state == XF_OTA_STATE_IDLE);
+        /* RUNNING */
+        XF_CHECK(cmd_velocity(&s, 50, 0, 4, 0) == XF_RES_OK);
+        XF_CHECK(send_cmd(&s, XF_CMD_OTA_BEGIN, 0, pl, 8, 5, &ack) == XF_RES_REJECTED_STATE);
+        /* BRAKING */
+        XF_CHECK(cmd_brake(&s, 6) == XF_RES_OK);
+        XF_CHECK(send_cmd(&s, XF_CMD_OTA_BEGIN, 0, pl, 8, 7, &ack) == XF_RES_REJECTED_STATE);
+        /* ESTOP_LATCHED */
+        XF_CHECK(cmd_estop(&s, 0, 8, &ack) == XF_RES_OK);
+        XF_CHECK(send_cmd(&s, XF_CMD_OTA_BEGIN, 0, pl, 8, 9, &ack) == XF_RES_REJECTED_STATE);
+        /* FAULT_LATCHED */
+        xf_safety_init(&s, 0);
+        xf_safety_boot_complete(&s, 0);
+        xf_safety_attach_ota(&s, &ota);
+        xf_safety_report_stall(&s, 1, 4000, 5);
+        XF_CHECK(send_cmd(&s, XF_CMD_OTA_BEGIN, 0, pl, 8, 6, &ack) == XF_RES_REJECTED_STATE);
+        XF_CHECK(ota.state == XF_OTA_STATE_IDLE);
+        (void)crc;
     }
 }

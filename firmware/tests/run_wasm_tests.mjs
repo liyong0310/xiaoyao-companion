@@ -17,6 +17,10 @@ const len = exp.xf_test_failed_text_len();
 const mem = new Uint8Array(exp.memory.buffer, ptr, len);
 const text = new TextDecoder("utf-8").decode(mem);
 process.stdout.write(text);
+if (!Number.isInteger(total) || total <= 0 || !Number.isInteger(failed) || failed < 0 || failed > total) {
+  console.error(`ERROR: invalid test counts (total=${total}, failed=${failed})`);
+  process.exit(2);
+}
 console.log(`tests: ${total} checks, ${failed} failed`);
 if (failed === 0) {
   console.log("ALL TESTS PASSED");

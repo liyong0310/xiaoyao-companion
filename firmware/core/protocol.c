@@ -12,7 +12,12 @@ uint16_t xf_get_u16_le(const uint8_t *p)
 
 int16_t xf_get_i16_le(const uint8_t *p)
 {
-    return (int16_t)xf_get_u16_le(p);
+    uint16_t u = xf_get_u16_le(p);
+    /* 不依赖实现定义的 unsigned->signed 转换：按二进制补码显式组装 */
+    if (u <= 0x7FFFu) {
+        return (int16_t)u;
+    }
+    return (int16_t)(-(int32_t)(uint16_t)(~u) - 1);
 }
 
 uint32_t xf_get_u32_le(const uint8_t *p)
@@ -22,7 +27,12 @@ uint32_t xf_get_u32_le(const uint8_t *p)
 
 int32_t xf_get_i32_le(const uint8_t *p)
 {
-    return (int32_t)xf_get_u32_le(p);
+    uint32_t u = xf_get_u32_le(p);
+    /* 不依赖实现定义的 unsigned->signed 转换：按二进制补码显式组装 */
+    if (u <= 0x7FFFFFFFu) {
+        return (int32_t)u;
+    }
+    return -(int32_t)(~u) - 1;
 }
 
 void xf_put_u16_le(uint8_t *p, uint16_t v)
@@ -47,6 +57,14 @@ void xf_put_u32_le(uint8_t *p, uint32_t v)
 void xf_put_i32_le(uint8_t *p, int32_t v)
 {
     xf_put_u32_le(p, (uint32_t)v);
+}
+
+uint16_t xf_u16_sentinel(int32_t value)
+{
+    if (value >= 0 && value <= 65534) {
+        return (uint16_t)value;
+    }
+    return 0xFFFFu;
 }
 
 static void xf_copy(uint8_t *dst, const uint8_t *src, size_t n)
@@ -191,6 +209,16 @@ bool xf_uart_encode(const xf_frame_t *f, uint8_t *out, size_t out_cap, size_t *o
     if (f->len > XF_UART_MAX_PAYLOAD) {
         return false;
     }
+    {
+        uint8_t min_len = 0;
+        uint8_t max_len = 0;
+        if (!xf_cmd_len_range(f->cmd, false, &min_len, &max_len)) {
+            return false;
+        }
+        if (f->len < min_len || f->len > max_len) {
+            return false;
+        }
+    }
     total = (size_t)XF_UART_OVERHEAD + (size_t)f->len;
     if (out_cap < total) {
         return false;
@@ -226,7 +254,10 @@ xf_dec_status_t xf_uart_decode(const uint8_t *buf, size_t len, xf_frame_t *out, 
     if (consumed != 0) {
         *consumed = 0;
     }
-    if (buf == 0 || out == 0 || consumed == 0 || len == 0) {
+    if (buf == 0 || out == 0 || consumed == 0) {
+        return XF_DEC_BAD_ARG;
+    }
+    if (len == 0) {
         return XF_DEC_INCOMPLETE;
     }
 
@@ -272,7 +303,8 @@ xf_dec_status_t xf_uart_decode(const uint8_t *buf, size_t len, xf_frame_t *out, 
     crc_calc = xf_crc16_ccitt_false(&buf[2], (size_t)4 + (size_t)plen);
     crc_wire = (uint16_t)(((uint16_t)buf[6 + plen] << 8) | (uint16_t)buf[7 + plen]);
     if (crc_calc != crc_wire) {
-        *consumed = total;
+        /* 不可信 LEN 可能来自假帧头：只跳过 1 字节重新同步，避免吞掉后续真实帧（如 ESTOP） */
+        *consumed = 1;
         return XF_DEC_BAD_CRC;
     }
 
@@ -301,6 +333,10 @@ bool xf_can_encode(const xf_frame_t *f, uint32_t *can_id_out, uint8_t *dlc_out, 
     if (f->len < e->min_len || f->len > e->max_len || f->len > XF_CAN_MAX_PAYLOAD) {
         return false;
     }
+    /* 剩余字节清零，避免栈上残留数据进入 CAN 数据场 */
+    for (i = 0; i < XF_CAN_MAX_PAYLOAD; ++i) {
+        data[i] = 0;
+    }
     *can_id_out = e->can_id;
     *dlc_out = f->len;
     for (i = 0; i < f->len; ++i) {
@@ -315,7 +351,7 @@ xf_dec_status_t xf_can_decode(uint32_t can_id, const uint8_t *data, uint8_t dlc,
     uint8_t i;
 
     if (out == 0 || (dlc > 0 && data == 0)) {
-        return XF_DEC_BAD_LEN;
+        return XF_DEC_BAD_ARG;
     }
     e = xf_can_id_find(can_id);
     if (e == 0) {

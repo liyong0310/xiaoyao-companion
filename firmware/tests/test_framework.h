@@ -30,5 +30,8 @@ void test_gimbal_state_machine(void);
 void test_gimbal_lost_and_estop(void);
 void test_gimbal_faults_and_ota(void);
 void test_ota_protocol(void);
+void test_safety_pr21_fixes(void);
+void test_gimbal_pr21_fixes(void);
+void test_ota_pr21_fixes(void);
 
 #endif /* XF_TEST_FRAMEWORK_H */

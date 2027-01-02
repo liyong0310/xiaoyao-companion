@@ -393,7 +393,7 @@
 |---|---|---|---|
 | 0 | `ack_cmd` | `uint8` | 被应答请求对应的 UART CMD：底盘请求按 3.3 表映射（如 `0x106`→`0x07`、`0x108`→`0x09`、`0x110`→`0x0A`）；全局急停 `0x103`→`0x04`、`0x104`→`0x05`；云台请求按 4.4 表映射（如 `0x301`→`0x12`、`0x310`→`0x1A`） |
 | 1 | `result` | `uint8` | 结果码，见下表 |
-| 2 | `detail` | `uint16` | 可选细节（错误码/参数编号/当前状态/配置值/OTA result code 等）；配置值为 `int32` 且不在 `uint16` 可表示范围时：`0..65534` 填原值，不在该区间（含负值或 ≥65535）填 `0xFFFF`（不截断）；完整 `int32` 值通过配置查询帧 `GET_CONFIG`/`CONFIG_VALUE`（`0x108`/`0x205`）读取（见 3.4、`CONFIG_APPLIED` 说明） |
+| 2 | `detail` | `uint16` | 可选细节（错误码/参数编号/当前状态/配置值/OTA result code 等）；配置值：`0..65534` 填原值；不在该区间（含负值或 ≥65535）填 `0xFFFF`（不截断）；完整 `int32` 值通过配置查询帧 `GET_CONFIG`/`CONFIG_VALUE`（`0x108`/`0x205`）读取（见 3.4、`CONFIG_APPLIED` 说明） |
 
 | result | 名称 | 说明 |
 |---|---|---|
@@ -609,7 +609,7 @@ VERSION_INFO    (0x8B, seq=0x08, 0.2.0)               : AA 55 02 8B 08 08 01 02 
 
 - 字段与结果码与 3.5 节 `ACK` 完全相同（`uint8 ack_cmd`、`uint8 result`、`uint16 detail`），含 3.5 的 `detail` 细节码与 `0x06 FAILED` 结果码。
 - `ack_cmd` 映射：`GIMBAL_SET_ANGLE` `0x300`→`0x11`、`GIMBAL_HOME` `0x301`→`0x12`、`GIMBAL_STOP` `0x302`→`0x13`、`GIMBAL_OTA_*` `0x310~0x313`→`0x1A~0x1D`、`GIMBAL_QUERY_VERSION` `0x314`→`0x1E`；全局 `ESTOP` `0x103`→`0x04`、`CLEAR_ESTOP` `0x104`→`0x05`（UART 独立链路时按相同 CMD）。
-- 独立云台控制器在任何情况下**不得**使用底盘 `ACK`（`0x204` / `0x85`）；若云台与底盘共用同一 MCU，底盘请求及底盘侧全局急停应答使用 `0x204`/`0x85`，云台请求及云台侧全局急停应答使用 `0x402`/`0x93`（单 MCU 收到全局急停时可同时回复两帧，或按 Q21 最终确认约定单帧应答）。
+- 独立云台控制器在任何情况下**不得**使用底盘 `ACK`（`0x204` / `0x85`）；若云台与底盘共用同一 MCU，底盘请求及底盘侧全局急停应答使用 `0x204`/`0x85`，云台请求及云台侧全局急停应答使用 `0x402`/`0x93`（单 MCU 收到全局急停时可同时回复两帧；是否只回复单帧待单 MCU 方案确认，见 Q01/Q23）。
 
 **GIMBAL_TELEMETRY 载荷（LEN=8）**
 
@@ -1013,7 +1013,7 @@ VERSION_INFO    (0x8B, seq=0x08, 0.2.0)               : AA 55 02 8B 08 08 01 02 
 |---|---|
 | 通道限制 | **仅经局域网/授权通道**发起升级：MCU 侧只接受经 Jetson（或本地维护口）发来的 OTA 帧，且 Jetson 侧必须限定为本地/局域网授权操作；ESP32 侧只接受 TLS+鉴权 MQTT 的授权升级端（ACL 限定发布 `xiaoyao/ota/esp32/cmd`）；**禁止公网直接暴露升级接口** |
 | 安全状态前置 | 底盘仅 `SAFE`、云台仅 `IDLE_HOLD` 允许 `OTA_BEGIN`；升级期间拒绝 `ARM`/运动指令（`REJECTED_STATE`，`detail=0x0006` 或 `BUSY`）；急停/故障优先级最高，任何时刻触发立即中止 OTA（不写入、不切换槽） |
-| 完整性校验 | 传输/整包用 **CRC-32/ISO-HDLC**（与 zlib `crc32` 一致：poly 反射 `0xEDB88320`、init `0xFFFFFFFF`、xorout `0xFFFFFFFF`）；镜像完整性须 **SHA-256**；**推荐数字签名**（Ed25519 或 ECDSA-P256，由 bootloader 用内置公钥验签）；原型若暂未做签名，至少须 SHA-256 + 白名单镜像 + 授权通道，并在实现文档中显著标注限制 |
+| 完整性校验 | 传输/整包用 **CRC-32/ISO-HDLC**（与 zlib `crc32` 一致：poly 反射 `0xEDB88320`、init `0xFFFFFFFF`、xorout `0xFFFFFFFF`）；镜像完整性须 **SHA-256**；**推荐数字签名**（Ed25519 或 ECDSA-P256，由 bootloader 用内置公钥验签）；镜像包格式与清单（112 字节尾部）见 10.3。**默认 fail-closed**：SHA-256 与签名校验均默认必需（`require_sha256=true`、`require_signature=true`），未配置对应校验钩子时 `OTA_END` 直接 `FAILED/ERR_SIGNATURE`；仅显式降级/测试配置可关闭（需在实现文档显著标注限制）；被动槽应用钩子缺失同样 `FAILED/ERR_FLASH` |
 | 防变砖/回滚 | 只写**被动槽（A/B 双分区或外部 Flash 备用分区）**，永不覆盖当前运行槽与最小 bootloader；新固件重启后须在自检/确认窗口内确认有效，否则 bootloader **自动回滚旧槽** |
 | 断电保护 | 接收/校验/写入/重启任意时刻断电，均不得破坏当前运行槽；上电后默认运行原槽（或 bootloader 按尝试次数回滚），**不自动应用未完成镜像、不自动续传**，需重新 `OTA_BEGIN` |
 | 防降级 | `OTA_END.fw_version_code` 必须 ≥ 当前版本（与最低允许版本 `min_version_code`），否则 `FAILED / ERR_VERSION`；降级仅允许在独立的授权恢复模式中实现（本期不开放） |
@@ -1053,6 +1053,28 @@ VERSION_INFO    (0x8B, seq=0x08, 0.2.0)               : AA 55 02 8B 08 08 01 02 
 | `OTA_STATUS` | MCU → Jetson | 8 | 见下表（`0x210`/`0x8A`；云台 `0x410`/`0x9A`） |
 | `VERSION_INFO` | MCU → Jetson | 8 | 见 10.2（`0x211`/`0x8B`；云台 `0x411`/`0x9B`） |
 
+**镜像包格式（v0.2 冻结；SHA-256 / 签名清单尾部）**
+
+> 解决 PR #21 复审 M1：`OTA_BEGIN/OTA_END` 仅携带 `image_size`、`image_crc32`、`fw_version_code`，SHA-256 与数字签名统一封装在镜像包的固定 112 字节清单尾部；整包（payload + 清单）由 `image_size` 与 `image_crc32` 覆盖，清单内部再给出 payload 摘要与签名。
+
+| 区域 | 相对偏移 | 长度（字节） | 内容（小端） |
+|---|---|---|---|
+| payload | 0 | `payload_size` | 固件镜像本体 |
+| 清单 `magic` | `payload_size + 0` | 4 | `0x57465958`（小端字节序列 `58 59 46 57`，即 ASCII `"XYFW"`） |
+| 清单 `trailer_version` | `payload_size + 4` | 1 | `1` |
+| 清单 `hash_alg` | `payload_size + 5` | 1 | `1` = SHA-256 |
+| 清单 `sig_alg` | `payload_size + 6` | 1 | `0`=无签名，`1`=Ed25519，`2`=ECDSA P-256（默认 `require_signature=true` 时禁止 `0`） |
+| 清单 `reserved` | `payload_size + 7` | 1 | 必须为 `0` |
+| 清单 `fw_version_code` | `payload_size + 8` | 4 | 必须等于 `OTA_END.fw_version_code`（不一致 → `FAILED/ERR_VERSION`） |
+| 清单 `payload_size` | `payload_size + 12` | 4 | 必须等于 `image_size - 112`（不一致 → `FAILED/ERR_SIGNATURE`） |
+| 清单 `sha256` | `payload_size + 16` | 32 | `payload[0..payload_size)` 的 SHA-256；由哈希校验钩子比对 |
+| 清单 `signature` | `payload_size + 48` | 64 | 签名原始字节（Ed25519 为 64 字节；ECDSA P-256 为 64 字节 `r` 与 `s` 拼接），由签名校验钩子验证 |
+
+- 约束：`image_size = payload_size + 112`，`payload_size ≥ 1`；`image_size` 仍须满足 `OTA_BEGIN` 的 `max_image_size` 与被动槽容量限制。校验默认开启时不足 113 字节或清单任一字段非法 → `FAILED/ERR_SIGNATURE`（版本字段不一致为 `ERR_VERSION`）。
+- 校验顺序（`OTA_END`）：整包 `CRC-32` → 版本码防回滚（`OTA_END.fw_version_code ≥ current/min_version_code`）→ 清单解析与字段一致性 → SHA-256（`sha256_verify` 钩子）→ 签名（`sig_verify` 钩子）→ 被动槽应用（`flash_apply` 钩子，缺失即 `FAILED/ERR_FLASH`）。
+- 显式降级模式（仅测试/原型，`require_sha256=false` 且 `require_signature=false`）跳过清单解析与上述两类钩子，仅保留 CRC-32/版本/应用钩子校验。
+- 签名算法细节（Ed25519/ECDSA P-256 选择、签名对象为 payload 摘要还是清单摘要）、公钥烧录与密钥管理归 Q24 继续确认；清单字节格式与字段语义已在本节冻结。
+
 **`OTA_STATUS` 载荷（LEN=8）**
 
 | 偏移 | 字段 | 类型 | 说明 |
@@ -1082,15 +1104,15 @@ VERSION_INFO    (0x8B, seq=0x08, 0.2.0)               : AA 55 02 8B 08 08 01 02 
 | 值 | 名称 | 说明 | `ACK.result` 映射 |
 |---|---|---|---|
 | `0` | `OK` | 成功 | `OK` |
-| `1` | `ERR_SIZE` | 镜像大小非法/超上限/超存储/超出声明长度/未收完 | `REJECTED_RANGE`（BEGIN/END）或 `FAILED`（END 时） |
+| `1` | `ERR_SIZE` | 镜像大小非法/超上限/超存储/不足清单长度（`OTA_BEGIN`）/数据块超剩余声明长度或为空（`OTA_DATA`）/未收完（`OTA_END`） | `OTA_BEGIN` 与 `OTA_DATA` 越界：`REJECTED_RANGE`；`OTA_END` 时：`FAILED` |
 | `2` | `ERR_CRC` | CRC-32 校验失败 | `FAILED` |
-| `3` | `ERR_SIGNATURE` | 签名/哈希校验失败 | `FAILED` |
-| `4` | `ERR_FLASH` | 被动槽写入/应用失败 | `FAILED` |
+| `3` | `ERR_SIGNATURE` | SHA-256/签名/清单（magic、长度、字段）校验失败，或校验开启但未配置对应钩子 | `FAILED` |
+| `4` | `ERR_FLASH` | 被动槽缺失（`OTA_BEGIN` 时 storage 为空/容量 0）或写入/应用失败（`OTA_END`） | `FAILED` |
 | `5` | `ERR_TIMEOUT` | 接收阶段间隔超时（占位 5000ms） | 无 ACK；`OTA_STATUS`/事件上报 |
-| `6` | `ERR_VERSION` | 版本码低于当前/最低允许版本（防降级） | `FAILED` |
+| `6` | `ERR_VERSION` | 版本码低于当前/最低允许版本（防降级），或清单 `fw_version_code` 与 `OTA_END` 不一致 | `FAILED` |
 | `7` | `ERR_BUSY` | 升级进行中重复 `OTA_BEGIN` | `BUSY` |
 | `8` | `ERR_UNSUPPORTED` | 未支持/未挂接 OTA | `UNSUPPORTED` |
-| `9` | `ERR_ABORTED` | 对端 `OTA_ABORT` 中止 | `OK`（ABORT 已受理） |
+| `9` | `ERR_ABORTED` | 对端 `OTA_ABORT` 中止（进度与已接收计数重置为 0） | `OK`（ABORT 已受理） |
 | `10` | `ERR_OFFSET` | `OTA_DATA.offset` 与已接收字节数不符 | `REJECTED_RANGE` |
 | `11` | `ERR_STATE` | 当前 OTA 状态不允许该命令 | `REJECTED_STATE` |
 | `12` | `ROLLED_BACK` | 新固件确认失败已回滚 | 无 ACK；`OTA_STATUS`/事件上报 |
@@ -1098,12 +1120,12 @@ VERSION_INFO    (0x8B, seq=0x08, 0.2.0)               : AA 55 02 8B 08 08 01 02 
 **流程**
 
 1. 前置：底盘 `SAFE` / 云台 `IDLE_HOLD`，无急停/故障，OTA 空闲。Jetson 通过 `QUERY_VERSION` 确认当前版本与槽位。
-2. `OTA_BEGIN(image_size, image_crc32)`：校验 size（`1..max_image_size`，占位默认 `2 MiB`，且不超过被动槽容量）→ 进入 `RECEIVING`、`progress=0`、`bytes_received=0`；否则 `REJECTED_RANGE/BUSY`，状态不变。
-3. `OTA_DATA(offset, data)`：仅 `RECEIVING` 受理；`offset` 必须连续等于 `bytes_received`，累计不得超出 `image_size`；成功**不应答**（减少总线负载），出错返回 ACK（`detail` 为结果码）；进度按 `bytes_received/image_size` 上报 `OTA_STATUS`（周期/变化时）；`OTA_DATA` 间隔超过占位 `5000ms` → `FAILED / ERR_TIMEOUT`。
-4. `OTA_END(fw_version_code)`：需 `bytes_received == image_size`；进入 `VERIFYING`：`CRC-32` 匹配 → 版本码 `>= current/min_version_code` → 签名校验（钩子/公钥；未配置签名时按 `require_signature` 策略）→ 写入被动槽（`APPLYING`，失败 `FAILED/ERR_FLASH`）→ `REBOOTING`（`ACK(OK)`，`progress=100`，等待重启）。任一步失败 → `FAILED` + 对应 `result`，`ACK(FAILED)`（`detail`=结果码），上报 `EVENT(OTA_RESULT)`，**当前运行固件不受影响**。
+2. `OTA_BEGIN(image_size, image_crc32)`：先校验被动槽（storage 非空且容量 >0，否则 `FAILED/ERR_FLASH` 且不置 busy），再校验 size（`1..max_image_size`，占位默认 `2 MiB`，且不超过被动槽容量；校验默认开启时须 `image_size > 112`）→ 进入 `RECEIVING`、`progress=0`、`bytes_received=0`；否则 `REJECTED_RANGE/BUSY`，状态不变。
+3. `OTA_DATA(offset, data)`：仅 `RECEIVING` 受理；`offset` 必须连续等于 `bytes_received`，累计不得超出 `image_size`（按减法判断防 `offset + len` 回绕），且不得超出被动槽容量；成功**不应答**（减少总线负载），出错返回 ACK（`detail` 为结果码）；进度按 `bytes_received/image_size` 上报 `OTA_STATUS`（周期/变化时）；`OTA_DATA` 间隔超过占位 `5000ms` → `FAILED / ERR_TIMEOUT`。
+4. `OTA_END(fw_version_code)`：需 `bytes_received == image_size`；进入 `VERIFYING`：`CRC-32` 匹配 → 版本码 `>= current/min_version_code` → 清单解析/字段一致性 → SHA-256 校验钩子 → 签名校验钩子（默认 fail-closed：未配置钩子即 `FAILED/ERR_SIGNATURE`）→ 写入被动槽（`APPLYING`，`flash_apply` 钩子缺失或返回失败 → `FAILED/ERR_FLASH`）→ `REBOOTING`（`ACK(OK)`，`progress=100`，等待重启）。任一步失败 → `FAILED` + 对应 `result`，`ACK(FAILED)`（`detail`=结果码），上报 `EVENT(OTA_RESULT)`，**当前运行固件不受影响**。
 5. 重启与确认：bootloader 校验新槽（最小 bootloader 不参与 OTA/或双备份）后启动新固件；新固件须完成自检并在确认窗口内标记有效（占位：连续启动成功/自检通过，最多 3 次尝试失败即回滚）→ `DONE`（`reset_reason=3`）；确认失败/启动异常 → bootloader 回滚旧槽 → `ROLLBACK`（`reset_reason=4`），上报 `EVENT(OTA_RESULT)` detail=`ROLLED_BACK`。
 6. 断电：在 2~4 任意时刻断电，当前槽不变；重新上电回到 `IDLE`（`reset_reason` 反映上次原因），旧固件正常运行；未完成的升级需重新 `BEGIN`，不自动续传。
-7. `OTA_ABORT(reason)`：接收/校验/待应用阶段可中止 → `FAILED / ERR_ABORTED`，`ACK(OK)`；`REBOOTING` 及之后不接受中止（返回 `REJECTED_STATE`）。
+7. `OTA_ABORT(reason)`：接收/校验/待应用阶段可中止 → `FAILED / ERR_ABORTED`，`ACK(OK)`，进度与已接收计数重置为 0；`REBOOTING` 及之后不接受中止（返回 `REJECTED_STATE`）。
 8. 事件：状态变化/最终结果上报 `EVENT(OTA_RESULT)`（底盘 `0x10`、云台 `0x27`）与 `OTA_STATUS`；版本上报见 10.2；`OTA_STATUS` 可周期发送或由 `QUERY_VERSION` 触发（具体周期待实现确认）。
 
 ### 10.4 ESP32 OTA（MQTT，v0.2 仅设计）
@@ -1139,8 +1161,8 @@ VERSION_INFO    (0x8B, seq=0x08, 0.2.0)               : AA 55 02 8B 08 08 01 02 
 
 ### 10.5 OTA 冻结项与待确认（Q24）
 
-- 已冻结：帧/主题/载荷/状态机/结果码/安全原则（上述）；协议版本号 `0x02`；OTA 只在 `SAFE`/`IDLE_HOLD`；默认不自动重试/不自动续传；防回滚与回滚语义。
-- 待确认：MCU 固件存储与 A/B 分区/bootloader 方案、签名算法与公钥/密钥管理、确认窗口与尝试次数、是否提供独立恢复模式、OTA 触发授权（仅本地/Jetson 授权）、ESP32 模组与分区容量、MQTT OTA 是否启用及授权端归属。
+- 已冻结：帧/主题/载荷/状态机/结果码/安全原则（上述）；镜像包 112 字节清单尾部格式与字段语义（`magic=0x57465958`、`trailer_version=1`、`hash_alg=1`、`sig_alg`、`fw_version_code`、`payload_size`、`sha256[32]`、`signature[64]`）；默认 fail-closed（SHA-256 + 签名校验钩子必需、被动槽应用钩子必需、storage 缺失拒收）；协议版本号 `0x02`；OTA 只在 `SAFE`/`IDLE_HOLD`；默认不自动重试/不自动续传；防回滚与回滚语义。
+- 待确认（Q24）：MCU 固件存储与 A/B 分区/bootloader 方案、签名算法具体实现（Ed25519/ECDSA P-256、签名对象为 payload 摘要或清单摘要）与公钥烧录/密钥管理、确认窗口与尝试次数、是否提供独立恢复模式、OTA 触发授权（仅本地/Jetson 授权）、ESP32 模组与分区容量、MQTT OTA 是否启用及授权端归属。
 
 ## 11. 药盒联动预留（A6：本期接入）
 
@@ -1195,7 +1217,7 @@ VERSION_INFO    (0x8B, seq=0x08, 0.2.0)               : AA 55 02 8B 08 08 01 02 
 - [ ] 符号方向联调（B7）：验证上层转向/跟踪到 `angular_ddeg_s` 与 `pan_ddeg` 的换算正确（左转指令与云台向左一致，已显式取反；示例见 4.3）。
 - [ ] 避障（B6/B7）：前向 1~3 路 30~50cm 起步阈值、降速区与停车区动作；停车区内手动前进被拒、可后退/转向脱离；传感器遮挡/断线/超时按失效安全处理；防跌落触发全向停车；制动距离与阈值匹配并标定。
 - [ ] 版本上报（B12）：上电/查询/重启后 `VERSION_INFO`（`0x211`/`0x411`）字段与 `boot_slot`/`reset_reason` 正确；ESP32 `power/status` 含 `fw_version`/`protocol_ver`。
-- [ ] OTA（B12，实现后）：仅 `SAFE`/`IDLE_HOLD` 允许开始；传输/进度/`OTA_DATA` 分块（CAN 4B、UART 60B）正确；CRC-32/SHA-256/签名/防降级校验；错误 size/offset/超时/中止；断电保护（接收/写入/重启中途断电旧固件可启动）；回滚流程与 `ROLLBACK` 状态；升级期间拒绝 ARM/运动；急停优先中止 OTA；不自动续传/不无限重试。
+- [ ] OTA（B12，实现后）：仅 `SAFE`/`IDLE_HOLD` 允许开始；传输/进度/`OTA_DATA` 分块（CAN 4B、UART 60B）正确；镜像包 112 字节清单尾部（magic/payload_size/fw_version/sha256/signature）解析；默认 fail-closed（未配置 SHA-256/签名钩子或被动槽应用钩子 → 拒绝，不得静默放行）；CRC-32/SHA-256/签名/防降级校验；storage 为空/非法大 size/offset 越界/超时/中止（进度重置）；断电保护（接收/写入/重启中途断电旧固件可启动）；回滚流程与 `ROLLBACK` 状态；升级期间拒绝 ARM/运动；急停优先中止 OTA；不自动续传/不无限重试。
 - [ ] ESP32 OTA（实现后）：TLS+鉴权+ACL 限制、忽略 retained 命令、分块/校验/双分区回滚、升级期间不触发电源键脉冲；断电/断网不损坏当前固件。
 - [ ] 药盒联动（A6，后续对齐后）：联调方案与接口按第 11 节对齐结果补充；不阻塞本期固件冻结。
 - [ ] ESP32 MQTT 命令：`duration_ms` 脉宽实测（默认 800ms 与 500/1000ms 边界）、越界拒绝、非法 JSON/action 拒绝、`status` 各结果回报。
@@ -1236,7 +1258,7 @@ VERSION_INFO    (0x8B, seq=0x08, 0.2.0)               : AA 55 02 8B 08 08 01 02 
 | Q21 | 云台控制器架构与 CAN 应答方案 | **已确认 B10**：独立控制器用独立 `GIMBAL_ACK`（`0x402`/`0x93`）+ 全局急停 `0x103`/`0x104` 双节点监听；是否共用 MCU 见 Q01 | 已冻结 | CAN 总线 ID 分配与应答实现 |
 | Q22 | 底盘 `angular_ddeg_s` 与云台 `pan_ddeg` 方向相反是否统一 | **已确认 B7**：保持现状，由上层显式取反换算（规则与示例见 4.3） | 已冻结 | 上层控制/视觉跟踪符号与联调 |
 | Q23 | 底盘 MCU 候选最终选型（不采购、不下单） | 候选对比见 `firmware/docs/mcu_candidates.md`：① ST **STM32G431RBT6**（推荐：FDCAN+高级定时器/运放/比较器、工具链与供货成熟）；② **GD32F303RCT6**（国产低成本备选，bxCAN）；③ **CH32V307RCT6**（国产低成本 RISC-V 备选，生态/工具链风险）；均预留 SWD/UART 调试口 | **待主人确认** | 工具链、外设、供货、成本、是否单 MCU 兼顾云台 |
-| Q24 | OTA 实现细节：签名算法与密钥管理、Flash 容量与 A/B 分区（bootloader 是否可升级）、确认/回滚窗口与尝试次数、升级授权与本地入口、恢复模式；ESP32 模组与分区 | 设计见第 10 节；建议 bootloader 最小化不参与 OTA（或双备份）+ 被动槽写入 + Ed25519/ECDSA-P256 验签 + 启动自检确认（占位最多 3 次失败回滚） | 待选型后确认 | OTA 实现与安全 |
+| Q24 | OTA 实现细节：签名算法具体实现与密钥管理、Flash 容量与 A/B 分区（bootloader 是否可升级）、确认/回滚窗口与尝试次数、升级授权与本地入口、恢复模式；ESP32 模组与分区 | 镜像包 112 字节清单尾部格式与 fail-closed 策略已在 10.3 冻结；仍待确认签名算法具体实现（Ed25519/ECDSA-P256、签名对象）、公钥烧录/密钥管理、bootloader 分区与回滚窗口等；建议 bootloader 最小化不参与 OTA（或双备份）+ 被动槽写入 + 启动自检确认（占位最多 3 次失败回滚） | 格式已冻结，实现待选型确认 | OTA 实现与安全 |
 | Q25 | 本地清除急停的物理操作形式与位置（维护串口帧/板载服务按键/组合操作）；默认不允许远程清除是否保持 | 建议本地维护串口 + 板载服务按键（需物理复位后才生效）；默认禁止远程清除（B8） | 待结构与硬件确认 | 操作流程与防误触 |
 | Q26 | 药盒联动（A6）：型号、是否独立设备、通信方式、供电电压/电流、安装位、是否需 MCU 扩展接口、MQTT 命名空间、提醒交互归属 | 不擅自定协议；对齐项与问题清单见第 11 节 | 待与终端开发/外观与版权对齐 | 电源、安装位、扩展接口、联调 |
 | Q27 | 避障传感器具体型号/安装位置/防跌落路数/阈值标定/是否开放配置 | B6 已定方向（前向 1~3 路 + 防跌落，30~50cm 起步）；默认 `D_stop=300mm`、`D_slow=500mm` 占位，实机标定 | 待选型标定 | 避障参数与结构接口 |
@@ -1247,4 +1269,5 @@ VERSION_INFO    (0x8B, seq=0x08, 0.2.0)               : AA 55 02 8B 08 08 01 02 
 |---|---|---|
 | v0.1 | 2027-01-02 | 初版草案：底盘 MCU CAN/UART 双物理层指令集与遥测、云台二自由度接口、ESP32 MQTT 远程开机、遥操作安全看门狗（急停/300ms 断联刹车/限速/堵转/指令失效）、避障占位、Jetson 职责边界、强弱电与供电安全规范、真机验证清单、待主人确认项 |
 | v0.1（审核修订 r2） | 2027-01-02 | 修复 PR #18 审核意见：为独立云台新增专用 `GIMBAL_ACK`（`0x402`/`0x93`），明确 `0x204` 为底盘专用、全局急停 `0x103`/`0x104` 双节点监听并各自应答，同步 CAN ID 表/示例帧/CRC 并新增 Q21；显著标注底盘 `angular_ddeg_s`（正=左转/逆时针）与云台 `pan_ddeg`（正=向右/顺时针）正方向相反并新增 Q22；明确 ESP32 冷却期从脉冲结束时起算；明确 `fault_flags.INVALID_CMD` 按“连续 1s 干净窗口”清除（非单帧合法即清）；修正 `CONFIG_APPLIED.arg` 的 int32 截断规则（超 `uint16` 填 `0xFFFF`，完整值以 ACK/查询为准） |
+| v0.2（审核修订 r2，PR #21） | 2027-01-02 | 修复 PR #21 审核意见：**H1** OTA 默认 fail-closed（`require_sha256=true`、`require_signature=true`，未配置钩子即 `ERR_SIGNATURE`；`flash_apply==NULL` 拒绝 `ERR_FLASH`；`storage==NULL/容量 0` 时 `OTA_BEGIN` 拒收）；**M1** 在 10.3 冻结镜像包 112 字节清单尾部格式（`magic=0x57465958`/`trailer_version=1`/`hash_alg=1`/`sig_alg`/`fw_version_code`/`payload_size`/`sha256[32]`/`signature[64]`）与 SHA-256/签名校验钩子、校验顺序及 `ERR_SIZE`/`ERR_SIGNATURE`/`ERR_FLASH`/`ERR_VERSION` 映射，签名算法实现与密钥管理留在 Q24；**H2** 动作上限锁存只由零速指令/ESTOP/FAULT/CLEAR 清除，`BRAKING` 中再次防御性刹车不覆盖 `prev_state_before_brake`/`brake_source`；**H3** `INVALID_CMD` 未按干净窗口清除前拒绝恢复非零运动；**H4** `verify_vectors.py` 修正最小 8 字节帧正则与 `<8` 检查，短帧不再漏检（36 条 UART 向量含 12 条短帧全量实算，CAN 示例严格按表格列解析）；**H5** 补充 uint32 跨回绕、OTA `image_size=0xFFFFFFFF`/`offset+len` 溢出防护、避障 `0xFFFF` 哨兵测试；**M2** 更正 GD32F303RCT6 无片内运放/比较器（需外置）；**M3** 新增并统一 `xf_u16_sentinel`；**M4** 云台步进增加小数余数累积器（1ms tick/低速不丢步）；**M5** `xf_gimbal_clear_fault_cause` 按位清除且锁存态保留 `fault_flags`；**M6** storage/offset 溢出防护、abort 进度重置；**M7** RUNNING 降速区实时钳位、事件环形队列与去重；**M8** BAD_CRC 仅跳 1 字节重同步（不吞后续 ESTOP）、空指针独立错误码、编码校验/清零、CRC 空指针防御、补码解析；**M9** 脚本严格校验/`--keep`/UTF-8/参数保留/`total>0` 守卫/Makefile Windows 兼容；**M10** 补齐 BRAKE/OTA_BEGIN/GET_CONFIG 错长/云台 300ms 边界与 HOMING 失联测试；低危：时间基准/boot_complete、`crit<=warn` 校验、ARM 刷新看门狗、测试断言清理、`size_t` 内存函数 |
 | **v0.2（冻结）** | 2027-01-02 | 按主人确认 A6、B1~B14 冻结契约：① 通信/物理层：CAN 标准帧 500 kbit/s 为正式、UART 115200 8N1 3.3V TTL 为原型等效映射（3.1~3.3）；协议 VER 升至 `0x02`，全部 UART 示例帧重新实算 CRC；② 新增帧：`GET_CONFIG`/`CONFIG_VALUE`（`0x108`/`0x205`）、`QUERY_VERSION`/`VERSION_INFO`（`0x114`/`0x211`，云台 `0x314`/`0x411`）、OTA 帧（`0x110~0x113`/`0x210`，云台 `0x310~0x313`/`0x410`）；③ 新增第 10 节 OTA 与版本上报设计（MCU 帧/状态机/结果码、ESP32 MQTT OTA 预留、CRC-32/SHA-256/签名校验、防降级、A/B 被动槽与启动确认回滚、断电保护、仅局域网/授权通道；实现待选型，Q24）；④ B7：单次动作 3s/50cm 自动停（`EVENT ACTION_LIMIT_STOP 0x0F`、动作上限锁存与零速解除）、只读安全常量 `0x80~0x85`、方向换算规则与示例；⑤ B8：上电 SAFE + 显式 ARM、`CLEAR_ESTOP` 需物理复位且**默认禁止远程清除**（本地清除，Q25）、新增 `ACK.detail` 细节码与 `result 0x06 FAILED`；⑥ B5：云台失联/急停保持当前位置、不卸力；⑦ B6：前向 1~3 路 + 防跌落、30~50cm 起步；⑧ B9：ESP32 常电/光耦隔离继电器/主题/retained+LWT/QoS1/TLS+鉴权/冷却 5s/不重试冻结；⑨ B10：独立 `GIMBAL_ACK` + 双节点监听全局急停；⑩ B11：不实现主电源通断；⑪ 新增第 11 节药盒联动预留（A6，不擅自定协议，Q26）；⑫ 新增 MCU 候选对比 `firmware/docs/mcu_candidates.md`（`STM32G431RBT6` 推荐 / `GD32F303RCT6` / `CH32V307RCT6`，待确认 Q23）；⑬ 修复 PR #18 复审 3 个低危：L-1 统一 `BRAKING` 下 `CLEAR_ESTOP` 不适用（删除“或经 `CLEAR_ESTOP` 回到 `SAFE`”，3.4/3.6/6.6 一致）、L-2 单 MCU 共用场景 ACK 归属表述（4.4）、L-3 `CONFIG_APPLIED`/`ACK.detail` 哨兵区间统一为「`0..65534` 填原值；不在该区间（含负值或 ≥65535）填 `0xFFFF`（不截断）；完整 `int32` 值通过 `GET_CONFIG`/`CONFIG_VALUE` 读取」；⑭ 待确认项更新并新增 Q23~Q27；⑮ 配套 `firmware/core/` 平台无关 C 核心与 `firmware/tests/` 宿主机单元测试（帧编解码/CRC/状态机/限速/动作超时/看门狗/避障/云台/OTA） |

@@ -19,32 +19,32 @@
 
 #ifdef XF_WASM
 /* freestanding wasm 无 libc：提供编译器可能生成的最小内存函数（配合 -fno-builtin 编译） */
-void *memcpy(void *dst, const void *src, unsigned long n)
+void *memcpy(void *dst, const void *src, size_t n)
 {
     unsigned char *d = (unsigned char *)dst;
     const unsigned char *s = (const unsigned char *)src;
-    unsigned long i;
+    size_t i;
     for (i = 0; i < n; ++i) {
         d[i] = s[i];
     }
     return dst;
 }
 
-void *memset(void *dst, int c, unsigned long n)
+void *memset(void *dst, int c, size_t n)
 {
     unsigned char *d = (unsigned char *)dst;
-    unsigned long i;
+    size_t i;
     for (i = 0; i < n; ++i) {
         d[i] = (unsigned char)c;
     }
     return dst;
 }
 
-void *memmove(void *dst, const void *src, unsigned long n)
+void *memmove(void *dst, const void *src, size_t n)
 {
     unsigned char *d = (unsigned char *)dst;
     const unsigned char *s = (const unsigned char *)src;
-    unsigned long i;
+    size_t i;
     if (d < s) {
         for (i = 0; i < n; ++i) {
             d[i] = s[i];
@@ -57,11 +57,11 @@ void *memmove(void *dst, const void *src, unsigned long n)
     return dst;
 }
 
-int memcmp(const void *a, const void *b, unsigned long n)
+int memcmp(const void *a, const void *b, size_t n)
 {
     const unsigned char *pa = (const unsigned char *)a;
     const unsigned char *pb = (const unsigned char *)b;
-    unsigned long i;
+    size_t i;
     for (i = 0; i < n; ++i) {
         if (pa[i] != pb[i]) {
             return (int)pa[i] - (int)pb[i];
@@ -157,6 +157,9 @@ int xf_run_tests(void)
     run_suite("gimbal-estop", test_gimbal_lost_and_estop);
     run_suite("gimbal-ota", test_gimbal_faults_and_ota);
     run_suite("ota", test_ota_protocol);
+    run_suite("safety-pr21", test_safety_pr21_fixes);
+    run_suite("gimbal-pr21", test_gimbal_pr21_fixes);
+    run_suite("ota-pr21", test_ota_pr21_fixes);
 
     return g_failed;
 }
@@ -185,6 +188,10 @@ unsigned int xf_test_failed_text_len(void)
 int main(void)
 {
     int failed = xf_run_tests();
+    if (g_total <= 0) {
+        printf("ERROR: no test checks executed\n");
+        return 2;
+    }
     printf("tests: %d checks, %d failed\n", g_total, failed);
     if (failed == 0) {
         printf("ALL TESTS PASSED\n");

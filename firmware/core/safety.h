@@ -46,6 +46,9 @@ extern "C" {
 #define XF_OBSTACLE_SENSOR_TIMEOUT_MS   100u
 #define XF_OBSTACLE_MAX_SENSORS         3u
 
+/* 事件队列长度（单槽 last_event 会覆盖连续事件；队列按顺序保留最近 N 条供集成层发送） */
+#define XF_EVENT_QUEUE_LEN              16u
+
 /* 低电量占位阈值（mV，待电池选型标定；0=禁用） */
 #define XF_DEFAULT_LOW_BATTERY_WARN_MV  11000u
 #define XF_DEFAULT_LOW_BATTERY_CRIT_MV  10000u
@@ -137,7 +140,11 @@ typedef struct {
     uint8_t tele_seq;
     uint32_t last_tick_ms;
     uint32_t last_event_ms;
-    xf_event_t last_event;
+    xf_event_t last_event;        /* 最近一条事件（兼容单槽读取） */
+    xf_event_t event_queue[XF_EVENT_QUEUE_LEN]; /* 事件环形队列（按发生顺序） */
+    uint8_t event_head;
+    uint8_t event_count;
+    uint32_t event_dropped;       /* 队列满时丢弃的最旧事件计数 */
     bool has_event;
 
     /* OTA（仅 SAFE 状态允许） */
@@ -151,6 +158,7 @@ typedef struct {
 void xf_safety_init(xf_safety_t *s, uint32_t now_ms);
 void xf_safety_boot_complete(xf_safety_t *s, uint32_t now_ms);
 void xf_safety_set_allow_remote_clear(xf_safety_t *s, bool allow);
+/* 设置低电量阈值（mV；0=禁用）。若 warn_mv>0 且 crit_mv>0，须满足 crit_mv <= warn_mv，否则忽略本次设置。 */
 void xf_safety_set_battery_thresholds(xf_safety_t *s, uint16_t warn_mv, uint16_t crit_mv);
 void xf_safety_attach_ota(xf_safety_t *s, xf_ota_t *ota);
 
@@ -181,6 +189,9 @@ void xf_safety_on_rx_error(xf_safety_t *s, uint32_t now_ms, uint8_t detail, uint
 
 /* 本地维护清除急停/故障锁存（B8：默认只允许本地清除；物理复位为必须条件） */
 xf_result_t xf_safety_local_clear_estop(xf_safety_t *s, uint8_t confirm, uint32_t now_ms);
+
+/* 取出最早一条未读事件（环形队列）；返回 false 表示队列为空 */
+bool xf_safety_pop_event(xf_safety_t *s, xf_event_t *out);
 
 /* ---------- 查询/遥测 ---------- */
 bool xf_safety_get_config_value(const xf_safety_t *s, uint8_t param_id, xf_config_value_t *out);

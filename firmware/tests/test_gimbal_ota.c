@@ -37,6 +37,123 @@ static xf_result_t gset_angle(xf_gimbal_t *g, int16_t pan, int16_t tilt, uint16_
     return gsend(g, XF_CMD_GIMBAL_SET_ANGLE, 0, pl, 7, now_ms, ack);
 }
 
+
+/* -------------------- OTA 测试辅助（fail-closed 默认下的显式配置） -------------------- */
+
+static bool ota_apply_ok(const uint8_t *image, uint32_t size, void *ctx)
+{
+    (void)image;
+    (void)size;
+    (void)ctx;
+    return true;
+}
+
+static bool apply_fail(const uint8_t *image, uint32_t size, void *ctx)
+{
+    (void)image;
+    (void)size;
+    (void)ctx;
+    return false;
+}
+
+static void ota_init_relaxed(xf_ota_t *o, uint32_t now_ms, uint32_t current_version_code,
+                             uint8_t *storage, uint32_t storage_cap, uint32_t max_image_size)
+{
+    xf_ota_init(o, now_ms, current_version_code, storage, storage_cap, max_image_size);
+    /* 显式降级：仅用于流程/状态机测试；默认 fail-closed 的测试见 test_ota_pr21_fixes */
+    xf_ota_set_sha256(o, false, 0, 0);
+    xf_ota_set_signature(o, false, 0, 0);
+    xf_ota_set_apply_hook(o, ota_apply_ok, 0);
+}
+
+/* 测试用确定性摘要（非真实 SHA-256，仅用于验证钩子调用/比对逻辑） */
+static void test_digest(const uint8_t *payload, uint32_t size, uint8_t out[XF_OTA_SHA256_SIZE])
+{
+    uint32_t h = 0x811C9DC5u;
+    uint32_t i;
+    for (i = 0; i < size; ++i) {
+        h ^= (uint32_t)payload[i];
+        h *= 16777619u;
+    }
+    for (i = 0; i < XF_OTA_SHA256_SIZE; ++i) {
+        h ^= h << 13;
+        h ^= h >> 17;
+        h ^= h << 5;
+        out[i] = (uint8_t)(h >> ((i % 4u) * 8u));
+    }
+}
+
+static bool sha_hook_ok(const uint8_t *payload, uint32_t payload_size,
+                        const uint8_t expected[XF_OTA_SHA256_SIZE], void *ctx)
+{
+    uint8_t calc[XF_OTA_SHA256_SIZE];
+    uint32_t i;
+    if (ctx == 0) {
+        return false;
+    }
+    test_digest(payload, payload_size, calc);
+    for (i = 0; i < XF_OTA_SHA256_SIZE; ++i) {
+        if (calc[i] != expected[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool sig_hook_ok(const uint8_t *payload, uint32_t payload_size,
+                        const uint8_t sha256[XF_OTA_SHA256_SIZE],
+                        const uint8_t signature[XF_OTA_SIGNATURE_SIZE],
+                        uint8_t sig_alg, void *ctx)
+{
+    (void)payload;
+    (void)payload_size;
+    (void)sha256;
+    if (ctx == 0) {
+        return false;
+    }
+    if (sig_alg != XF_OTA_SIG_ALG_ED25519) {
+        return false;
+    }
+    return signature[0] == 0x42u && signature[XF_OTA_SIGNATURE_SIZE - 1u] == 0x24u;
+}
+
+/* 构造 112 字节清单尾部（magic/version/hash_alg/sig_alg/fw_version/payload_size/sha256/signature） */
+static void make_trailer(uint8_t trailer[XF_OTA_TRAILER_SIZE], const uint8_t *payload, uint32_t payload_size,
+                         uint32_t version_code, uint8_t sig_alg, bool corrupt_hash)
+{
+    uint32_t i;
+    for (i = 0; i < XF_OTA_TRAILER_SIZE; ++i) {
+        trailer[i] = 0u;
+    }
+    xf_put_u32_le(&trailer[XF_OTA_TRAILER_OFF_MAGIC], XF_OTA_TRAILER_MAGIC);
+    trailer[XF_OTA_TRAILER_OFF_VERSION] = (uint8_t)XF_OTA_TRAILER_VERSION;
+    trailer[XF_OTA_TRAILER_OFF_HASH_ALG] = (uint8_t)XF_OTA_HASH_ALG_SHA256;
+    trailer[XF_OTA_TRAILER_OFF_SIG_ALG] = sig_alg;
+    trailer[XF_OTA_TRAILER_OFF_RESERVED] = 0u;
+    xf_put_u32_le(&trailer[XF_OTA_TRAILER_OFF_FW_VER], version_code);
+    xf_put_u32_le(&trailer[XF_OTA_TRAILER_OFF_PAYLOAD], payload_size);
+    test_digest(payload, payload_size, &trailer[XF_OTA_TRAILER_OFF_SHA256]);
+    if (corrupt_hash) {
+        trailer[XF_OTA_TRAILER_OFF_SHA256] ^= 0xFFu;
+    }
+    if (sig_alg == XF_OTA_SIG_ALG_ED25519) {
+        trailer[XF_OTA_TRAILER_OFF_SIGNATURE] = 0x42u;
+        trailer[XF_OTA_TRAILER_OFF_SIGNATURE + XF_OTA_SIGNATURE_SIZE - 1u] = 0x24u;
+    }
+}
+
+/* 将 payload + trailer 拼成完整 OTA 镜像包，返回包总长度 */
+static uint32_t make_pkg(uint8_t *pkg, const uint8_t *payload, uint32_t payload_size,
+                         uint32_t version_code, uint8_t sig_alg, bool corrupt_hash)
+{
+    uint32_t i;
+    for (i = 0; i < payload_size; ++i) {
+        pkg[i] = payload[i];
+    }
+    make_trailer(&pkg[payload_size], payload, payload_size, version_code, sig_alg, corrupt_hash);
+    return payload_size + XF_OTA_TRAILER_SIZE;
+}
+
 static void setup_gimbal(xf_gimbal_t *g)
 {
     xf_gimbal_init(g, 0);
@@ -303,7 +420,6 @@ void test_gimbal_faults_and_ota(void)
     uint8_t image[32];
     uint32_t crc;
     uint32_t i;
-    uint32_t t;
 
     /* 受阻 -> BLOCKED_LIMIT：停止输出、需清除障碍后新指令 */
     setup_gimbal(&g);
@@ -373,7 +489,7 @@ void test_gimbal_faults_and_ota(void)
     }
     crc = xf_crc32(image, 32);
     setup_gimbal(&g);
-    xf_ota_init(&ota, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    ota_init_relaxed(&ota, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
     xf_gimbal_attach_ota(&g, &ota);
     XF_CHECK(xf_gimbal_can_start_ota(&g));
 
@@ -389,7 +505,7 @@ void test_gimbal_faults_and_ota(void)
     }
     /* IDLE_HOLD 下开始 OTA */
     setup_gimbal(&g);
-    xf_ota_init(&ota, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    ota_init_relaxed(&ota, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
     xf_gimbal_attach_ota(&g, &ota);
     {
         uint8_t pl[8];
@@ -424,7 +540,7 @@ void test_gimbal_faults_and_ota(void)
 
     /* 云台 OTA_ABORT 与查询状态帧 */
     setup_gimbal(&g);
-    xf_ota_init(&ota, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    ota_init_relaxed(&ota, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
     xf_gimbal_attach_ota(&g, &ota);
     {
         uint8_t pl[8];
@@ -441,25 +557,9 @@ void test_gimbal_faults_and_ota(void)
     setup_gimbal(&g);
     r = gsend(&g, XF_CMD_GIMBAL_OTA_BEGIN, 1, 0, 0, 10, &ack);
     XF_CHECK(r == XF_RES_UNSUPPORTED);
-    (void)t;
 }
 
 /* -------------------- OTA 协议状态机（直接测试） -------------------- */
-
-static bool sig_ok(const uint8_t *image, uint32_t size, void *ctx)
-{
-    (void)image;
-    (void)size;
-    return ctx != 0;
-}
-
-static bool apply_fail(const uint8_t *image, uint32_t size, void *ctx)
-{
-    (void)image;
-    (void)size;
-    (void)ctx;
-    return false;
-}
 
 static xf_result_t ota_send(xf_ota_t *o, uint8_t cmd, const uint8_t *pl, uint8_t len, uint32_t now, xf_ack_reply_t *ack)
 {
@@ -515,10 +615,9 @@ void test_ota_protocol(void)
         image[i] = (uint8_t)(0x5Au ^ (uint8_t)(i * 7u));
     }
     crc = xf_crc32(image, 40);
-    XF_CHECK(xf_crc32(image, 40) == crc);
 
     /* 正常升级：IDLE -> RECEIVING -> VERIFYING -> READY_TO_APPLY -> APPLYING -> REBOOTING -> DONE */
-    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    ota_init_relaxed(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
     XF_CHECK(o.state == XF_OTA_STATE_IDLE && !xf_ota_is_busy(&o));
     ota_upload(&o, image, 40, 0x00030000u, crc, 0, &r, &ack);
     XF_CHECK(r == XF_RES_OK && ack.expect_ack && ack.ack.result == XF_RES_OK);
@@ -532,7 +631,7 @@ void test_ota_protocol(void)
     XF_CHECK(st.state == XF_OTA_STATE_DONE && st.progress_pct == 100 && st.result == XF_OTA_RES_OK && st.bytes_received == 40);
 
     /* 回滚：新固件自检失败 -> ROLLBACK，版本保持旧版本 */
-    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    ota_init_relaxed(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
     ota_upload(&o, image, 40, 0x00040000u, crc, 0, &r, &ack);
     XF_CHECK(o.state == XF_OTA_STATE_REBOOTING);
     XF_CHECK(!xf_ota_confirm_reboot(&o, false, 3000));
@@ -542,7 +641,7 @@ void test_ota_protocol(void)
     XF_CHECK(!xf_ota_confirm_reboot(&o, true, 3010)); /* 非 REBOOTING 状态不可再确认 */
 
     /* CRC 错误 -> FAILED ERR_CRC，不应用；可重新开始 */
-    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    ota_init_relaxed(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
     ota_upload(&o, image, 40, 0x00030000u, crc ^ 0xDEADBEEFu, 0, &r, &ack);
     XF_CHECK(r == XF_RES_FAILED && ack.ack.result == XF_RES_FAILED);
     XF_CHECK(ack.ack.detail == XF_OTA_RES_ERR_CRC);
@@ -551,43 +650,26 @@ void test_ota_protocol(void)
     XF_CHECK(xf_ota_confirm_reboot(&o, true, 100) == false);
 
     /* 防回滚：低于当前版本 -> FAILED ERR_VERSION */
-    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    ota_init_relaxed(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
     ota_upload(&o, image, 40, 0x00010000u, crc, 0, &r, &ack);
     XF_CHECK(r == XF_RES_FAILED && ack.ack.detail == XF_OTA_RES_ERR_VERSION);
     XF_CHECK(o.state == XF_OTA_STATE_FAILED && o.result == XF_OTA_RES_ERR_VERSION);
     XF_CHECK(o.current_version_code == XF_FW_VERSION_CODE);
 
     /* 同版本允许（>= 当前） */
-    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    ota_init_relaxed(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
     ota_upload(&o, image, 40, XF_FW_VERSION_CODE, crc, 0, &r, &ack);
     XF_CHECK(r == XF_RES_OK && o.state == XF_OTA_STATE_REBOOTING);
 
-    /* 签名校验失败 / 必需签名但未配置 / 通过 */
-    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
-    xf_ota_set_signature(&o, true, 0, 0);
-    ota_upload(&o, image, 40, 0x00030000u, crc, 0, &r, &ack);
-    XF_CHECK(r == XF_RES_FAILED && ack.ack.detail == XF_OTA_RES_ERR_SIGNATURE);
-    XF_CHECK(o.state == XF_OTA_STATE_FAILED && o.result == XF_OTA_RES_ERR_SIGNATURE);
-
-    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
-    xf_ota_set_signature(&o, true, sig_ok, (void *)0);
-    ota_upload(&o, image, 40, 0x00030000u, crc, 0, &r, &ack);
-    XF_CHECK(r == XF_RES_FAILED && ack.ack.detail == XF_OTA_RES_ERR_SIGNATURE);
-
-    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
-    xf_ota_set_signature(&o, true, sig_ok, (void *)1);
-    ota_upload(&o, image, 40, 0x00030000u, crc, 0, &r, &ack);
-    XF_CHECK(r == XF_RES_OK && o.state == XF_OTA_STATE_REBOOTING);
-
     /* 写入被动槽失败 -> ERR_FLASH */
-    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    ota_init_relaxed(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
     xf_ota_set_apply_hook(&o, apply_fail, 0);
     ota_upload(&o, image, 40, 0x00030000u, crc, 0, &r, &ack);
     XF_CHECK(r == XF_RES_FAILED && ack.ack.detail == XF_OTA_RES_ERR_FLASH);
     XF_CHECK(o.state == XF_OTA_STATE_FAILED && o.result == XF_OTA_RES_ERR_FLASH);
 
     /* OTA_BEGIN 参数校验：size=0 / 超上限 / 存储不足 -> REJECTED_RANGE ERR_SIZE */
-    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    ota_init_relaxed(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
     xf_put_u32_le(&pl[0], 0);
     xf_put_u32_le(&pl[4], crc);
     r = ota_send(&o, XF_CMD_OTA_BEGIN, pl, 8, 10, &ack);
@@ -624,7 +706,7 @@ void test_ota_protocol(void)
     }
 
     /* 超时：OTA_DATA 间隔 > 5000ms -> FAILED ERR_TIMEOUT */
-    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    ota_init_relaxed(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
     xf_put_u32_le(&pl[0], 40);
     xf_put_u32_le(&pl[4], crc);
     XF_CHECK(ota_send(&o, XF_CMD_OTA_BEGIN, pl, 8, 100, &ack) == XF_RES_OK);
@@ -634,27 +716,31 @@ void test_ota_protocol(void)
     XF_CHECK(o.state == XF_OTA_STATE_FAILED && o.result == XF_OTA_RES_ERR_TIMEOUT);
 
     /* ABORT：接收中受理；非活动状态拒绝 */
-    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    ota_init_relaxed(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
     xf_put_u32_le(&pl[0], 40);
     xf_put_u32_le(&pl[4], crc);
     XF_CHECK(ota_send(&o, XF_CMD_OTA_BEGIN, pl, 8, 10, &ack) == XF_RES_OK);
     {
         uint8_t reason = 0;
+        XF_CHECK(xf_enc_ota_data(0, image, 10, pl, 14));
+        XF_CHECK(ota_send(&o, XF_CMD_OTA_DATA, pl, 14, 15, &ack) == XF_RES_OK);
+        XF_CHECK(o.progress_pct == 25 && o.bytes_received == 10);
         r = ota_send(&o, XF_CMD_OTA_ABORT, &reason, 1, 20, &ack);
         XF_CHECK(r == XF_RES_OK && ack.ack.ack_cmd == XF_CMD_OTA_ABORT);
         XF_CHECK(o.state == XF_OTA_STATE_FAILED && o.result == XF_OTA_RES_ERR_ABORTED);
+        XF_CHECK(o.progress_pct == 0 && o.bytes_received == 0); /* abort 后进度重置 */
         r = ota_send(&o, XF_CMD_OTA_ABORT, &reason, 1, 30, &ack);
         XF_CHECK(r == XF_RES_REJECTED_STATE && ack.ack.detail == XF_OTA_RES_ERR_STATE);
     }
 
     /* END 在非接收态拒绝 */
-    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    ota_init_relaxed(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
     xf_put_u32_le(pl, 0x00030000u);
     r = ota_send(&o, XF_CMD_OTA_END, pl, 4, 10, &ack);
     XF_CHECK(r == XF_RES_REJECTED_STATE && ack.ack.detail == XF_OTA_RES_ERR_STATE);
 
     /* 未收完就 END -> FAILED ERR_SIZE */
-    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    ota_init_relaxed(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
     xf_put_u32_le(&pl[0], 40);
     xf_put_u32_le(&pl[4], crc);
     XF_CHECK(ota_send(&o, XF_CMD_OTA_BEGIN, pl, 8, 10, &ack) == XF_RES_OK);
@@ -664,7 +750,7 @@ void test_ota_protocol(void)
     XF_CHECK(o.state == XF_OTA_STATE_FAILED && o.result == XF_OTA_RES_ERR_SIZE);
 
     /* 断电保护：传输中途重新上电（重新 init）仍运行旧版本，被动槽不生效 */
-    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
+    ota_init_relaxed(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 128);
     xf_put_u32_le(&pl[0], 40);
     xf_put_u32_le(&pl[4], crc);
     XF_CHECK(ota_send(&o, XF_CMD_OTA_BEGIN, pl, 8, 10, &ack) == XF_RES_OK);
@@ -674,4 +760,361 @@ void test_ota_protocol(void)
     XF_CHECK(o.state == XF_OTA_STATE_IDLE && !xf_ota_is_busy(&o));
     XF_CHECK(o.current_version_code == XF_FW_VERSION_CODE);
     XF_CHECK(o.result == XF_OTA_RES_OK);
+}
+
+void test_gimbal_pr21_fixes(void)
+{
+    xf_gimbal_t g;
+    xf_ack_reply_t ack;
+    xf_result_t r;
+    uint32_t t;
+    int16_t pan_hold;
+
+    /* ---------- M4：1ms 高频 tick 下小数余数累积（不丢步、不误触归零超时） ---------- */
+    xf_gimbal_init(&g, 0);
+    xf_gimbal_boot_complete(&g, 0);
+    xf_gimbal_tick(&g, 1);
+    XF_CHECK(gset_angle(&g, 100, 0, 200, 0, 1, &ack) == XF_RES_OK);
+    for (t = 2; t <= 6; ++t) {
+        xf_gimbal_tick(&g, t);
+    }
+    /* 5ms × 200 ddeg/s = 1 ddeg（旧实现 max_step=0 会一直不动） */
+    XF_CHECK(g.actual_pan_ddeg == 1);
+    for (t = 7; t <= 600; ++t) {
+        if (t % 100 == 0) {
+            xf_gimbal_note_link_activity(&g, t);
+        }
+        xf_gimbal_tick(&g, t);
+    }
+    XF_CHECK(g.actual_pan_ddeg == 100);
+    XF_CHECK(g.state == XF_GSTATE_IDLE_HOLD);
+
+    /* 归零在 1ms tick + 低速（200 ddeg/s）下应正常到达，而不是超时 */
+    XF_CHECK(gsend(&g, XF_CMD_GIMBAL_HOME, 0, 0, 0, 601, &ack) == XF_RES_OK);
+    XF_CHECK(g.state == XF_GSTATE_HOMING);
+    for (t = 602; t <= 1200; ++t) {
+        if (t % 100 == 0) {
+            xf_gimbal_note_link_activity(&g, t);
+        }
+        xf_gimbal_tick(&g, t);
+    }
+    XF_CHECK(g.actual_pan_ddeg == 0);
+    XF_CHECK(g.state == XF_GSTATE_IDLE_HOLD);
+    XF_CHECK(g.last_event.event_code == XF_GEVT_HOME_DONE);
+
+    /* ---------- M5：clear_fault_cause 按位清除；FAULT_LATCHED 下保留 fault_flags 直到 CLEAR_ESTOP ---------- */
+    setup_gimbal(&g);
+    XF_CHECK(gset_angle(&g, 900, 0, 600, 0, 10, &ack) == XF_RES_OK);
+    xf_gimbal_tick(&g, 20);
+    xf_gimbal_report_blocked(&g, 1, 1500, 30);
+    XF_CHECK(g.state == XF_GSTATE_BLOCKED_LIMIT);
+    /* 一次传入多个原因位 */
+    xf_gimbal_clear_fault_cause(&g, (uint8_t)(XF_GCAUSE_BLOCKED | XF_GCAUSE_LIMIT));
+    XF_CHECK(g.fault_cause_mask == 0u);
+    XF_CHECK((g.fault_flags & (XF_GFAULT_BLOCKED | XF_GFAULT_LIMIT)) == 0u);
+    XF_CHECK(g.state == XF_GSTATE_IDLE_HOLD);
+
+    setup_gimbal(&g);
+    xf_gimbal_report_servo_fault(&g, 1, 0x12, 10);
+    XF_CHECK(g.state == XF_GSTATE_FAULT_LATCHED);
+    XF_CHECK((g.fault_flags & XF_GFAULT_SERVO) != 0u);
+    xf_gimbal_clear_fault_cause(&g, XF_GCAUSE_SERVO);
+    XF_CHECK(g.fault_cause_mask == 0u);
+    XF_CHECK(g.state == XF_GSTATE_FAULT_LATCHED);
+    XF_CHECK((g.fault_flags & XF_GFAULT_SERVO) != 0u); /* 锁存指示保留 */
+    XF_CHECK((g.fault_latch_bits & XF_GFAULT_SERVO) != 0u);
+    XF_CHECK(xf_gimbal_local_clear_estop(&g, 0xA5, 20) == XF_RES_OK);
+    XF_CHECK(g.state == XF_GSTATE_IDLE_HOLD);
+    XF_CHECK((g.fault_flags & XF_GFAULT_SERVO) == 0u);
+    XF_CHECK(g.fault_latch_bits == 0u);
+
+    /* ---------- M10：300ms 失联边界（恰好 300 不触发，301 触发） ---------- */
+    setup_gimbal(&g);
+    XF_CHECK(gset_angle(&g, 900, 0, 600, 0, 10, &ack) == XF_RES_OK);
+    xf_gimbal_tick(&g, 20);
+    xf_gimbal_tick(&g, 310); /* 300ms */
+    XF_CHECK(g.state == XF_GSTATE_MOVING);
+    XF_CHECK((g.fault_flags & XF_GFAULT_COMM_LOST) == 0u);
+    xf_gimbal_tick(&g, 311); /* 301ms */
+    XF_CHECK(g.state == XF_GSTATE_LOST_HOLD);
+    XF_CHECK(g.last_event.event_code == XF_GEVT_COMM_TIMEOUT && g.last_event.arg == 301);
+    XF_CHECK(g.torque_enabled);
+
+    /* ---------- M10：HOMING 中失联 -> LOST_HOLD（不卸力） ---------- */
+    setup_gimbal(&g);
+    XF_CHECK(gset_angle(&g, 900, 0, 600, 0, 10, &ack) == XF_RES_OK);
+    xf_gimbal_tick(&g, 20);
+    XF_CHECK(gsend(&g, XF_CMD_GIMBAL_HOME, 0, 0, 0, 30, &ack) == XF_RES_OK);
+    xf_gimbal_tick(&g, 40);
+    pan_hold = g.actual_pan_ddeg;
+    XF_CHECK(pan_hold > 0);
+    xf_gimbal_tick(&g, 331); /* 301ms 无有效指令 */
+    XF_CHECK(g.state == XF_GSTATE_LOST_HOLD);
+    XF_CHECK(g.actual_pan_ddeg == pan_hold);
+    XF_CHECK(g.torque_enabled);
+    XF_CHECK(g.last_event.event_code == XF_GEVT_COMM_TIMEOUT && g.last_event.arg == 301);
+
+    /* ---------- 低危：失联超时跨 uint32 回绕 + boot_complete 时间基准 ---------- */
+    xf_gimbal_init(&g, 0xFFFFFF00u);
+    xf_gimbal_boot_complete(&g, 0xFFFFFF00u);
+    XF_CHECK(gset_angle(&g, 900, 0, 600, 0, 0xFFFFFFF0u, &ack) == XF_RES_OK);
+    xf_gimbal_tick(&g, 0x0000011Cu); /* 恰好 300ms */
+    XF_CHECK(g.state == XF_GSTATE_MOVING);
+    xf_gimbal_tick(&g, 0x0000011Du); /* 301ms */
+    XF_CHECK(g.state == XF_GSTATE_LOST_HOLD);
+    XF_CHECK(g.last_event.event_code == XF_GEVT_COMM_TIMEOUT && g.last_event.arg == 301);
+
+    xf_gimbal_init(&g, 0);
+    xf_gimbal_boot_complete(&g, 5000);
+    XF_CHECK(g.last_valid_rx_ms == 5000 && g.last_tick_ms == 5000);
+    XF_CHECK(gset_angle(&g, 100, 0, 600, 0, 5000, &ack) == XF_RES_OK);
+    xf_gimbal_tick(&g, 5001);
+    XF_CHECK(g.state == XF_GSTATE_MOVING);
+    XF_CHECK(g.actual_pan_ddeg == 0); /* 600*1/1000=0，但余数已累积 */
+    XF_CHECK(g.pan_step_frac == 600u);
+    (void)r;
+}
+
+void test_ota_pr21_fixes(void)
+{
+    xf_ota_t o;
+    uint8_t storage[512];
+    uint8_t payload[40];
+    uint8_t pkg[512];
+    uint32_t pkg_len;
+    uint32_t crc;
+    uint32_t i;
+    uint32_t total;
+    uint32_t trailer_off;
+    xf_ack_reply_t ack;
+    xf_result_t r;
+    uint8_t pl[64];
+    const uint32_t ver300 = 0x00030000u;
+
+    for (i = 0; i < 40; ++i) {
+        payload[i] = (uint8_t)(0x5Au ^ (uint8_t)(i * 7u));
+    }
+
+    /* ---------- H1：默认 fail-closed（require_sha256/require_signature 均为 true） ---------- */
+    pkg_len = make_pkg(pkg, payload, 40, ver300, XF_OTA_SIG_ALG_ED25519, false);
+    crc = xf_crc32(pkg, pkg_len);
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    XF_CHECK(o.require_sha256);
+    XF_CHECK(o.require_signature);
+    XF_CHECK(o.sha256_verify == 0 && o.sig_verify == 0 && o.flash_apply == 0);
+    ota_upload(&o, pkg, pkg_len, ver300, crc, 0, &r, &ack);
+    XF_CHECK(r == XF_RES_FAILED && ack.ack.detail == XF_OTA_RES_ERR_SIGNATURE);
+    XF_CHECK(o.state == XF_OTA_STATE_FAILED && o.result == XF_OTA_RES_ERR_SIGNATURE);
+
+    /* 仅配置 SHA-256 钩子、未配置签名钩子：仍 fail-closed */
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    xf_ota_set_sha256(&o, true, sha_hook_ok, (void *)1);
+    xf_ota_set_apply_hook(&o, ota_apply_ok, 0);
+    ota_upload(&o, pkg, pkg_len, ver300, crc, 0, &r, &ack);
+    XF_CHECK(r == XF_RES_FAILED && ack.ack.detail == XF_OTA_RES_ERR_SIGNATURE);
+
+    /* 校验通过但 flash_apply==NULL：不得静默放行 */
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    xf_ota_set_sha256(&o, true, sha_hook_ok, (void *)1);
+    xf_ota_set_signature(&o, true, sig_hook_ok, (void *)1);
+    ota_upload(&o, pkg, pkg_len, ver300, crc, 0, &r, &ack);
+    XF_CHECK(r == XF_RES_FAILED && ack.ack.detail == XF_OTA_RES_ERR_FLASH);
+    XF_CHECK(o.state == XF_OTA_STATE_FAILED && o.result == XF_OTA_RES_ERR_FLASH);
+
+    /* 完整安全配置：SHA-256 + 签名 + apply 钩子通过 -> REBOOTING */
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    xf_ota_set_sha256(&o, true, sha_hook_ok, (void *)1);
+    xf_ota_set_signature(&o, true, sig_hook_ok, (void *)1);
+    xf_ota_set_apply_hook(&o, ota_apply_ok, 0);
+    ota_upload(&o, pkg, pkg_len, ver300, crc, 0, &r, &ack);
+    XF_CHECK(r == XF_RES_OK && ack.ack.result == XF_RES_OK);
+    XF_CHECK(o.state == XF_OTA_STATE_REBOOTING);
+    XF_CHECK(xf_ota_confirm_reboot(&o, true, 2000));
+
+    /* SHA-256 校验钩子失败（ctx=0）/ 签名钩子失败（ctx=0） */
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    xf_ota_set_sha256(&o, true, sha_hook_ok, (void *)0);
+    xf_ota_set_signature(&o, true, sig_hook_ok, (void *)1);
+    xf_ota_set_apply_hook(&o, ota_apply_ok, 0);
+    ota_upload(&o, pkg, pkg_len, ver300, crc, 0, &r, &ack);
+    XF_CHECK(r == XF_RES_FAILED && ack.ack.detail == XF_OTA_RES_ERR_SIGNATURE);
+
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    xf_ota_set_sha256(&o, true, sha_hook_ok, (void *)1);
+    xf_ota_set_signature(&o, true, sig_hook_ok, (void *)0);
+    xf_ota_set_apply_hook(&o, ota_apply_ok, 0);
+    ota_upload(&o, pkg, pkg_len, ver300, crc, 0, &r, &ack);
+    XF_CHECK(r == XF_RES_FAILED && ack.ack.detail == XF_OTA_RES_ERR_SIGNATURE);
+
+    /* 显式仅关闭 SHA-256（测试/原型降级），签名仍必需且通过 */
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    xf_ota_set_sha256(&o, false, 0, 0);
+    xf_ota_set_signature(&o, true, sig_hook_ok, (void *)1);
+    xf_ota_set_apply_hook(&o, ota_apply_ok, 0);
+    ota_upload(&o, pkg, pkg_len, ver300, crc, 0, &r, &ack);
+    XF_CHECK(r == XF_RES_OK && o.state == XF_OTA_STATE_REBOOTING);
+
+    /* 清单（trailer）格式校验：magic / payload_size / 版本不一致 / sig_alg=NONE */
+    trailer_off = pkg_len - XF_OTA_TRAILER_SIZE;
+
+    /* magic 错误 */
+    pkg[trailer_off + XF_OTA_TRAILER_OFF_MAGIC] ^= 0xFFu;
+    crc = xf_crc32(pkg, pkg_len);
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    xf_ota_set_sha256(&o, true, sha_hook_ok, (void *)1);
+    xf_ota_set_signature(&o, true, sig_hook_ok, (void *)1);
+    xf_ota_set_apply_hook(&o, ota_apply_ok, 0);
+    ota_upload(&o, pkg, pkg_len, ver300, crc, 0, &r, &ack);
+    XF_CHECK(r == XF_RES_FAILED && ack.ack.detail == XF_OTA_RES_ERR_SIGNATURE);
+
+    /* payload_size 错误 */
+    pkg_len = make_pkg(pkg, payload, 40, ver300, XF_OTA_SIG_ALG_ED25519, false);
+    trailer_off = pkg_len - XF_OTA_TRAILER_SIZE;
+    pkg[trailer_off + XF_OTA_TRAILER_OFF_PAYLOAD] ^= 0x01u;
+    crc = xf_crc32(pkg, pkg_len);
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    xf_ota_set_sha256(&o, true, sha_hook_ok, (void *)1);
+    xf_ota_set_signature(&o, true, sig_hook_ok, (void *)1);
+    xf_ota_set_apply_hook(&o, ota_apply_ok, 0);
+    ota_upload(&o, pkg, pkg_len, ver300, crc, 0, &r, &ack);
+    XF_CHECK(r == XF_RES_FAILED && ack.ack.detail == XF_OTA_RES_ERR_SIGNATURE);
+
+    /* 清单版本与 OTA_END 提交版本不一致 -> ERR_VERSION */
+    pkg_len = make_pkg(pkg, payload, 40, 0x00040000u, XF_OTA_SIG_ALG_ED25519, false);
+    crc = xf_crc32(pkg, pkg_len);
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    xf_ota_set_sha256(&o, true, sha_hook_ok, (void *)1);
+    xf_ota_set_signature(&o, true, sig_hook_ok, (void *)1);
+    xf_ota_set_apply_hook(&o, ota_apply_ok, 0);
+    ota_upload(&o, pkg, pkg_len, ver300, crc, 0, &r, &ack);
+    XF_CHECK(r == XF_RES_FAILED && ack.ack.detail == XF_OTA_RES_ERR_VERSION);
+    XF_CHECK(o.state == XF_OTA_STATE_FAILED && o.result == XF_OTA_RES_ERR_VERSION);
+
+    /* sig_alg=NONE 且 require_signature=true -> ERR_SIGNATURE */
+    pkg_len = make_pkg(pkg, payload, 40, ver300, XF_OTA_SIG_ALG_NONE, false);
+    crc = xf_crc32(pkg, pkg_len);
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    xf_ota_set_sha256(&o, true, sha_hook_ok, (void *)1);
+    xf_ota_set_signature(&o, true, sig_hook_ok, (void *)1);
+    xf_ota_set_apply_hook(&o, ota_apply_ok, 0);
+    ota_upload(&o, pkg, pkg_len, ver300, crc, 0, &r, &ack);
+    XF_CHECK(r == XF_RES_FAILED && ack.ack.detail == XF_OTA_RES_ERR_SIGNATURE);
+
+    /* 摘要被篡改（清单 SHA-256 不匹配） -> ERR_SIGNATURE */
+    pkg_len = make_pkg(pkg, payload, 40, ver300, XF_OTA_SIG_ALG_ED25519, true);
+    crc = xf_crc32(pkg, pkg_len);
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    xf_ota_set_sha256(&o, true, sha_hook_ok, (void *)1);
+    xf_ota_set_signature(&o, true, sig_hook_ok, (void *)1);
+    xf_ota_set_apply_hook(&o, ota_apply_ok, 0);
+    ota_upload(&o, pkg, pkg_len, ver300, crc, 0, &r, &ack);
+    XF_CHECK(r == XF_RES_FAILED && ack.ack.detail == XF_OTA_RES_ERR_SIGNATURE);
+
+    /* payload 被篡改（CRC 随之重算但摘要不符） -> ERR_SIGNATURE */
+    pkg_len = make_pkg(pkg, payload, 40, ver300, XF_OTA_SIG_ALG_ED25519, false);
+    pkg[5] ^= 0xFFu;
+    crc = xf_crc32(pkg, pkg_len);
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    xf_ota_set_sha256(&o, true, sha_hook_ok, (void *)1);
+    xf_ota_set_signature(&o, true, sig_hook_ok, (void *)1);
+    xf_ota_set_apply_hook(&o, ota_apply_ok, 0);
+    ota_upload(&o, pkg, pkg_len, ver300, crc, 0, &r, &ack);
+    XF_CHECK(r == XF_RES_FAILED && ack.ack.detail == XF_OTA_RES_ERR_SIGNATURE);
+
+    /* 校验开启时镜像长度不足 trailer -> BEGIN 拒收 */
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    xf_put_u32_le(&pl[0], 40);
+    xf_put_u32_le(&pl[4], 0);
+    r = ota_send(&o, XF_CMD_OTA_BEGIN, pl, 8, 10, &ack);
+    XF_CHECK(r == XF_RES_REJECTED_RANGE && ack.ack.detail == XF_OTA_RES_ERR_SIZE);
+    XF_CHECK(o.state == XF_OTA_STATE_IDLE);
+
+    /* ---------- M6：storage==NULL 时 BEGIN 拒收且不置 busy ---------- */
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, 0, 0, 512);
+    xf_put_u32_le(&pl[0], 160);
+    xf_put_u32_le(&pl[4], 0);
+    r = ota_send(&o, XF_CMD_OTA_BEGIN, pl, 8, 10, &ack);
+    XF_CHECK(r == XF_RES_FAILED && ack.ack.detail == XF_OTA_RES_ERR_FLASH);
+    XF_CHECK(o.state == XF_OTA_STATE_IDLE && !xf_ota_is_busy(&o));
+
+    /* ---------- H5：image_size=0xFFFFFFFF 与 offset+len 溢出/越界防护 ---------- */
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 0); /* 默认 2MiB */
+    xf_put_u32_le(&pl[0], 0xFFFFFFFFu);
+    xf_put_u32_le(&pl[4], 0);
+    r = ota_send(&o, XF_CMD_OTA_BEGIN, pl, 8, 10, &ack);
+    XF_CHECK(r == XF_RES_REJECTED_RANGE && ack.ack.detail == XF_OTA_RES_ERR_SIZE);
+    /* 即使 max_image_size 放宽到 0xFFFFFFFF，仍受被动槽容量约束 */
+    xf_ota_init(&o, 0, XF_FW_VERSION_CODE, storage, sizeof(storage), 0xFFFFFFFFu);
+    r = ota_send(&o, XF_CMD_OTA_BEGIN, pl, 8, 11, &ack);
+    XF_CHECK(r == XF_RES_REJECTED_RANGE && ack.ack.detail == XF_OTA_RES_ERR_SIZE);
+
+    /* 手工构造异常字段：大 offset + 小 storage_cap -> 必须拒绝且不越界写 */
+    {
+        uint8_t small[32];
+        uint8_t chunk[8] = { 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5, 0xA5 };
+        xf_ota_init(&o, 0, XF_FW_VERSION_CODE, small, sizeof(small), 0xFFFFFFFFu);
+        xf_ota_set_sha256(&o, false, 0, 0);
+        xf_ota_set_signature(&o, false, 0, 0);
+        xf_ota_set_apply_hook(&o, ota_apply_ok, 0);
+        o.state = XF_OTA_STATE_RECEIVING;
+        o.image_size = 0xFFFFFFFFu;
+        o.image_crc32 = 0u;
+        o.bytes_received = 0xFFFFFFF0u;
+        o.running_crc = xf_crc32_init();
+        o.storage_cap = 0x10u;
+        XF_CHECK(xf_enc_ota_data(0xFFFFFFF0u, chunk, 8, pl, 12));
+        r = ota_send(&o, XF_CMD_OTA_DATA, pl, 12, 10, &ack);
+        XF_CHECK(r == XF_RES_FAILED && ack.ack.detail == XF_OTA_RES_ERR_FLASH);
+        XF_CHECK(o.state == XF_OTA_STATE_FAILED);
+        for (i = 0; i < sizeof(small); ++i) {
+            XF_CHECK(small[i] == 0u); /* 未发生越界写 */
+        }
+
+        /* chunk_len 超过剩余声明长度（16 > 0xFFFFFFFF-0xFFFFFFF8=7） */
+        xf_ota_init(&o, 0, XF_FW_VERSION_CODE, small, sizeof(small), 0xFFFFFFFFu);
+        o.state = XF_OTA_STATE_RECEIVING;
+        o.image_size = 0xFFFFFFFFu;
+        o.bytes_received = 0xFFFFFFF8u;
+        o.storage_cap = 0xFFFFFFFFu;
+        o.progress_pct = 100u;
+        XF_CHECK(xf_enc_ota_data(0xFFFFFFF8u, chunk, 16, pl, 20));
+        r = ota_send(&o, XF_CMD_OTA_DATA, pl, 20, 11, &ack);
+        XF_CHECK(r == XF_RES_REJECTED_RANGE && ack.ack.detail == XF_OTA_RES_ERR_SIZE);
+        XF_CHECK(o.bytes_received == 0xFFFFFFF8u); /* 失败不推进 */
+        XF_CHECK(o.progress_pct == 100u);          /* 失败帧不刷新进度/超时 */
+        for (i = 0; i < sizeof(small); ++i) {
+            XF_CHECK(small[i] == 0u);
+        }
+    }
+
+    /* ---------- H5：OTA 超时跨 uint32 回绕 ---------- */
+    ota_init_relaxed(&o, 0xFFFFFF00u, XF_FW_VERSION_CODE, storage, sizeof(storage), 512);
+    xf_put_u32_le(&pl[0], 40);
+    xf_put_u32_le(&pl[4], 0);
+    XF_CHECK(ota_send(&o, XF_CMD_OTA_BEGIN, pl, 8, 0xFFFFFF00u, &ack) == XF_RES_OK);
+    total = 0xFFFFFF00u + 5000u; /* 回绕到 0x00001288 */
+    xf_ota_tick(&o, total);
+    XF_CHECK(o.state == XF_OTA_STATE_RECEIVING); /* 恰好 5000ms */
+    xf_ota_tick(&o, total + 1u);
+    XF_CHECK(o.state == XF_OTA_STATE_FAILED && o.result == XF_OTA_RES_ERR_TIMEOUT);
+
+    /* ---------- API 空指针与错误码 ---------- */
+    {
+        xf_frame_t f;
+        f.ver = XF_PROTO_VERSION;
+        f.cmd = XF_CMD_OTA_ABORT;
+        f.seq = 0;
+        f.len = 1;
+        f.payload[0] = 0;
+        XF_CHECK(xf_ota_handle_frame(0, &f, 0, &ack) == XF_RES_INVALID_ARG);
+        XF_CHECK(xf_ota_handle_frame(&o, 0, 0, &ack) == XF_RES_INVALID_ARG);
+        XF_CHECK(!xf_ota_is_busy(0));
+        XF_CHECK(!xf_ota_confirm_reboot(0, true, 0));
+        xf_ota_tick(0, 10);
+        xf_ota_build_status(0, 0);
+        xf_ota_init(0, 0, 0, 0, 0, 0);
+        xf_ota_set_sha256(0, true, 0, 0);
+        xf_ota_set_signature(0, true, 0, 0);
+        xf_ota_set_apply_hook(0, 0, 0);
+    }
 }

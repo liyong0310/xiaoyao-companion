@@ -11,13 +11,14 @@
   python firmware/tests/run_tests.py            # 自动选择
   python firmware/tests/run_tests.py --native   # 只用原生编译器
   python firmware/tests/run_tests.py --wasm     # 只用 wasm + Node
-  python firmware/tests/run_tests.py --keep     # 保留 build/ 产物（默认保留在 tests/build/，已被忽略）
+  python firmware/tests/run_tests.py --keep     # 保留 tests/build/ 产物（默认运行后清理；build/ 已被忽略）
 """
 from __future__ import annotations
 
 import argparse
 import glob
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -50,16 +51,17 @@ WASM_EXPORTS = [
 
 
 def run(cmd: list[str], **kwargs) -> subprocess.CompletedProcess:
-    return subprocess.run(cmd, text=True, capture_output=True, **kwargs)
+    # 固定 UTF-8，避免 Windows 默认代码页导致中文输出/失败信息乱码
+    return subprocess.run(cmd, text=True, encoding="utf-8", errors="replace", capture_output=True, **kwargs)
 
 
-def native_compiler_works(cc: str) -> bool:
+def native_compiler_works(cc: list[str]) -> bool:
     with tempfile.TemporaryDirectory() as td:
         src = Path(td) / "probe.c"
         exe = Path(td) / ("probe.exe" if os.name == "nt" else "probe")
         src.write_text("#include <stdio.h>\nint main(void){printf(\"ok\\n\");return 0;}\n", encoding="utf-8")
         try:
-            cp = run([cc, "-std=c99", str(src), "-o", str(exe)])
+            cp = run([*cc, "-std=c99", str(src), "-o", str(exe)])
             if cp.returncode != 0:
                 return False
             cp = run([str(exe)])
@@ -69,26 +71,29 @@ def native_compiler_works(cc: str) -> bool:
 
 
 def try_native() -> int | None:
-    candidates = []
+    candidates: list[list[str]] = []
     env_cc = os.environ.get("XF_CC") or os.environ.get("CC")
     if env_cc:
-        candidates.append(env_cc.split()[0])
+        # 保留环境变量中的编译选项（如 "ccache gcc" / "clang --target=..."），不再只取第 0 段
+        parts = shlex.split(env_cc)
+        if parts:
+            candidates.append(parts)
     for name in ("gcc", "cc", "clang"):
         p = shutil.which(name)
         if p:
-            candidates.append(p)
-    for cc in candidates:
-        if cc and Path(cc).exists() or (cc and shutil.which(cc)):
-            if native_compiler_works(cc):
-                return run_native(cc)
+            candidates.append([p])
+    for cc_cmd in candidates:
+        if cc_cmd and (Path(cc_cmd[0]).exists() or shutil.which(cc_cmd[0])):
+            if native_compiler_works(cc_cmd):
+                return run_native(cc_cmd)
     return None
 
 
-def run_native(cc: str) -> int:
+def run_native(cc_cmd: list[str]) -> int:
     build = HERE / "build"
     build.mkdir(exist_ok=True)
     exe = build / ("xf_tests.exe" if os.name == "nt" else "xf_tests")
-    cmd = [cc, *CFLAGS, f"-I{CORE}", f"-I{HERE}", *map(str, CORE_SRC + TEST_SRC), "-o", str(exe)]
+    cmd = [*cc_cmd, *CFLAGS, f"-I{CORE}", f"-I{HERE}", *map(str, CORE_SRC + TEST_SRC), "-o", str(exe)]
     cp = run(cmd)
     if cp.returncode != 0:
         print("原生编译失败：", " ".join(cmd), file=sys.stderr)
@@ -182,37 +187,50 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="小药固件宿主机单元测试")
     ap.add_argument("--native", action="store_true", help="只用宿主机 C 编译器")
     ap.add_argument("--wasm", action="store_true", help="只用 clang(wasm32) + Node.js")
+    ap.add_argument("--keep", action="store_true", help="保留 tests/build/ 产物（默认运行后清理）")
     args = ap.parse_args()
 
-    if args.wasm:
-        clang = find_clang()
-        rc = run_wasm(clang)
-        if rc is None:
-            print("未找到可用的 clang 或 Node.js，无法运行 wasm 测试。", file=sys.stderr)
-            return 3
-        print(f"[run_tests] 运行方式：clang(wasm32) + Node.js（clang={clang}）")
-        return rc
-
-    if args.native:
-        rc = try_native()
-        if rc is None:
-            print("未找到可用的宿主机 C 编译器（gcc/cc/clang）。", file=sys.stderr)
-            return 3
-        print(f"[run_tests] 运行方式：原生 C 编译")
-        return rc
-
-    rc = try_native()
-    if rc is not None:
-        print("[run_tests] 运行方式：原生 C 编译")
-        return rc
-    clang = find_clang()
-    rc = run_wasm(clang)
-    if rc is not None:
-        print(f"[run_tests] 运行方式：clang(wasm32) + Node.js（本机无可用原生 C 编译器；clang={clang}）")
-        return rc
-    print("未找到可用的 C 编译器（gcc/cc/clang）与 Node.js；请安装 gcc 或 clang 后重试。", file=sys.stderr)
-    print("可运行的独立校验：python firmware/tests/verify_vectors.py", file=sys.stderr)
-    return 3
+    rc = 3
+    mode_note = ""
+    try:
+        if args.wasm:
+            clang = find_clang()
+            result = run_wasm(clang)
+            if result is None:
+                print("未找到可用的 clang 或 Node.js，无法运行 wasm 测试。", file=sys.stderr)
+                return 3
+            rc = result
+            mode_note = f"[run_tests] 运行方式：clang(wasm32) + Node.js（clang={clang}）"
+        elif args.native:
+            result = try_native()
+            if result is None:
+                print("未找到可用的宿主机 C 编译器（gcc/cc/clang）。", file=sys.stderr)
+                return 3
+            rc = result
+            mode_note = "[run_tests] 运行方式：原生 C 编译"
+        else:
+            result = try_native()
+            if result is not None:
+                rc = result
+                mode_note = "[run_tests] 运行方式：原生 C 编译"
+            else:
+                clang = find_clang()
+                result = run_wasm(clang)
+                if result is not None:
+                    rc = result
+                    mode_note = f"[run_tests] 运行方式：clang(wasm32) + Node.js（本机无可用原生 C 编译器；clang={clang}）"
+                else:
+                    print("未找到可用的 C 编译器（gcc/cc/clang）与 Node.js；请安装 gcc 或 clang 后重试。", file=sys.stderr)
+                    print("可运行的独立校验：python firmware/tests/verify_vectors.py", file=sys.stderr)
+                    return 3
+    finally:
+        if not args.keep:
+            build = HERE / "build"
+            if build.exists():
+                shutil.rmtree(build, ignore_errors=True)
+    if mode_note:
+        print(mode_note)
+    return rc
 
 
 if __name__ == "__main__":

@@ -70,8 +70,8 @@ make -C firmware/tests clean
 ```
 
 - 本机若只有 Android NDK 自带的 `clang`（无 Windows 头文件/CRT），`run_tests.py` 会自动定位 NDK 的 `clang.exe`，以 `--target=wasm32 -ffreestanding -nostdlib` 编译同一套 C 测试，并用 Node.js 运行 `tests/run_wasm_tests.mjs`；测试代码通过 `test_framework.h` 记录断言，不依赖 `stdio`。
-- 测试覆盖：CRC-16/CRC-32 标准向量；36 条 UART 示例帧与 CAN 示例帧编解码往返；重同步/坏 CRC/坏 VER/超长 LEN/CAN 错误 ID 与 DLC；全部消息载荷结构体往返；底盘状态机全路径（上电 SAFE、ARM、急停锁存、物理复位后本地/远程 CLEAR_ESTOP、BRAKING、断联、故障锁存与清除）；限速与配置读写/只读常量；单次动作 3s/50cm 自动停与锁存解除；300ms 看门狗边界；非法指令与干净窗口清除；避障停走/降速/防跌落/传感器故障；云台状态机/失联保持不卸力/急停/受阻/归零失败；OTA 全流程（CRC/签名/防回滚/offset/超时/中止/回滚/断电重上电）。
-- 测试当前规模：**2065 项断言全部通过**（2027-01-02 本机以 clang(wasm32)+Node 运行）。
+- 测试覆盖：CRC-16/CRC-32 标准向量；36 条 UART 示例帧（含 12 条 LEN=0..3 短帧）与 CAN 示例帧编解码往返；重同步/坏 CRC 单字节重同步（假帧头不吞 ESTOP）/坏 VER/超长 LEN/CAN 错误 ID 与 DLC/空指针错误码；全部消息载荷结构体往返与补码边界；底盘状态机全路径（上电 SAFE、ARM、急停锁存、物理复位后本地/远程 CLEAR_ESTOP、BRAKING、断联、故障锁存与清除）；限速与配置读写/只读常量/`xf_u16_sentinel`；单次动作 3s/50cm 自动停与锁存解除（越界/非法帧/防御性刹车不能绕过锁存；INVALID_CMD 干净窗口清除前不恢复运动）；300ms 看门狗边界与跨 uint32 回绕；事件队列与降速区实时钳位；非法指令与干净窗口清除；避障停走/降速/防跌落/传感器故障/`0xFFFF` 哨兵与边界值；云台状态机/1ms tick 余数累积/失联保持不卸力/急停/受阻/归零失败/300ms 边界/HOMING 失联/跨回绕；OTA 全流程（默认 fail-closed、112 字节清单尾部、SHA-256/签名钩子、CRC/防回滚/offset 溢出/超时跨回绕/中止进度重置/回滚/断电重上电）。
+- 测试当前规模：**2542 项断言全部通过**（2027-01-02 本机以 clang(wasm32)+Node 运行；`verify_vectors.py` 实算 36 条 UART 向量与 32 条 CAN 示例）。
 
 ### 3.2 独立校验契约示例帧 / CRC
 
@@ -129,7 +129,7 @@ python firmware/tests/verify_vectors.py
 
 ## 7. 当前状态与下一步
 
-- 当前：**契约 v0.2 已冻结**；平台无关 C 核心与宿主机测试已实现并通过（`run_tests.py` 2065 项断言、`verify_vectors.py` 全部通过）；尚未选定/采购真实 MCU 与外围器件，未实现 MCU 硬件适配层与 ESP32 固件工程。
+- 当前：**契约 v0.2 已冻结（含 PR #21 审核修订 r2）**；平台无关 C 核心与宿主机测试已实现并通过（`run_tests.py` 2542 项断言、`verify_vectors.py` 全部通过）；尚未选定/采购真实 MCU 与外围器件，未实现 MCU 硬件适配层与 ESP32 固件工程。
 - 下一步：
   1. 主人确认 MCU 最终选型（`docs/mcu_candidates.md` Q23）与 OTA 存储/签名细节（Q24）、本地清除急停物理形式（Q25）。
   2. 选型后初始化底盘/云台/ESP32 子工程，接入 `firmware/core/` 协议与安全核心；补齐硬件适配层（CAN/UART、编码器、PWM/串口舵机、ADC/过流、GPIO 急停、Flash/NVS）。

@@ -12,9 +12,18 @@ static void safety_zero(xf_safety_t *s)
     }
 }
 
-static int32_t safety_abs_i32(int32_t v)
+static uint32_t safety_abs_i32(int32_t v)
 {
-    return (v < 0) ? -v : v;
+    /* 避免 abs(INT32_MIN) 溢出 UB：先加 1 取负再转无符号 */
+    if (v < 0) {
+        return (uint32_t)(-(v + 1)) + 1u;
+    }
+    return (uint32_t)v;
+}
+
+static uint16_t safety_arg_u32(uint32_t v)
+{
+    return (v <= 65534u) ? (uint16_t)v : 0xFFFFu;
 }
 
 static int16_t safety_front_min(const xf_safety_t *s, bool *any_valid, bool *any_invalid)
@@ -45,6 +54,23 @@ static int16_t safety_front_min(const xf_safety_t *s, bool *any_valid, bool *any
 
 static void safety_emit(xf_safety_t *s, uint8_t code, uint8_t detail, uint16_t arg, uint32_t now_ms)
 {
+    xf_event_t ev;
+    uint8_t slot;
+    ev.event_code = code;
+    ev.detail = detail;
+    ev.arg = arg;
+    ev.timestamp_ms = now_ms;
+
+    if (s->event_count >= XF_EVENT_QUEUE_LEN) {
+        /* 队列满：丢弃最旧事件并记录计数，保留最近事件 */
+        s->event_head = (uint8_t)((s->event_head + 1u) % XF_EVENT_QUEUE_LEN);
+        s->event_count = (uint8_t)(XF_EVENT_QUEUE_LEN - 1u);
+        s->event_dropped++;
+    }
+    slot = (uint8_t)((s->event_head + s->event_count) % XF_EVENT_QUEUE_LEN);
+    s->event_queue[slot] = ev;
+    s->event_count++;
+
     s->last_event.event_code = code;
     s->last_event.detail = detail;
     s->last_event.arg = arg;
@@ -52,6 +78,19 @@ static void safety_emit(xf_safety_t *s, uint8_t code, uint8_t detail, uint16_t a
     s->has_event = true;
     s->last_event_ms = now_ms;
 }
+
+bool xf_safety_pop_event(xf_safety_t *s, xf_event_t *out)
+{
+    if (s == 0 || out == 0 || s->event_count == 0u) {
+        return false;
+    }
+    *out = s->event_queue[s->event_head];
+    s->event_head = (uint8_t)((s->event_head + 1u) % XF_EVENT_QUEUE_LEN);
+    s->event_count--;
+    return true;
+}
+
+static uint16_t safety_slow_limit(const xf_safety_t *s);
 
 static bool safety_obstacle_stop_flag(const xf_safety_t *s)
 {
@@ -107,19 +146,31 @@ static void safety_reset_action(xf_safety_t *s)
     s->action_dist_frac = 0;
 }
 
-static void safety_enter_braking(xf_safety_t *s, uint8_t source, uint8_t prev_state)
+/*
+ * 进入 BRAKING（H2）：
+ *  - 不在此处清除 action_stop_latched（只能由零速指令或 CLEAR_ESTOP/ESTOP/FAULT 清除）；
+ *  - 若已处于 BRAKING（如动作上限锁存后再次收到越界/非法帧/避障触发），不覆盖
+ *    prev_state_before_brake，也不重复产生 BRAKE_APPLIED 事件；
+ *  - 返回是否发生了状态切换；event_detail 为 BRAKE_APPLIED.detail（动作上限用 3）。
+ */
+static bool safety_begin_braking(xf_safety_t *s, uint8_t source, uint8_t event_detail,
+                                 uint8_t prev_state, uint32_t now_ms)
 {
-    s->prev_state_before_brake = prev_state;
+    bool transitioned = (s->state != XF_STATE_BRAKING);
+    if (transitioned) {
+        s->prev_state_before_brake = prev_state;
+        s->brake_source = source;
+    }
     s->state = XF_STATE_BRAKING;
-    s->brake_source = source;
     s->cmd_linear_mm_s = 0;
     s->cmd_angular_ddeg_s = 0;
     s->actual_linear_mm_s = 0;
     s->actual_angular_ddeg_s = 0;
     safety_reset_action(s);
-    if (source != XF_BRAKE_SRC_ACTION_LIMIT) {
-        s->action_stop_latched = false;
+    if (transitioned) {
+        safety_emit(s, XF_EVT_BRAKE_APPLIED, event_detail, 0u, now_ms);
     }
+    return transitioned;
 }
 
 static void safety_note_valid(xf_safety_t *s)
@@ -159,7 +210,9 @@ void xf_safety_boot_complete(xf_safety_t *s, uint32_t now_ms)
     if (s == 0) {
         return;
     }
+    /* 以自检完成时刻作为时间基准，避免长时间自检后被误判断联 */
     s->last_tick_ms = now_ms;
+    s->last_valid_rx_ms = now_ms;
     if (s->state == XF_STATE_BOOT) {
         if (s->physical_estop_active) {
             s->estop_state |= XF_ESTOP_SRC_PHYSICAL;
@@ -181,10 +234,15 @@ void xf_safety_set_allow_remote_clear(xf_safety_t *s, bool allow)
 
 void xf_safety_set_battery_thresholds(xf_safety_t *s, uint16_t warn_mv, uint16_t crit_mv)
 {
-    if (s != 0) {
-        s->low_battery_warn_mv = warn_mv;
-        s->low_battery_crit_mv = crit_mv;
+    if (s == 0) {
+        return;
     }
+    if (warn_mv > 0u && crit_mv > 0u && crit_mv > warn_mv) {
+        /* 临界阈值必须不高于告警阈值，否则忽略（保持原配置） */
+        return;
+    }
+    s->low_battery_warn_mv = warn_mv;
+    s->low_battery_crit_mv = crit_mv;
 }
 
 void xf_safety_attach_ota(xf_safety_t *s, xf_ota_t *ota)
@@ -282,9 +340,16 @@ void xf_safety_set_obstacles(xf_safety_t *s, const int16_t *front_mm, uint8_t co
                 detail = 1u;
                 arg = (uint16_t)min;
             }
-            safety_enter_braking(s, XF_BRAKE_SRC_DEFENSIVE, (uint8_t)XF_STATE_RUNNING);
-            safety_emit(s, XF_EVT_BRAKE_APPLIED, XF_BRAKE_SRC_DEFENSIVE, 0u, now_ms);
+            safety_begin_braking(s, XF_BRAKE_SRC_DEFENSIVE, XF_BRAKE_SRC_DEFENSIVE,
+                                 (uint8_t)XF_STATE_RUNNING, now_ms);
             safety_emit(s, XF_EVT_OBSTACLE_STOP, detail, arg, now_ms);
+        } else if (s->cmd_linear_mm_s > 0 && !stop && valid && min <= XF_OBSTACLE_SLOW_MM) {
+            /* M7：RUNNING 进入降速区时实时钳位前向指令/输出（不等待下一条速度指令） */
+            uint16_t lim = safety_slow_limit(s);
+            if (s->cmd_linear_mm_s > (int16_t)lim) {
+                s->cmd_linear_mm_s = (int16_t)lim;
+                s->actual_linear_mm_s = (int16_t)lim;
+            }
         }
     } else if (cliff && !prev_cliff) {
         safety_emit(s, XF_EVT_OBSTACLE_STOP, 3u, 0u, now_ms);
@@ -370,8 +435,7 @@ void xf_safety_report_battery(xf_safety_t *s, uint16_t battery_mv, uint32_t now_
         s->fault_flags |= XF_FAULT_LOW_BATTERY;
         if (s->state == XF_STATE_RUNNING || s->state == XF_STATE_READY) {
             uint8_t prev = (uint8_t)s->state;
-            safety_enter_braking(s, XF_BRAKE_SRC_DEFENSIVE, prev);
-            safety_emit(s, XF_EVT_BRAKE_APPLIED, XF_BRAKE_SRC_DEFENSIVE, 0u, now_ms);
+            safety_begin_braking(s, XF_BRAKE_SRC_DEFENSIVE, XF_BRAKE_SRC_DEFENSIVE, prev, now_ms);
         }
         safety_emit(s, XF_EVT_LOW_BATTERY_CRITICAL, 0u, battery_mv, now_ms);
     }
@@ -408,8 +472,8 @@ void xf_safety_on_rx_error(xf_safety_t *s, uint32_t now_ms, uint8_t detail, uint
         s->fault_flags |= XF_FAULT_INVALID_CMD;
         if (s->state == XF_STATE_READY || s->state == XF_STATE_RUNNING || s->state == XF_STATE_BRAKING) {
             uint8_t prev = (uint8_t)s->state;
-            safety_enter_braking(s, XF_BRAKE_SRC_DEFENSIVE, prev);
-            safety_emit(s, XF_EVT_BRAKE_APPLIED, XF_BRAKE_SRC_DEFENSIVE, 0u, now_ms);
+            /* 已在 BRAKING 时不会重复 BRAKE_APPLIED，也不会覆盖 prev_state_before_brake */
+            safety_begin_braking(s, XF_BRAKE_SRC_DEFENSIVE, XF_BRAKE_SRC_DEFENSIVE, prev, now_ms);
         }
     }
     safety_update_aux(s);
@@ -431,7 +495,7 @@ void xf_safety_tick(xf_safety_t *s, uint32_t now_ms)
 
     /* 单次动作上限（3s / 50cm，先到先停） */
     if (s->state == XF_STATE_RUNNING && s->action_active) {
-        uint32_t abs_v = (uint32_t)safety_abs_i32((int32_t)s->actual_linear_mm_s);
+        uint32_t abs_v = safety_abs_i32((int32_t)s->actual_linear_mm_s);
         if (abs_v > 0u && dt > 0u) {
             uint64_t acc = (uint64_t)s->action_dist_frac + (uint64_t)abs_v * (uint64_t)dt;
             s->action_distance_mm += (uint32_t)(acc / 1000u);
@@ -444,10 +508,10 @@ void xf_safety_tick(xf_safety_t *s, uint32_t now_ms)
             if (time_hit || dist_hit) {
                 uint8_t detail = (time_hit && dist_hit) ? 3u : (time_hit ? 1u : 2u);
                 uint32_t val = (detail == 2u) ? s->action_distance_mm : s->action_elapsed_ms;
-                uint16_t arg = (val > 0xFFFFu) ? 0xFFFFu : (uint16_t)val;
-                safety_enter_braking(s, XF_BRAKE_SRC_ACTION_LIMIT, (uint8_t)XF_STATE_RUNNING);
+                uint16_t arg = safety_arg_u32(val);
+                safety_begin_braking(s, XF_BRAKE_SRC_ACTION_LIMIT, XF_BRAKE_SRC_DEFENSIVE,
+                                     (uint8_t)XF_STATE_RUNNING, now_ms);
                 s->action_stop_latched = true;
-                safety_emit(s, XF_EVT_BRAKE_APPLIED, XF_BRAKE_SRC_DEFENSIVE, 0u, now_ms);
                 safety_emit(s, XF_EVT_ACTION_LIMIT_STOP, detail, arg, now_ms);
             }
         }
@@ -464,9 +528,8 @@ void xf_safety_tick(xf_safety_t *s, uint32_t now_ms)
             }
             if (s->state == XF_STATE_RUNNING) {
                 uint8_t prev = (uint8_t)XF_STATE_RUNNING;
-                uint16_t arg = (elapsed > 0xFFFFu) ? 0xFFFFu : (uint16_t)elapsed;
-                safety_enter_braking(s, XF_BRAKE_SRC_WATCHDOG, prev);
-                safety_emit(s, XF_EVT_BRAKE_APPLIED, XF_BRAKE_SRC_WATCHDOG, 0u, now_ms);
+                uint16_t arg = safety_arg_u32(elapsed);
+                safety_begin_braking(s, XF_BRAKE_SRC_WATCHDOG, XF_BRAKE_SRC_WATCHDOG, prev, now_ms);
                 safety_emit(s, XF_EVT_WATCHDOG_BRAKE, prev, arg, now_ms);
             }
         }
@@ -632,7 +695,7 @@ static xf_result_t safety_clear_latch_core(xf_safety_t *s, uint32_t now_ms, uint
 xf_result_t xf_safety_local_clear_estop(xf_safety_t *s, uint8_t confirm, uint32_t now_ms)
 {
     if (s == 0) {
-        return XF_RES_UNSUPPORTED;
+        return XF_RES_INVALID_ARG;
     }
     if (confirm != 0xA5u) {
         return XF_RES_REJECTED_CONFIRM;
@@ -687,19 +750,18 @@ static xf_result_t safety_handle_set_velocity(xf_safety_t *s, const xf_frame_t *
         max_lin = (int32_t)XF_HARD_MAX_LINEAR_MM_S;
     }
     max_ang = (int32_t)s->max_angular_ddeg_s;
-    lin_bad = safety_abs_i32((int32_t)m.linear_mm_s) > max_lin;
-    ang_bad = safety_abs_i32((int32_t)m.angular_ddeg_s) > max_ang;
+    lin_bad = safety_abs_i32((int32_t)m.linear_mm_s) > (uint32_t)max_lin;
+    ang_bad = safety_abs_i32((int32_t)m.angular_ddeg_s) > (uint32_t)max_ang;
     if (lin_bad || ang_bad) {
         uint16_t arg = lin_bad ? (uint16_t)m.linear_mm_s : (uint16_t)m.angular_ddeg_s;
-        xf_safety_on_rx_error(s, now_ms, 2u, arg);
         if (s->state == XF_STATE_READY || s->state == XF_STATE_RUNNING || s->state == XF_STATE_BRAKING) {
             uint8_t prev = (uint8_t)s->state;
             s->fault_flags |= XF_FAULT_INVALID_CMD;
-            safety_enter_braking(s, XF_BRAKE_SRC_DEFENSIVE, prev);
-            safety_emit(s, XF_EVT_BRAKE_APPLIED, XF_BRAKE_SRC_DEFENSIVE, 0u, now_ms);
-            safety_emit(s, XF_EVT_INVALID_CMD_REJECTED, 2u, arg, now_ms);
-            safety_update_aux(s);
+            safety_begin_braking(s, XF_BRAKE_SRC_DEFENSIVE, XF_BRAKE_SRC_DEFENSIVE, prev, now_ms);
         }
+        /* 计数并只产生一条 INVALID_CMD_REJECTED 事件（不再重复 emit） */
+        xf_safety_on_rx_error(s, now_ms, 2u, arg);
+        safety_update_aux(s);
         return XF_RES_REJECTED_RANGE;
     }
 
@@ -714,8 +776,7 @@ static xf_result_t safety_handle_set_velocity(xf_safety_t *s, const xf_frame_t *
         xf_safety_on_rx_error(s, now_ms, 4u, f->cmd);
         if (s->state == XF_STATE_RUNNING || s->state == XF_STATE_READY) {
             uint8_t prev = (uint8_t)s->state;
-            safety_enter_braking(s, XF_BRAKE_SRC_DEFENSIVE, prev);
-            safety_emit(s, XF_EVT_BRAKE_APPLIED, XF_BRAKE_SRC_DEFENSIVE, 0u, now_ms);
+            safety_begin_braking(s, XF_BRAKE_SRC_DEFENSIVE, XF_BRAKE_SRC_DEFENSIVE, prev, now_ms);
             safety_update_aux(s);
         }
         return XF_RES_REJECTED_STATE;
@@ -743,8 +804,8 @@ static xf_result_t safety_handle_set_velocity(xf_safety_t *s, const xf_frame_t *
             arg = (uint16_t)min_d;
         }
         if (s->state == XF_STATE_RUNNING) {
-            safety_enter_braking(s, XF_BRAKE_SRC_DEFENSIVE, (uint8_t)XF_STATE_RUNNING);
-            safety_emit(s, XF_EVT_BRAKE_APPLIED, XF_BRAKE_SRC_DEFENSIVE, 0u, now_ms);
+            safety_begin_braking(s, XF_BRAKE_SRC_DEFENSIVE, XF_BRAKE_SRC_DEFENSIVE,
+                                 (uint8_t)XF_STATE_RUNNING, now_ms);
         }
         safety_emit(s, XF_EVT_OBSTACLE_STOP, detail, arg, now_ms);
         safety_update_aux(s);
@@ -764,6 +825,17 @@ static xf_result_t safety_handle_set_velocity(xf_safety_t *s, const xf_frame_t *
             /* 动作上限锁存：必须先收到零速指令再开始下一次动作 */
             return XF_RES_REJECTED_STATE;
         }
+    }
+
+    /* H3：INVALID_CMD 未按干净窗口清除前，拒绝恢复/开始非零运动（保持零速/刹车） */
+    if ((s->fault_flags & XF_FAULT_INVALID_CMD) != 0u &&
+        (m.linear_mm_s != 0 || m.angular_ddeg_s != 0)) {
+        if (s->state == XF_STATE_RUNNING) {
+            safety_begin_braking(s, XF_BRAKE_SRC_DEFENSIVE, XF_BRAKE_SRC_DEFENSIVE,
+                                 (uint8_t)XF_STATE_RUNNING, now_ms);
+            safety_update_aux(s);
+        }
+        return XF_RES_REJECTED_STATE;
     }
 
     /* 指令被接受：刷新看门狗并清除 COMM_LOST */
@@ -842,7 +914,7 @@ static xf_result_t safety_handle_set_velocity(xf_safety_t *s, const xf_frame_t *
 xf_result_t xf_safety_handle_frame(xf_safety_t *s, const xf_frame_t *f, uint32_t now_ms, xf_ack_reply_t *ack)
 {
     if (s == 0 || f == 0) {
-        return XF_RES_UNSUPPORTED;
+        return XF_RES_INVALID_ARG;
     }
     if (ack != 0) {
         ack->expect_ack = false;
@@ -892,8 +964,7 @@ xf_result_t xf_safety_handle_frame(xf_safety_t *s, const xf_frame_t *f, uint32_t
         if (s->state == XF_STATE_READY || s->state == XF_STATE_RUNNING) {
             uint8_t prev = (uint8_t)s->state;
             safety_note_valid(s);
-            safety_enter_braking(s, XF_BRAKE_SRC_CMD, prev);
-            safety_emit(s, XF_EVT_BRAKE_APPLIED, XF_BRAKE_SRC_CMD, 0u, now_ms);
+            safety_begin_braking(s, XF_BRAKE_SRC_CMD, XF_BRAKE_SRC_CMD, prev, now_ms);
             safety_update_aux(s);
             return XF_RES_OK;
         }
@@ -980,8 +1051,8 @@ xf_result_t xf_safety_handle_frame(xf_safety_t *s, const xf_frame_t *f, uint32_t
             }
             s->max_linear_mm_s = (uint16_t)m.value;
             safety_note_valid(s);
-            safety_ack_set(ack, f->cmd, XF_RES_OK, (uint16_t)m.value);
-            safety_emit(s, XF_EVT_CONFIG_APPLIED, m.param_id, (uint16_t)m.value, now_ms);
+            safety_ack_set(ack, f->cmd, XF_RES_OK, xf_u16_sentinel(m.value));
+            safety_emit(s, XF_EVT_CONFIG_APPLIED, m.param_id, xf_u16_sentinel(m.value), now_ms);
             safety_update_aux(s);
             return XF_RES_OK;
         }
@@ -993,8 +1064,8 @@ xf_result_t xf_safety_handle_frame(xf_safety_t *s, const xf_frame_t *f, uint32_t
             }
             s->max_angular_ddeg_s = (uint16_t)m.value;
             safety_note_valid(s);
-            safety_ack_set(ack, f->cmd, XF_RES_OK, (uint16_t)m.value);
-            safety_emit(s, XF_EVT_CONFIG_APPLIED, m.param_id, (uint16_t)m.value, now_ms);
+            safety_ack_set(ack, f->cmd, XF_RES_OK, xf_u16_sentinel(m.value));
+            safety_emit(s, XF_EVT_CONFIG_APPLIED, m.param_id, xf_u16_sentinel(m.value), now_ms);
             safety_update_aux(s);
             return XF_RES_OK;
         }
@@ -1046,6 +1117,9 @@ xf_result_t xf_safety_handle_frame(xf_safety_t *s, const xf_frame_t *f, uint32_t
             return XF_RES_REJECTED_STATE;
         }
         s->state = XF_STATE_READY;
+        /* ARM 成功即确认链路有效：刷新看门狗基准并清除 COMM_LOST */
+        s->last_valid_rx_ms = now_ms;
+        safety_clear_comm_lost(s);
         safety_update_aux(s);
         safety_ack_set(ack, f->cmd, XF_RES_OK, 0u);
         return XF_RES_OK;

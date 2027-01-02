@@ -9,6 +9,9 @@ uint16_t xf_crc16_ccitt_false(const uint8_t *data, size_t len)
     size_t i;
     int bit;
 
+    if (data == 0 && len > 0u) {
+        return crc; /* 防御：非法输入返回初值，不访问空指针 */
+    }
     for (i = 0; i < len; ++i) {
         crc ^= (uint16_t)((uint16_t)data[i] << 8);
         for (bit = 0; bit < 8; ++bit) {
@@ -33,6 +36,9 @@ uint32_t xf_crc32_update(uint32_t state, const uint8_t *data, size_t len)
     size_t i;
     int bit;
 
+    if (data == 0 && len > 0u) {
+        return crc; /* 防御：非法输入不访问空指针，保持状态不变 */
+    }
     for (i = 0; i < len; ++i) {
         crc ^= (uint32_t)data[i];
         for (bit = 0; bit < 8; ++bit) {

@@ -3,10 +3,10 @@
 
 校验内容：
   1. CRC-16/CCITT-FALSE 与 CRC-32/ISO-HDLC 标准校验向量；
-  2. firmware/docs/interfaces.md 中所有 UART 示例帧（AA 55 ...）：
-         VER == 0x02、LEN 与载荷长度一致、CRC-16 高字节在前且实算匹配；
-  3. firmware/docs/interfaces.md 中的 CAN 示例（标准帧 ID / DLC / Data）与命令表一致；
-  4. firmware/tests/test_protocol.c 中的 UART 示例帧向量与契约文档完全一致（>=12 条）。
+  2. firmware/docs/interfaces.md 中所有 UART 示例帧（AA 55 ...，最短合法帧 8 字节）：
+         VER == 0x02、CMD/LEN 合法、LEN 与载荷长度一致、CRC-16 高字节在前且实算匹配；
+  3. firmware/docs/interfaces.md 中 CAN 示例表格行（严格按列解析 ID / DLC / Data）与命令表一致；
+  4. firmware/tests/test_protocol.c 中的 UART 示例帧向量与契约文档完全一致（当前 36 条，含全部短帧）。
 
 用法：
   python firmware/tests/verify_vectors.py
@@ -124,8 +124,12 @@ CAN_EXAMPLES = [
     ("GIMBAL_OTA_STATUS", 0x410, 8, "01 19 00 00 00 00 01 00"),
 ]
 
-UART_RE = re.compile(r"\bAA 55(?:\s+[0-9A-Fa-f]{2}){10,}\b")
+# 最短合法 UART 帧：SOF(2)+VER+CMD+SEQ+LEN(4)+CRC16(2) = 8 字节，即 AA 55 后还有 6 字节。
+# （修复前误写为 {10,} 且 len<10 跳过，导致 LEN=0..3 的全部关键短帧被静默漏检。）
+UART_RE = re.compile(r"\bAA 55(?:\s+[0-9A-Fa-f]{2}){6,}\b")
 HEX_RE = re.compile(r"\b[0-9A-Fa-f]{2}\b")
+MIN_UART_FRAME_BYTES = 8
+EXPECTED_UART_VECTORS = 36
 
 
 def parse_hex(text: str) -> bytes:
@@ -146,7 +150,7 @@ def main() -> int:
         return 2
     doc_text = DOC.read_text(encoding="utf-8")
 
-    # 2. 提取并校验所有 UART 示例帧
+    # 2. 提取并校验所有 UART 示例帧（含 LEN=0..3 的短帧）
     doc_frames: list[str] = []
     frame_info: list[tuple[int, int]] = []
     for lineno, line in enumerate(doc_text.splitlines(), 1):
@@ -154,14 +158,25 @@ def main() -> int:
             raw = m.group(0)
             data = parse_hex(raw)
             doc_frames.append(" ".join(f"{b:02X}" for b in data))
-            if len(data) < 10:
-                errors.append(f"第 {lineno} 行 UART 帧过短：{raw}")
+            if len(data) < MIN_UART_FRAME_BYTES:
+                errors.append(f"第 {lineno} 行 UART 帧过短（{len(data)}B）：{raw}")
                 continue
             if data[0] != 0xAA or data[1] != 0x55:
                 errors.append(f"第 {lineno} 行 SOF 错误：{raw}")
+                continue
             ver, cmd, seq, plen = data[2], data[3], data[4], data[5]
             if ver != 0x02:
                 errors.append(f"第 {lineno} 行 VER 应为 0x02，实际 0x{ver:02X}：{raw}")
+            if cmd not in CMD_TABLE:
+                errors.append(f"第 {lineno} 行未知 CMD 0x{cmd:02X}：{raw}")
+            else:
+                min_len, max_len = CMD_TABLE[cmd][2], CMD_TABLE[cmd][3]
+                if cmd in (0x0B, 0x1B):  # OTA_DATA UART 上限 64
+                    max_len = 64
+                if not (min_len <= plen <= max_len):
+                    errors.append(
+                        f"第 {lineno} 行 CMD 0x{cmd:02X} LEN={plen} 超出允许范围 {min_len}..{max_len}：{raw}"
+                    )
             if plen > 64:
                 errors.append(f"第 {lineno} 行 LEN={plen} 超限：{raw}")
             if len(data) != 8 + plen:
@@ -173,46 +188,78 @@ def main() -> int:
                 errors.append(
                     f"第 {lineno} 行 CRC 不符：计算 0x{calc:04X}，文档 0x{wire:04X}：{raw}"
                 )
-            if cmd not in CMD_TABLE:
-                errors.append(f"第 {lineno} 行未知 CMD 0x{cmd:02X}：{raw}")
             frame_info.append((lineno, cmd))
 
-    if len(doc_frames) < 12:
-        errors.append(f"契约文档 UART 示例帧不足 12 条（实际 {len(doc_frames)} 条）")
+    doc_unique = set(doc_frames)
+    if len(doc_unique) < EXPECTED_UART_VECTORS:
+        errors.append(
+            f"契约文档唯一 UART 示例帧不足 {EXPECTED_UART_VECTORS} 条（实际 {len(doc_unique)} 条）"
+        )
 
-    # 3. 校验 CAN 示例（文档中同一行包含 ID、DLC 与 Data）
+    # 3. 校验 CAN 示例表格（严格按列解析：ID 单元格 / DLC 单元格 / Data 单元格）
     doc_lines = doc_text.splitlines()
-    for name, can_id, dlc, data_hex in CAN_EXAMPLES:
-        cmd = CAN_ID_TO_CMD.get(can_id)
-        if cmd is None:
-            errors.append(f"CAN 示例 {name}: ID 0x{can_id:X} 不在命令表")
+    found_can_rows: list[tuple[int, int, str]] = []
+    id_cell_re = re.compile(r"^`?(0x[0-9A-Fa-f]+)`?$")
+    data_cell_re = re.compile(r"^`?([0-9A-Fa-f ]*)`?$")
+    for lineno, line in enumerate(doc_lines, 1):
+        s = line.strip()
+        if not s.startswith("|") or not s.endswith("|"):
             continue
-        cname, _, min_len, max_len = CMD_TABLE[cmd]
-        if not (min_len <= dlc <= max_len):
-            errors.append(f"CAN 示例 {name}: DLC={dlc} 超出 {cname} 允许范围 {min_len}..{max_len}")
-        payload = parse_hex(data_hex) if data_hex else b""
-        if len(payload) != dlc:
-            errors.append(f"CAN 示例 {name}: Data 长度 {len(payload)} != DLC {dlc}")
-        id_tag = f"0x{can_id:X}"
-        matched = False
-        for line in doc_lines:
-            if id_tag in line and f"| {dlc} |" in line:
-                if dlc == 0 and data_hex == "":
-                    matched = True
-                    break
-                if data_hex and data_hex in line:
-                    matched = True
-                    break
-        if not matched:
-            errors.append(f"契约文档缺少 CAN 示例 {name}（{id_tag} / DLC {dlc} / {data_hex}）")
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        for idx in range(len(cells) - 2):
+            m_id = id_cell_re.match(cells[idx])
+            if not m_id:
+                continue
+            if not re.fullmatch(r"\d+", cells[idx + 1]):
+                continue
+            dlc = int(cells[idx + 1])
+            if dlc > 8:
+                continue
+            data_cell = cells[idx + 2]
+            if "无数据" in data_cell:
+                data_hex = ""
+            else:
+                m_data = data_cell_re.match(data_cell)
+                if not m_data:
+                    continue
+                data_hex = " ".join(m_data.group(1).split()).upper()
+            if data_hex == "" and dlc != 0 and "无数据" not in data_cell:
+                continue
+            can_id = int(m_id.group(1), 16)
+            cmd = CAN_ID_TO_CMD.get(can_id)
+            if cmd is None:
+                errors.append(f"第 {lineno} 行 CAN 示例 ID 0x{can_id:X} 不在命令表")
+                continue
+            cname, _, min_len, max_len = CMD_TABLE[cmd]
+            if not (min_len <= dlc <= max_len):
+                errors.append(
+                    f"第 {lineno} 行 CAN 示例 0x{can_id:X} DLC={dlc} 超出 {cname} 允许范围 {min_len}..{max_len}"
+                )
+            payload = parse_hex(data_hex) if data_hex else b""
+            if len(payload) != dlc:
+                errors.append(
+                    f"第 {lineno} 行 CAN 示例 0x{can_id:X} Data 长度 {len(payload)} != DLC {dlc}"
+                )
+            found_can_rows.append((can_id, dlc, data_hex))
 
-    # 4. 交叉校验 C 测试文件中的 UART 向量与文档一致
+    for name, can_id, dlc, data_hex in CAN_EXAMPLES:
+        expected_hex = " ".join(data_hex.split()).upper()
+        if not any(r[0] == can_id and r[1] == dlc and r[2] == expected_hex for r in found_can_rows):
+            errors.append(
+                f"契约文档缺少严格匹配的 CAN 示例 {name}（0x{can_id:X} / DLC {dlc} / `{expected_hex}`）"
+            )
+    if len(found_can_rows) < len(CAN_EXAMPLES):
+        errors.append(f"契约文档严格解析到的 CAN 示例行不足（{len(found_can_rows)} < {len(CAN_EXAMPLES)}）")
+
+    # 4. 交叉校验 C 测试文件中的 UART 向量与文档一致（必须含全部短帧）
     c_frames: set[str] = set()
     if TEST_PROTOCOL.exists():
         c_text = TEST_PROTOCOL.read_text(encoding="utf-8")
         for m in UART_RE.finditer(c_text):
             data = parse_hex(m.group(0))
             c_frames.add(" ".join(f"{b:02X}" for b in data))
+        if len(c_frames) < EXPECTED_UART_VECTORS:
+            errors.append(f"test_protocol.c 解析到的 UART 向量不足 {EXPECTED_UART_VECTORS} 条（实际 {len(c_frames)} 条）")
         doc_set = set(doc_frames)
         for f in sorted(c_frames - doc_set):
             errors.append(f"test_protocol.c 帧未出现在契约文档：{f}")
@@ -227,10 +274,14 @@ def main() -> int:
             print("  - " + e, file=sys.stderr)
         return 1
 
+    short_frames = [f for f in c_frames if len(parse_hex(f)) < 12]
     print(f"CRC-16/CCITT-FALSE 向量 0x29B1 ✓，CRC-32/ISO-HDLC 向量 0xCBF43926 ✓")
-    print(f"UART 示例帧 {len(doc_frames)} 条：VER=0x02 / LEN / CRC-16 全部实算通过 ✓")
-    print(f"CAN 示例 {len(CAN_EXAMPLES)} 条：ID / DLC / Data 与命令表一致 ✓")
-    print(f"test_protocol.c 与契约文档帧向量一致（{len(c_frames)} 条）✓")
+    print(
+        f"UART 示例帧：文档出现 {len(doc_frames)} 处 / 唯一 {len(doc_unique)} 条"
+        f"（含短帧 <12B：{len(short_frames)} 条）：VER=0x02 / CMD-LEN / CRC-16 全部实算通过 ✓"
+    )
+    print(f"CAN 示例严格表格解析 {len(found_can_rows)} 行：ID / DLC / Data 与命令表一致，期望 {len(CAN_EXAMPLES)} 条全部命中 ✓")
+    print(f"test_protocol.c 与契约文档帧向量一致（{len(c_frames)} 条，最短 {min(len(parse_hex(f)) for f in c_frames)} 字节）✓")
     print("ALL VECTORS VERIFIED")
     return 0
 

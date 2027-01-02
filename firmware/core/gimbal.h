@@ -52,6 +52,8 @@ typedef struct {
     int16_t actual_tilt_ddeg;
     int16_t target_pan_ddeg;
     int16_t target_tilt_ddeg;
+    uint32_t pan_step_frac;       /* 0..999：0.1°*ms 步进余数，避免高频 tick 低速丢步 */
+    uint32_t tilt_step_frac;
     uint16_t max_speed_ddeg_s;
     uint16_t cmd_speed_ddeg_s;
     uint8_t fault_flags;
