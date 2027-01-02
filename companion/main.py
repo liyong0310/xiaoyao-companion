@@ -6,7 +6,7 @@ import os
 import re
 import time
 
-from . import remote
+from . import medicine, remote
 from .asr import SpeechRecognizer
 from .chat import ChatBrain
 from .tts import Speaker
@@ -55,17 +55,17 @@ def _append_history(history: list, user_text: str, reply_text: str) -> None:
         del history[:-MAX_HISTORY]
 
 
-def _speaker_speak(speaker, text: str, stop_event=None) -> None:
+def _speaker_speak(speaker, text: str, stop_event=None) -> bool:
     if speaker is not None and speaker.available():
         if stop_event is None:
-            speaker.speak(text)
-        else:
-            speaker.speak(text, stop_event=stop_event)
+            return bool(speaker.speak(text))
+        return bool(speaker.speak(text, stop_event=stop_event))
+    return False
 
 
-def _speak(speaker, text: str, stop_event=None) -> None:
+def _speak(speaker, text: str, stop_event=None) -> bool:
     print(f"小药：{text}")
-    _speaker_speak(speaker, text, stop_event)
+    return _speaker_speak(speaker, text, stop_event)
 
 
 def _cleanup_wav(path: str | None) -> None:
@@ -240,15 +240,18 @@ def _play_remote_announcement(item: dict, speaker, controller) -> None:
         return
     previous_mode = controller.mode
     stop_event = controller.begin_activity("reminder", discard_pending=True)
+    spoken_ok = False
     try:
         logger.info(
             "远程播报开始 (command=%s, reminderId=%s)",
             command,
             reminder_id if reminder_id is not None else "-",
         )
-        _speak(speaker, text, stop_event)
+        spoken_ok = _speak(speaker, text, stop_event)
     finally:
         controller.end_activity(previous_mode)
+        # 播报完成通知（药盒 MQTT 联动据此回 played/failed；HTTP 侧语义不变）
+        controller.note_announcement_finished(reminder_id, spoken_ok)
 
 
 def _shutdown_remote(service) -> None:
@@ -262,6 +265,24 @@ def _shutdown_remote(service) -> None:
         service.server_close()
     except Exception:
         logger.exception("关闭远程控制服务监听套接字失败")
+
+
+def _start_medicine(controller):
+    """启动药盒 MQTT 服务（默认关闭；任何失败只记日志，不影响主程序）。"""
+    try:
+        return medicine.start_medicine_service(controller)
+    except Exception as exc:
+        logger.error("启动药盒 MQTT 服务异常: %s；机器人主程序继续运行", exc)
+        return None
+
+
+def _shutdown_medicine(service) -> None:
+    if service is None:
+        return
+    try:
+        service.stop()
+    except Exception:
+        logger.exception("关闭药盒 MQTT 服务失败")
 
 
 def run(voice: bool = True, mic: bool = False, wake: bool = False) -> None:
@@ -279,8 +300,10 @@ def run(voice: bool = True, mic: bool = False, wake: bool = False) -> None:
         controller = _build_remote_controller(recognizer, speaker, "idle")
         waker.open()
         remote_service = None
+        medicine_service = None
         try:
             remote_service = remote.start_remote_service(controller)
+            medicine_service = _start_medicine(controller)
             while True:
                 try:
                     # 0.2s 超时轮询：兼顾硬件唤醒事件与远程命令队列。
@@ -324,9 +347,12 @@ def run(voice: bool = True, mic: bool = False, wake: bool = False) -> None:
             print("\n小药已安全退出。")
         finally:
             try:
-                _shutdown_remote(remote_service)
+                _shutdown_medicine(medicine_service)
             finally:
-                waker.close()
+                try:
+                    _shutdown_remote(remote_service)
+                finally:
+                    waker.close()
         return
 
     if mic and recognizer is not None:
@@ -335,13 +361,18 @@ def run(voice: bool = True, mic: bool = False, wake: bool = False) -> None:
         print("=== 小药已上线（语音对话模式）===")
         controller = _build_remote_controller(recognizer, speaker, "listening")
         remote_service = None
+        medicine_service = None
         try:
             remote_service = remote.start_remote_service(controller)
+            medicine_service = _start_medicine(controller)
             _chat_loop(brain, speaker, recognizer, history, wake_mode=False)
         except KeyboardInterrupt:
             print("\n小药已安全退出。")
         finally:
-            _shutdown_remote(remote_service)
+            try:
+                _shutdown_medicine(medicine_service)
+            finally:
+                _shutdown_remote(remote_service)
         return
 
     print("=== 小药已上线（文字模式）===")

@@ -5,6 +5,8 @@ pyserial>=3.5
 faster-whisper>=1.0.0
 sherpa-onnx>=1.10.0
 soundfile>=0.12.1
+# 药盒 MQTT 联动（可选，默认关闭；仅在启用时延迟导入）；许可 EPL-2.0 / EDL-1.0
+paho-mqtt>=2.0
 
 # 离线单元测试（可选，开发环境安装）：
 # pytest>=8.0.0
