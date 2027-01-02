@@ -1,18 +1,18 @@
-# hardware/3d/ —— 小药「大猩猩」造型 3D 参数化源文件（阶段 6 前置，v0.1.0-r3）
+# hardware/3d/ —— 小药「大猩猩」造型 3D 参数化源文件（阶段 6 前置，v0.1.0-r4）
 
 | 项目 | 内容 |
 |---|---|
 | 文档编号 | XY-HW-3D-001 |
-| 版本 | v0.1.0-r3（初稿，参数化 OpenSCAD 源文件；已用 OpenSCAD 2021.01 渲染验证全部 12 个 .scad，11 个零件导出 STL 成功） |
+| 版本 | v0.1.0-r4（初稿，参数化 OpenSCAD 源文件；已用 OpenSCAD 2021.01 渲染验证全部 12 个 .scad，11 个零件导出 STL 成功；第三轮复审修订） |
 | 日期 | 2027-01-02 |
 | 负责方 | 「外观与版权」bot |
 | 造型 | 原创拟人化「大猩猩」形象（主人 2027-01-02 最终决定；此前方案作废） |
 | 版权标注 | **内部资料，保留所有权利**（主人 2027-01-02 确认 A8） |
-| 关联文档 | `docs/design/concept.md` v0.6、`docs/design/mechanical.md` v0.5、`hardware/bom.md` v0.4、`hardware/wiring.md` v0.2、`docs/ip/third-party.md` |
+| 关联文档 | `docs/design/requirements.md` v0.6、`docs/design/concept.md` v0.6、`docs/design/mechanical.md` v0.5、`hardware/bom.md` v0.4、`hardware/wiring.md` v0.2、`docs/ip/third-party.md` |
 
 > **重要说明（如实标注）**
 > - 本目录交付的是**文本可版本化的 OpenSCAD 参数化源文件（.scad）**，**不是** STL/STEP 大二进制，也**没有**在仓库中放 STL/3MF 成品。
-> - **已用 OpenSCAD 2021.01 实际渲染验证（2027-01-02）**：安装方式——`winget install OpenSCAD.OpenSCAD` 因权限/安装器取消（`0x800704c7`）未完成，改用官方便携版 `OpenSCAD-2021.01-x86-64.zip`（files.openscad.org，21,884,613B）解压到本地工具目录（`C:\Users\ASUS\AppData\Local\openscad-portable\zipapp\openscad-2021.01\openscad.com`，未改 PATH）；对 `hardware/3d/` 全部 12 个 `.scad` 执行 `openscad -o <out>.stl <file>.scad`：**11 个零件 rc=0 导出 STL 成功、无 warning/error**；`common/params.scad` 为参数库、无顶层几何（OpenSCAD 报 `Current top level object is empty`，属预期，已由 11 个零件 include 验证）。STL 产物仅放临时输出目录，**不提交入库**。渲染结果与 STL 切片/布尔干涉核对详见 §6.1。
+> - **已用 OpenSCAD 2021.01 实际渲染验证（2027-01-02）**：安装方式——`winget install OpenSCAD.OpenSCAD` 因权限/安装器取消（`0x800704c7`）未完成，改用官方便携版 `OpenSCAD-2021.01-x86-64.zip`（files.openscad.org，21,884,613B）解压到本地工具目录（`%LOCALAPPDATA%\openscad-portable\zipapp\openscad-2021.01\openscad.com`，未改 PATH）；对 `hardware/3d/` 全部 12 个 `.scad` 执行 `openscad -o <out>.stl <file>.scad`：**11 个零件 rc=0 导出 STL 成功、无 warning/error**；`common/params.scad` 为参数库、无顶层几何（OpenSCAD 报 `Current top level object is empty`，属预期，已由 11 个零件 include 验证）。STL 产物仅放临时输出目录，**不提交入库**。渲染结果与 STL 切片/布尔干涉核对详见 §6.1。
 > - **审核修订 r2（PR #20 第二轮复审）**：
 >   - **高-1** 腹部药仓三维干涉：翻盖面板移至托盘前缘外 0.5mm（x 105.5..109.5，z 150..244，y ±68），铰链轴移至托盘前缘外/底面下（x=107, z=144.5），铰链筒顶 z=149.5 与托盘底 z=150 留 0.5mm；托盘耳（y=[-30,0,30]）与翻盖筒（y=[-45,-15,15,45]）沿 y 交错（5mm 间隙）并由各自的支撑耳/连接叶连接到托盘/面板；自检脚本对翻盖实体 6766 个采样点在 0° 闭合与 10°..100° 翻转扫描下均不进入托盘实体。
 >   - **高-2** 底板孔位：星型地孔移至实体区 (-100, 50)；MCU 中心移到 x=63（板框 x 28..98，孔距 60×36，孔位 (33/93, ±18)），与电池托盘前壁 x=15 间隙 13mm、与安装耳最大 x=26 留 2mm；电池过线孔改到 (21,50)/(-115,50) Ø10（避开托盘壁/安装耳/MCU 板）；ToF 走线孔改到 (135,±90) 与 (98,32)，全部对 2mm 壁厚检查通过。
@@ -103,10 +103,10 @@ hardware/3d/
 ### 6.1.1 自检脚本（解析 .scad 实际几何 + 可选 OpenSCAD CLI 渲染）
 
 - 脚本：`hardware/3d/tools/check_scad_geometry.py`（纯 Python；内置轻量 OpenSCAD 子集解释器：module/for/if/赋值、translate/rotate/scale、union/difference/hull、cube/cylinder/sphere/rbox/rprism 与同文件模块调用；可选调用 OpenSCAD CLI 实际渲染）。
-- 运行（不启用 CLI，116 项）：`python hardware/3d/tools/check_scad_geometry.py`
-- 运行（启用 OpenSCAD CLI，130 项）：`python hardware/3d/tools/check_scad_geometry.py --openscad "C:/Users/ASUS/AppData/Local/openscad-portable/zipapp/openscad-2021.01/openscad.com"`（或设置 `OPENSCAD_BIN` / PATH 中的 `openscad.com`）。
-- 当前结果：**无 CLI 116 项通过 / 0 失败；启用 OpenSCAD 2021.01 后 130 项通过 / 0 失败**。
-- 几何检查内容（全部由解析出的 CSG/几何计算，不硬编码恒真断言）：12 个 `.scad` 括号平衡与解析；底盘 32 个孔/槽的 2D 壁厚/障碍/孔位（最小壁厚 3.61mm，MCU 孔 (33/93,±18)、MCU 板框 x28..98 与托盘前壁/安装耳净距 13/2mm、星型地孔 (-100,50)、ToF 孔 (135,±90)/(98,32)、电池过线孔 (21/-115,50)）；电池托盘 120×60×74（顶 z=103）、温度过孔贯通前壁；腹部药仓托盘/翻盖 CSG 三维干涉与 0..100° 翻转扫描（6766 采样点 0 侵入、净空 0.5mm/5mm 交错）；ESP32 仓铜柱孔不共面、内角螺柱/盖板孔 (±31.5,±26.5) 距圆角 6.0mm；长臂手部同心/壁厚、肩孔贯通；小件包围盒 z_min=0、电机支架螺钉头间隙 2.8mm、线夹开口 2.83mm/边距 1.9mm；face-gimbal 基座 OD99.3@z330（单边间隙 0.35mm）；以及跨文档一致性（急停/喇叭/仓位置、俯视图左右、README/版本、BOM-001 尺寸、mechanical §2.1 方向、急停待确认残留、PR #21 口径、Markdown 表格/围栏）。
+- 运行（不启用 CLI，117 项）：`python hardware/3d/tools/check_scad_geometry.py`
+- 运行（启用 OpenSCAD CLI，131 项）：`python hardware/3d/tools/check_scad_geometry.py --openscad "<openscad 可执行文件路径>"`（如便携版 `%LOCALAPPDATA%\openscad-portable\zipapp\openscad-2021.01\openscad.com`，或设置 `OPENSCAD_BIN` / PATH 中的 `openscad.com`）。
+- 当前结果：**无 CLI 117 项通过 / 0 失败；启用 OpenSCAD 2021.01 后 131 项通过 / 0 失败**。
+- 几何检查内容（全部由解析出的 CSG/几何计算，不硬编码恒真断言）：12 个 `.scad` 括号平衡与解析；底盘 32 个孔/槽的 2D 壁厚/障碍/孔位（最小壁厚 3.61mm，MCU 孔 (33/93,±18)、MCU 板框 x28..98 与托盘前壁/安装耳净距 13/2mm、星型地孔 (-100,50)、ToF 孔 (135,±90)/(98,32)、电池过线孔 (21/-115,50)）；电池托盘 120×60×74（顶 z=103）、温度过孔贯通前壁；腹部药仓托盘/翻盖 CSG 三维干涉与 0..100° 翻转扫描（6766 采样点 0 侵入、净空 0.5mm/5mm 交错）；ESP32 仓铜柱孔不共面、内角螺柱/盖板孔 (±31.5,±26.5) 距圆角 6.0mm；长臂手部同心/壁厚、肩孔贯通；小件包围盒 z_min=0、电机支架底板螺钉头间隙 2.8mm、立板卡箍孔 x=±22 与加强筋内侧间隙 0.8mm（旧 x=±24 干涉 -1.2mm）、线夹开口 2.83mm/边距 1.9mm；face-gimbal 基座 OD99.3@z330（单边间隙 0.35mm）；以及跨文档一致性（急停/喇叭/仓位置、俯视图左右、README/版本、BOM-001 尺寸、mechanical §2.1 方向、急停待确认残留、PR #21 口径、Markdown 表格/围栏）。
 - 局限：轻量解释器忽略 `rbox/rprism` 圆角（按包围盒处理）、`hull` 按并集近似；**以下 OpenSCAD 渲染与 STL 实测为最终判据**。
 
 ### 6.1.2 OpenSCAD 2021.01 实际渲染结果（12 个 .scad）
@@ -124,7 +124,7 @@ hardware/3d/
 | `xiaoyao-estop-bezel-v0.1.0.scad` | rc=0 成功 | 257,915 | 1,568 | [-30,30] / [-30,30] / [0,8.5] | 0.00mm |
 | `xiaoyao-face-gimbal-v0.1.0.scad` | rc=0 成功 | 555,263 | 3,328 | [-49.65,71] / [-61,61] / [330,444] | 0.00mm |
 | `xiaoyao-head-shell-v0.1.0.scad` | rc=0 成功 | 1,936,963 | 9,846 | [-89.81,104.98] / [-105,105] / [326.06,494.82] | 1.06mm |
-| `xiaoyao-small-parts-v0.1.0.scad` | rc=0 成功 | 881,886 | 5,232 | [-30,149] / [-25,107] / [0,50] | 0.00mm |
+| `xiaoyao-small-parts-v0.1.0.scad` | rc=0 成功 | 882,039 | 5,232 | [-30,149] / [-25,107] / [0,50] | 0.00mm |
 | `xiaoyao-torso-shell-v0.1.0.scad` | rc=0 成功 | 2,655,043 | 13,942 | [-105,105] / [-142,142.5] / [105,334] | 0.50mm |
 | `xiaoyao-visor-band-v0.1.0.scad` | rc=0 成功 | 74,459 | 428 | [-16.36,94.15] / [-94.17,94.17] / [380,445] | 0.05mm |
 | `common/params.scad` | rc=1（empty，预期） | — | — | — | 参数库无顶层几何 |
@@ -141,8 +141,6 @@ hardware/3d/
 
 ## 7. 版权与合规记录
 
-## 7. 版权与合规记录
-
 - 本目录 `.scad` 文件均为本项目原创编写；未使用第三方 3D 模型、图纸或参数化库；不使用任何品牌/知名 IP 的名称、Logo、标志性造型或素材。
 - 原创拟人化大猩猩形象；**不模仿/不雷同任何已有知名角色、影视、动漫、潮玩或商标**（不直接使用任何专有角色名）。
 - 许可证：**内部资料，保留所有权利**（A8 暂定）；正式对外或量产前，请主人委托专业知识产权代理/律师做商标/版权/外观设计专利检索（不构成法律意见）。
@@ -156,3 +154,4 @@ hardware/3d/
 | v0.1.0-r1 | 2027-01-02 | 按 PR #20 审核修复 H1（电机支架 XZ 立板/孔沿 y、小件 z>=0）、H2（长臂手部内腔同心与壁厚）、H3（电池托盘耳孔与底板孔同源 (±62,±32)、ToF 中路走线孔移到 x=90）、M1（腹部铰链托盘耳/翻盖筒 y 交错、同轴 Ø4.5 销孔）、M2（安装耳贴 z=0、孔与耳同中心贯通）、M3（颈部统一 `neck_hole_d = Ø100`）；新增 `tools/check_scad_geometry.py` 自检脚本 | 外观与版权 |
 | v0.1.0-r2 | 2027-01-02 | 第二轮复审修订：高-1 腹部翻盖三维外置/铰链外移与 0..100° 翻转无干涉；高-2 星型地孔 (-100,50)、MCU/过线孔/ToF 孔；中-3 线夹/温度过孔/肩孔修正；低-1 电机支架孔 x=±20；低-2 battery_h=74；低-3 face-gimbal OD99.3@z330、esp 孔不共面与内角螺柱/盖板孔；低-4 README `## 7.`/版本同步、BOM-001 尺寸统一、mechanical §2.1 方向、requirements/architecture 急停待确认清除；自检脚本重写为解析 .scad 实际几何 | 外观与版权 |
 | v0.1.0-r3 | 2027-01-02 | **OpenSCAD 2021.01 渲染验证**：官方便携版（winget 安装器取消 0x800704c7 后改 zip）逐个渲染全部 12 个 `.scad`，11 个零件 rc=0 导出 STL 成功（约 12.2MB，临时目录不入库），`params.scad` 为空预期；STL 切片/射线/布尔核对 36 项全过（含高-1 旧几何对照 124KB 非空 vs 新几何 empty）；渲染验证中发现 MCU x=60 与托盘安装耳 1×2mm 交叠，调整为 x=63（板框 28..98，孔 33/93），板框-耳净距 2mm；自检脚本新增可选 `--openscad` CLI 渲染校验（130 项全过；无 CLI 116 项全过）；README/文档版本同步，SCAD 头注释更新为已渲染验证 | 外观与版权 |
+| v0.1.0-r4 | 2027-01-02 | 第三轮复审修订：清理 README 宿主机个人绝对路径（改为 `%LOCALAPPDATA%` / `<openscad 可执行文件路径>`）；删除重复的 `## 7. 版权与合规记录` 标题；`xiaoyao-small-parts` 电机支架立板卡箍孔由 x=±24 内收至 x=±22（下排螺钉头与加强筋内侧 x=±26 间隙 0.8mm，原重叠 1.2mm），自检脚本补查该干涉（117 项无 CLI / 131 项含 OpenSCAD 全过），重新渲染 small-parts STL 882,039B（原 881,886B，bbox 不变） | 外观与版权 |

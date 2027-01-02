@@ -8,7 +8,7 @@
 | 负责方 | 「外观与版权」bot |
 | 状态 | 初稿；型号候选待选型与「硬件嵌入式」对齐；**不构成采购清单**，所有采购由主人确认后执行 |
 | 版权标注 | **内部资料，保留所有权利**（主人 2027-01-02 确认 A8） |
-| 关联文档 | `docs/design/requirements.md` v0.5、`docs/design/concept.md` v0.6、`docs/design/architecture.md` v0.4、`docs/design/mechanical.md` v0.5、`hardware/wiring.md` v0.2、`hardware/3d/README.md`（v0.1.0-r3）、`docs/ip/third-party.md` |
+| 关联文档 | `docs/design/requirements.md` v0.6、`docs/design/concept.md` v0.6、`docs/design/architecture.md` v0.4、`docs/design/mechanical.md` v0.5、`hardware/wiring.md` v0.2、`hardware/3d/README.md`（v0.1.0-r3）、`docs/ip/third-party.md` |
 
 > **说明**：
 > 1. 依据主人 2027-01-02 确认：A2 **预算充足，可选更好器件** → 新增器件按「基础 / 推荐 / 更好」三档给候选（见 §4 档位说明），**不写死未确认价格**，仅给价差量级估算（待询价确认）。

@@ -8,7 +8,7 @@
 | 负责方 | 「外观与版权」bot |
 | 状态 | 结构初稿；基线尺寸为推荐/草案值（主人未填具体数值，全部**待确认**）；需与「硬件嵌入式」对齐接口尺寸并待实物测量/规格书确认 |
 | 版权标注 | **内部资料，保留所有权利**（主人 2027-01-02 确认 A8） |
-| 关联文档 | `docs/design/requirements.md` v0.5、`docs/design/concept.md` v0.6、`docs/design/architecture.md` v0.4、`hardware/bom.md` v0.4、`hardware/wiring.md` v0.2、`hardware/3d/README.md`（v0.1.0-r3）、`firmware/docs/interfaces.md`（v0.2，PR #21 待合入）、`firmware/docs/mcu_candidates.md`（PR #21 待合入） |
+| 关联文档 | `docs/design/requirements.md` v0.6、`docs/design/concept.md` v0.6、`docs/design/architecture.md` v0.4、`hardware/bom.md` v0.4、`hardware/wiring.md` v0.2、`hardware/3d/README.md`（v0.1.0-r3）、`firmware/docs/interfaces.md`（v0.2，PR #21 待合入）、`firmware/docs/mcu_candidates.md`（PR #21 待合入） |
 
 > **状态约定**：**已定** = 主人确认或固件侧接口契约明确；**草案** = 本方向初步结构方案，待评审；**待确认** = 需主人/硬件嵌入式/实物测量确认。本文不提供危险接线、带电操作或高压施工步骤；所有切割、焊接、接线、通电与打印由主人或具备资质人员按器件规格书执行。本文不构成法律意见。
 

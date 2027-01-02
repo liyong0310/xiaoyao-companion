@@ -1476,6 +1476,23 @@ def main(openscad_bin: str | None = None) -> int:
     check(len(base_holes_bottom) == 4 and len(gussets) >= 2 and head_gap >= 2.0,
           "电机支架底板 M3 螺钉头与加强筋间隙 >=2mm",
           f"base_holes={[(round(x,1),round(y,1)) for x,y in base_holes_bottom]}, gussets={len(gussets)}, min_gap={head_gap:.2f}mm")
+    # 立板卡箍孔（沿 y，穿过 y=-18 的 XZ 立板）下排 z=14 的螺钉头/螺母与加强筋内侧 |x|=26 不重叠（>=0.5mm）
+    plate_holes = []
+    for prim, M in mb_prims:
+        if prim.kind == "cyl" and abs(2 * prim.dims[0] - P["m3_hole_d"]) < 0.01:
+            p0 = apply_mat(M, (0, 0, prim.dims[1])); p1 = apply_mat(M, (0, 0, prim.dims[2]))
+            if abs(p0[1] - p1[1]) > 1.0 and abs((p0[1] + p1[1]) / 2 + 18) < 0.2:
+                plate_holes.append((round(p0[0], 2), round((p0[2] + p1[2]) / 2, 2)))
+    clamp_gap = 1e9
+    for hx0, hz0 in plate_holes:
+        for (gx0, gx1, gy0, gy1, gz0, gz1) in gussets:
+            # 螺钉头在立板内侧 y=-16 面，沿 x/z 投影为半径 head_r 的圆，与加强筋 x/z 矩形间隙
+            if gz0 - 0.1 <= hz0 <= gz1 + 0.1:
+                dx = max(gx0 - hx0, 0.0, hx0 - gx1)
+                clamp_gap = min(clamp_gap, dx - head_r)
+    check(len(plate_holes) == 4 and clamp_gap >= 0.5,
+          "电机支架立板卡箍孔（x=±22）螺钉头与加强筋内侧 |x|=26 间隙 >=0.5mm",
+          f"plate_holes={sorted(plate_holes)}, min_gap={clamp_gap:.2f}mm（旧 x=±24 为 -1.20mm）")
     # 线夹：盒体/线槽圆柱/固定孔
     cc_node, _ = eval_file(small_file, P, "cable_clip")
     cc_items = collect_prims(cc_node)
@@ -1599,8 +1616,8 @@ def main(openscad_bin: str | None = None) -> int:
         check(False, "L2 俯视图/正视图解析", "未找到代码块")
     # 低-4：README 标题/版本同步
     check("## 7. 版权与合规记录" in rd, "3d README 含 ## 7. 版权与合规记录 标题", "")
-    check("v0.1.0-r3" in rd and "concept.md` v0.6" in rd and "mechanical.md` v0.5" in rd and "bom.md` v0.4" in rd,
-          "3d README 版本号与关联文档同步（r3 / concept v0.6 / mechanical v0.5 / bom v0.4）", "")
+    check("v0.1.0-r4" in rd and "requirements.md` v0.6" in rd and "concept.md` v0.6" in rd and "mechanical.md` v0.5" in rd and "bom.md` v0.4" in rd,
+          "3d README 版本号与关联文档同步（r4 / requirements v0.6 / concept v0.6 / mechanical v0.5 / bom v0.4）", "")
     # 低-4：BOM-001 占位尺寸与 mechanical 一致
     b001 = next((l for l in bom.splitlines() if l.startswith("| BOM-001 |")), "")
     check("130(x)×160(y)×105(z)" in b001 and "160×130×85" not in b001,

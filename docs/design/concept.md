@@ -8,7 +8,7 @@
 | 负责方 | 「外观与版权」bot |
 | 状态 | 概念方案初稿；依据主人 2027-01-02 确认结果（A1/A2/A3/A5/A6/A8/A9、B6 等）与 2027-01-02 最终决定（A4 大猩猩形象、A7 实体功能键/配饰按键）设计；尺寸/配色/材质待主人评审确认 |
 | 版权标注 | **内部资料，保留所有权利**（主人 2027-01-02 确认 A8：许可证暂未定） |
-| 关联文档 | `docs/design/requirements.md` v0.5、`docs/design/mechanical.md` v0.5、`hardware/bom.md` v0.4、`hardware/wiring.md` v0.2、`hardware/3d/README.md`（v0.1.0-r3）、`docs/ip/third-party.md` |
+| 关联文档 | `docs/design/requirements.md` v0.6、`docs/design/mechanical.md` v0.5、`hardware/bom.md` v0.4、`hardware/wiring.md` v0.2、`hardware/3d/README.md`（v0.1.0-r3）、`docs/ip/third-party.md` |
 
 > **声明（不构成法律意见）**：本文为原创概念设计文档，角色形象为原创拟人化「大猩猩」，示意图均为本项目自绘 ASCII 图形，未引用任何第三方图片、模型、字体或图标，不使用任何受版权保护的现成角色素材。**大猩猩题材需避免与任何知名角色、影视、动漫、潮玩或商标雷同**（不模仿任何具体卡通/影视大猩猩角色的脸型、配色、表情、配饰或标志性特征）；正式对外发布、商标注册或量产前，须由主人委托专业知识产权代理/律师进行商标/版权/外观设计专利检索并评估风险。本文档不构成法律意见。
 

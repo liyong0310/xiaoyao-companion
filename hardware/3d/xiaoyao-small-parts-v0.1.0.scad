@@ -34,8 +34,8 @@ module motor_bracket() {
         }
         // 电机夹持孔（Ø37 占位，轴线沿 y，贯穿 XZ 立板；孔上下/左右留 >=3.5mm 壁厚）
         translate([0, -18, 28]) rotate([90, 0, 0]) cylinder(h = 24, d = 37, center = true);
-        // 立板 4x M3 固定/卡箍孔（沿 y 贯穿立板）
-        for (xx = [-24, 24], zz = [14, 40]) {
+        // 立板 4x M3 固定/卡箍孔（沿 y 贯穿立板；x=±22，下排 z=14 螺钉头与加强筋内侧 |x|=26 留 0.8mm 不重叠）
+        for (xx = [-22, 22], zz = [14, 40]) {
             translate([xx, -18, zz]) rotate([90, 0, 0]) cylinder(h = 24, d = m3_hole_d, center = true);
         }
         // 底板 4x M3 固定孔（沿 z 贯穿底板；x=±20 使 M3 螺钉头与加强筋留 >=2.8mm 间隙）
