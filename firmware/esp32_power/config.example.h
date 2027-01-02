@@ -31,7 +31,7 @@
 #define XIAOYAO_DEFAULT_PULSE_MS   800
 #define XIAOYAO_MIN_PULSE_MS       500
 #define XIAOYAO_MAX_PULSE_MS       1000
-#define XIAOYAO_MIN_INTERVAL_MS    5000   /* 最小脉冲间隔（冷却/防连按），待确认 */
+#define XIAOYAO_MIN_INTERVAL_MS    5000   /* 最小脉冲间隔（冷却/防连按），从脉冲结束时起算，待确认 */
 #define XIAOYAO_RELAY_DEBOUNCE_MS  20     /* 继电器控制抖动/去抖占位，待硬件确认 */
 
 /* ---------- 重试（默认 0；仅本地确认的驱动故障可配 1 次，待确认） ---------- */

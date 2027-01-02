@@ -30,7 +30,7 @@ esp32_power/
 - 状态主题：`xiaoyao/power/status`（ESP32 发布，QoS 1，建议 retained；LWT 报 `offline`）。主题命名待主人确认（多设备前缀等）。
 - 命令载荷：`{"v":1,"action":"power_pulse","request_id":"...","duration_ms":800}`；`duration_ms` 范围 500~1000，越界拒绝。
 - 状态载荷：`state`（`boot`/`idle`/`pulsing`/`cooldown`/`error`/`offline`）、`result`（`accepted`/`ok`/`duplicate`/`busy`/`rejected`/`failed`/`timeout`/`offline`）、`request_id`、`duration_ms`、`uptime_ms`、`fw_version`、`ts`。
-- 最小脉冲间隔默认 5000ms（待确认）；同一 `request_id` 去重窗口内不重复触发；重试默认 0 次（硬件支持故障回读时可配最多 1 次，待确认）。
+- 最小脉冲间隔默认 5000ms（待确认，冷却期从脉冲结束时起算）；同一 `request_id` 去重窗口内不重复触发；重试默认 0 次（硬件支持故障回读时可配最多 1 次，待确认）。
 - 鉴权：MQTT broker 用户名/密码或客户端证书（待确认），凭据仅存本地配置或 NVS；broker 建议部署在不依赖 Jetson 的位置（Jetson 关机后仍可用）。
 
 ## 安全要点
