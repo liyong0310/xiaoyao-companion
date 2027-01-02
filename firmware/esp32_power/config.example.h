@@ -1,12 +1,13 @@
 /*
- * 小药 ESP32 远程开机固件 —— 本地配置示例（空占位模板）
+ * 小药 ESP32 远程开机固件 —— 本地配置示例（空占位模板，契约 v0.2）
  *
  * 使用方法：复制本文件为 config.local.h 并填写本机参数（或改为通过 NVS 烧录）。
  * config.local.h 已被 firmware/.gitignore 忽略，严禁提交真实凭据/密码/证书。
  * 本示例文件仅包含空字符串与占位值，不含任何真实密钥、密码或证书。
  *
- * 参数均为 v0.1 占位/默认值，最终以主人确认与真机实测为准
- * （见 firmware/docs/interfaces.md 第 5 节与第 11 节）。
+ * 参数按主人确认 B9 冻结（ESP32 常电、光耦隔离继电器、主题、QoS1、TLS+鉴权、
+ * 冷却 5s、不自动重试、status retained + LWT）；其余占位以真机实测为准
+ * （见 firmware/docs/interfaces.md 第 5 节、第 10 节与第 13 节）。
  */
 #ifndef XIAOYAO_CONFIG_LOCAL_H
 #define XIAOYAO_CONFIG_LOCAL_H
@@ -37,7 +38,11 @@
 /* ---------- 重试（默认 0；仅本地确认的驱动故障可配 1 次，待确认） ---------- */
 #define XIAOYAO_POWER_RETRY_MAX    0      /* 允许 0 或 1 */
 
-/* ---------- 固件版本（占位） ---------- */
-#define XIAOYAO_FW_VERSION         "0.1.0-draft"
+/* ---------- 固件版本（v0.2，B12 版本上报） ---------- */
+#define XIAOYAO_FW_VERSION         "0.2.0"
+#define XIAOYAO_PROTOCOL_VER       2
+
+/* ---------- OTA（v0.2 仅设计，默认关闭；见契约第 10.4 节） ---------- */
+#define XIAOYAO_OTA_ENABLED        0      /* 1=启用 MQTT OTA（需授权升级端 ACL 与双分区） */
 
 #endif /* XIAOYAO_CONFIG_LOCAL_H */
