@@ -17,7 +17,7 @@
 
 ### 1.1 架构与边界
 
-药盒是**独立设备**（主控 ESP32 开发板，不属于陪伴机器人整机内部），通过局域网 MQTT 与 Jetson 上的 companion 联动；机器人电池侧仅预留电源位与安装位，**药盒链路不经过底盘 MCU / 云台**，不复用 `xiaoyao/power*` 主题，也不修改 ESP32 远程开机固件协议。
+药盒是**独立设备**（主控 ESP32 开发板，不属于陪伴机器人整机内部），通过局域网 MQTT 与 Jetson 上的 companion 联动；机器人电池侧仅预留电源位与安装位，**药盒链路不经过底盘 MCU / 云台**，不复用 `xiaoyao/power` / `xiaoyao/power/#` 主题，也不修改 ESP32 远程开机固件协议。
 
 ```
 ┌──────────────┐   HTTP /api/v1（Bearer，v1.3）   ┌──────────────────────────────┐
@@ -28,7 +28,7 @@
 │ 药盒 ESP32    │ ◀──────────────────────────────▶ │  本地 mosquitto 系统服务      │
 └──────────────┘   xiaoyao/medicine/<boxId>/...    └──────────────────────────────┘
                                                          │（互不经过）
-┌──────────────┐   MQTT xiaoyao/power*（ESP32 既有）       ▼
+┌──────────────┐   MQTT xiaoyao/power/#（ESP32 既有）       ▼
 │ ESP32 继电器  │ ◀── 独立 broker（不在 Jetson）     底盘/云台 MCU（CAN/UART，现有契约）
 └──────────────┘
 ```
@@ -77,7 +77,7 @@
 | 监听端口 | **8883（TLS，默认/生产）**；1883（明文）**仅限一期联调**且仅可信局域网 |
 | 匿名访问 | 禁止（`allow_anonymous false`），所有客户端必须用户名密码认证 |
 | 账号模型 | 每客户端独立账号：`xiaoyao-companion`（Jetson）+ 每药盒 `box-<boxId>`（如 `box-box01`）；不复用现有 `XIAOYAO_REMOTE_TOKEN` |
-| 权限模型 | `acl_file` 按账号与主题最小权限；药盒账号只能读写自己 `boxId` 下的主题，禁止 `#` 通配订阅；所有药盒/companion 账号均不得读写 `xiaoyao/power*` |
+| 权限模型 | `acl_file` 按账号与主题最小权限；药盒账号只能读写自己 `boxId` 下的主题，禁止 `#` 通配订阅；所有药盒/companion 账号均不得读写 `xiaoyao/power` 与 `xiaoyao/power/#` |
 
 Jetson 关机/重启期间 broker 不可用：药盒本地提醒仍应正常触发（声光/屏幕），`status` 等 retained 状态在重连后恢复一致；companion 启动后重连并读取 retained `status`。
 
@@ -98,8 +98,8 @@ Jetson 关机/重启期间 broker 不可用：药盒本地提醒仍应正常触�
 - **一期联调临时降级**：药盒侧 TLS 栈未就绪时，可临时使用明文 1883 + 强随机密码 + ACL，**仅限可信局域网**，companion 启动日志必须给出显著告警（`XIAOYAO_MEDICINE_MQTT_TLS=0`）；**上线前必须切回 TLS 8883**。
 - **mTLS（客户端证书）**：可选二期增强（`XIAOYAO_MEDICINE_MQTT_CLIENT_CERT` / `_CLIENT_KEY` 已预留），v1 默认不启用。
 - **证书要点（占位，不写真实 IP/私钥/凭据）**：
-  - 离线生成自签 CA（如 `<CA_KEY>` 权限 0600，仅用于签发，不放在 broker 上或最小可见）；CA 证书分发给 broker 与各客户端（companion、每个药盒）。
-  - 服务器证书须包含 Jetson 局域网 IP/主机名 **SAN**；`mosquitto` 配置 `cafile`、`certfile`、`keyfile`，设置 `tls_version tlsv1.2`（禁用旧协议）。
+  - 离线生成自签 CA：**CA 私钥与证书保存在独立的 root 仅可读目录（如 `/root/xiaoyao-ca/`，`root:root 0700`），不放入 broker 读取的证书目录**；仅将 CA **证书**（公钥部分）分发给 broker 与各客户端（companion、每个药盒）。
+  - 服务器证书须包含 Jetson 局域网 IP/主机名 **SAN**，并带完整 X.509 v3 扩展（`basicConstraints`、`keyUsage`、`extendedKeyUsage=serverAuth`，CA 带 `basicConstraints=critical,CA:TRUE`、`keyUsage=critical,keyCertSign,cRLSign`）；`mosquitto` 配置 `cafile`、`certfile`、`keyfile`，设置 `tls_version tlsv1.2`（禁用旧协议）。
   - 药盒与 companion 使用 CA 证书校验服务器证书与主机名（`tls_insecure_set(False)`，禁止跳过校验）。
   - 证书与私钥不入库、不写文档、不打印日志；轮换时在维护窗口更新并重启 broker/重连客户端。
 
@@ -109,9 +109,9 @@ Jetson 关机/重启期间 broker 不可用：药盒本地提醒仍应正常触�
 
 | 账号 | 允许发布（write） | 允许订阅（read） | 明确拒绝 |
 |---|---|---|---|
-| `xiaoyao-companion` | `xiaoyao/medicine/+/reminder/result`、`xiaoyao/medicine/+/time/sync`；二期预留：`+/reminder/play`、`+/reminder/cancel`、`+/plan/set` | `xiaoyao/medicine/+/status`、`+/heartbeat`、`+/event`、`+/reminder/triggered`、`+/ack`；二期预留：`+/plan/state` | `xiaoyao/power*`、其他前缀 |
-| `box-<boxId>`（以 `box01` 为例） | `xiaoyao/medicine/box01/status`（含 LWT）、`.../heartbeat`、`.../event`、`.../reminder/triggered`、`.../ack`；二期预留：`.../plan/state` | `xiaoyao/medicine/box01/reminder/result`、`.../time/sync`；二期预留：`.../reminder/play`、`.../reminder/cancel`、`.../plan/set` | 其他 `boxId` 的任何主题、`xiaoyao/power*`、`#` 通配 |
-| `esp32-power`（既有，不在本协议范围） | `xiaoyao/power/status` | `xiaoyao/power` | `xiaoyao/medicine*` |
+| `xiaoyao-companion` | `xiaoyao/medicine/+/reminder/result`、`xiaoyao/medicine/+/time/sync`；二期预留：`+/reminder/play`、`+/reminder/cancel`、`+/plan/set` | `xiaoyao/medicine/+/status`、`+/heartbeat`、`+/event`、`+/reminder/triggered`、`+/ack`；二期预留：`+/plan/state` | `xiaoyao/power/#`、其他前缀 |
+| `box-<boxId>`（以 `box01` 为例） | `xiaoyao/medicine/box01/status`（含 LWT）、`.../heartbeat`、`.../event`、`.../reminder/triggered`、`.../ack`；二期预留：`.../plan/state` | `xiaoyao/medicine/box01/reminder/result`、`.../time/sync`；二期预留：`.../reminder/play`、`.../reminder/cancel`、`.../plan/set` | 其他 `boxId` 的任何主题、`xiaoyao/power/#`、`#` 通配 |
+| `esp32-power`（既有，不在本协议范围） | `xiaoyao/power/status` | `xiaoyao/power` | `xiaoyao/medicine/#` |
 
 > LWT 遗嘱发布到 `status` 主题，因此药盒账号必须拥有自己 `status` 主题的写权限（由 broker 代发遗嘱）。具体 ACL 语法见第 10 节部署示例。
 
@@ -119,7 +119,7 @@ Jetson 关机/重启期间 broker 不可用：药盒本地提醒仍应正常触�
 
 - MQTT 用户名/密码与 `XIAOYAO_REMOTE_TOKEN` **完全独立**（不同环境变量、不同验证主体、不同 ACL），不得复用。
 - companion 凭据只从环境变量或 `0600` 本地配置文件（如 `~/.config/xiaoyao/medicine-mqtt.env`，属主本人可读）读取；**不写入仓库、不写入日志、不出现在命令行参数、不进入错误消息**。
-- broker 侧密码使用 `mosquitto_passwd` 生成哈希（不存明文），`password_file`/`acl_file` 权限 `0600`、所在目录 `0700`。
+- broker 侧密码使用 `mosquitto_passwd` 生成哈希（不存明文）；`password_file`/`acl_file` 由 `mosquitto` 服务用户可读（属主 `mosquitto:mosquitto`，权限 `0600`；或 `root:mosquitto` + `0640`），所在目录不得对其他用户开放写权限。
 - 任何真实凭据、CA 私钥、Jetson 局域网 IP 均不入库、不写文档。
 - 药盒侧凭据保存在设备本地（NVS/分区），不通过 MQTT 下发、不随日志输出；错误凭据应退避重连，不高频重试。
 
@@ -142,7 +142,7 @@ Jetson 关机/重启期间 broker 不可用：药盒本地提醒仍应正常触�
 
 ### 3.1 命名空间与标识
 
-- 顶层命名空间：**`xiaoyao/medicine/`**（与 `xiaoyao/power*`、`xiaoyao/ota/esp32` 明确分离）。
+- 顶层命名空间：**`xiaoyao/medicine/`**（与 `xiaoyao/power` / `xiaoyao/power/#`、`xiaoyao/ota/esp32` 明确分离）。
 - 主题结构：`xiaoyao/medicine/<boxId>/<channel>[/<subchannel>]`。
 - `<boxId>` 规则：`^[a-z0-9][a-z0-9_-]{0,31}$`（1~32 字符，小写字母/数字/`_`/`-`），**必须与 payload 中的 `boxId` 完全一致**，否则丢弃并记告警。v1 验证单盒默认 `box01`；多药盒时每盒一个 `boxId`，companion 通配订阅 `xiaoyao/medicine/+/<channel>`，并用 `XIAOYAO_MEDICINE_BOX_IDS` 白名单过滤（空 = 接受任意合法 `boxId` 并启动告警；生产建议显式配置，如 `box01` 或 `box01,box02`）。
 - **药仓/药格标识不放入主题层级**：统一放在 payload 的 `slot` 字段（1~99 整数；具体编号与药盒结构对应关系待药盒成型后补充），避免主题数随药格膨胀与 ACL 复杂化。二期如需按药格 retained 状态，再评估扩展子主题。
@@ -170,8 +170,8 @@ Jetson 关机/重启期间 broker 不可用：药盒本地提醒仍应正常触�
 - `heartbeat`：每 30s 一次（建议 30~60s）。
 - `event`：事件触发；同类事件限频（建议 ≤1 次/秒，抖动去抖 ≥200ms）；低电量等状态类事件仅在状态变化时发。
 - `reminder/triggered`：每个 `(scheduleId, 日期, 时刻)` 仅触发一次；QoS1 重投/重连重发靠 `reminderId` 去重。
-- `reminder/result`：收到 `triggered` 后立即回 `accepted` 或 `skipped`/`failed`，播报完成后（`PLAYED_RECEIPT=1`）回 `played`。
-- `time/sync`：companion 连接 broker 后及检测到药盒 `tsSource="unsynced"` 时立即发一次，之后按 `XIAOYAO_MEDICINE_TIME_SYNC_INTERVAL_SEC`（默认 6h）周期发送或按药盒请求发送。
+- `reminder/result`：收到 `triggered` 后立即回 `accepted` 或 `skipped`/`failed`；播报**正常完成**后（`PLAYED_RECEIPT=1`）回 `played`（异常/取消只回 `failed`，不发 `played`）。
+- `time/sync`：companion 连接 broker 后对已识别 `boxId`（`XIAOYAO_MEDICINE_BOX_IDS` 白名单或合法 `status`/`heartbeat` 发现的 `boxId`）发送一次；检测到 `status`/`heartbeat` 中 `tsSource="unsynced"` 或收到 `event="time_skew"` 时按需补发（同一 `boxId` 短冷却，如 ≥60s 防抖）；之后按 `XIAOYAO_MEDICINE_TIME_SYNC_INTERVAL_SEC`（默认 6h）周期发送。
 
 ### 3.3 订阅关系
 
@@ -205,7 +205,7 @@ Jetson 关机/重启期间 broker 不可用：药盒本地提醒仍应正常触�
 
 companion 与药盒两侧都应实现：
 
-1. **整条丢弃并告警**（日志不含敏感内容）：JSON 解析失败、非对象、载荷 > 4096 字节、缺必填字段、字段类型不符（如数字传成字符串）、`schemaVersion` 不支持、字符串超长、数值越界。命令类校验失败可在 `ack` 中回 `result: "rejected"`。
+1. **整条丢弃并告警**（日志不含敏感内容）：JSON 解析失败、非对象、载荷 > 4096 字节、缺必填字段、字段类型不符（如数字传成字符串）、`schemaVersion` 不支持、字符串超长、数值越界。命令类校验失败可在 `ack` 中回 `result: "rejected"`；`reminder/triggered` 按 5.5 节区分：外层/关键标识（`boxId`、`reminderId`）失败直接丢弃不回执，仅其余业务字段失败才回 `reminder/result(skipped, reason="rejected")`。
 2. **未知字段忽略**（向前兼容）；**未知 `type` / 未知 `event` 忽略并计数**，不崩溃、不改变状态。
 3. **`boxId` 校验**：与主题中的 `<boxId>` 不一致、不在白名单或格式非法 → 丢弃并记告警。
 4. **字符串长度上限**：`medName` ≤ 40 字符、`doseText` ≤ 40 字符、`displayText` ≤ 200 字符、`scheduleId` ≤ 32 字符、`reminderId` ≤ 64 字符、`msgId`/`cmdId` 1~64 字符；超限拒绝（不静默截断，避免误导）。
@@ -289,7 +289,8 @@ LWT 遗嘱（连接时注册，retained、QoS1；`ts` 为连接时刻，消费�
   "uptimeSec": 123456,
   "batteryPercent": 85,
   "rssiDbm": -58,
-  "state": "idle"
+  "state": "idle",
+  "tsSource": "synced"
 }
 ```
 
@@ -299,6 +300,7 @@ LWT 遗嘱（连接时注册，retained、QoS1；`ts` 为连接时刻，消费�
 | `batteryPercent` | int | 否 | 0~100 |
 | `rssiDbm` | int | 否 | Wi-Fi 信号强度，典型 -100~0 |
 | `state` | string | 否 | 药盒当前业务状态（如 `idle` / `alerting` / `error`） |
+| `tsSource` | string | 否 | 与 `status.tsSource` 一致：`synced`（已校时）/ `unsynced`（未校时），缺省按 `unsynced` 谨慎处理；随心跳周期上报，便于 companion 及时发现时钟失步 |
 
 ### 5.3 `event`（药盒→Jetson，QoS1，不 retained，v1 启用）
 
@@ -322,7 +324,7 @@ LWT 遗嘱（连接时注册，retained、QoS1；`ts` 为连接时刻，消费�
 | `event` | string | 是 | 事件名（见下表）；未知事件忽略并计数 |
 | `eventId` | string | 否 | 事件唯一 ID，≤64 字符，用于去重/追踪 |
 | `slot` | int | 事件相关 | 1~99 |
-| `detail` | object | 否 | 事件附加信息 |
+| `detail` | object | 否 | 事件附加信息；**除 `slot` 外的事件特有字段统一放入 `detail` 对象**（如 `detail.action`、`detail.batteryPercent`、`detail.code`、`detail.message`、`detail.summary`、`detail.planVersion`、`detail.skewSec`、`detail.reminderId`） |
 | `seq` | int | 否 | 递增序号 |
 
 事件枚举（均为药盒能力相关，不支持的事件不会发送；详见 1.2 与第 11 节）：
@@ -331,13 +333,13 @@ LWT 遗嘱（连接时注册，retained、QoS1；`ts` 为连接时刻，消费�
 |---|---|---|---|
 | `lid_opened` / `lid_closed` | 盒盖开/合 | — | 需盒盖传感器 |
 | `slot_opened` / `slot_closed` | 药仓开/合 | `slot` | 需药仓检测 |
-| `pill_taken` | 取药/服药确认 | `slot`、可选 `reminderId` | 需称重/红外/按键等确认手段 |
-| `button_pressed` | 按键（如「已服药/知道了」） | `slot`、`action` | 需按键 |
-| `low_battery` / `battery_recovered` | 低电量告警/恢复 | `batteryPercent` | 阈值待药盒硬件定型 |
-| `error` | 错误/自检异常 | `code`、`detail` | 如传感器故障、电机/锁扣卡滞 |
-| `self_test` | 自检结果 | `summary` | 上电/周期自检 |
-| `plan_applied` | 计划版本生效 | `planVersion` | 配合二期 `plan/set` |
-| `time_skew` | 时间偏差告警 | `skewSec` | 无 RTC 或长时间未同步时提示 |
+| `pill_taken` | 取药/服药确认 | `slot`、可选 `detail.reminderId` | 需称重/红外/按键等确认手段 |
+| `button_pressed` | 按键（如「已服药/知道了」） | `slot`、`detail.action` | 需按键 |
+| `low_battery` / `battery_recovered` | 低电量告警/恢复 | `detail.batteryPercent` | 阈值待药盒硬件定型 |
+| `error` | 错误/自检异常 | `detail.code`、`detail.message` | 如传感器故障、电机/锁扣卡滞 |
+| `self_test` | 自检结果 | `detail.summary` | 上电/周期自检 |
+| `plan_applied` | 计划版本生效 | `detail.planVersion` | 配合二期 `plan/set` |
+| `time_skew` | 时间偏差告警 | `detail.skewSec` | 无 RTC 或长时间未同步时提示；companion 收到后按需补发 `time/sync`（见 5.7 节） |
 
 > v1 对 `event` 仅做校验、转发与脱敏日志，**不落盘**；服药记录/统计为二期。
 
@@ -408,8 +410,15 @@ companion 对 `reminder/triggered` 的回执。`result` 枚举：`accepted`（�
 | `listening_mode` | companion 处于 `--mic`（一直听/listening）模式，一期不支持提醒播报 |
 | `no_speaker` | `--no-voice` 或音频输出设备不可用 |
 | `shutting_down` | 关机中窗口（`shutdown_device` 受理后的延迟窗口），不阻塞关机、清除待播提醒 |
-| `rejected` | 载荷校验失败（字段缺失、超长、非法 `reminderId` 等） |
+| `rejected` | `boxId` 与 `reminderId` 均合法，但其余业务字段校验失败（如 `scheduleId` 缺失/超长、`medName`/`doseText` 超长、`slot` 越界、渲染后播报文本非法等） |
 | `duplicate` | 重复 `msgId`/`reminderId`（QoS1 重投或药盒重发），不重复播报 |
+
+**校验与回执判定顺序**：
+
+1. **外层/关键标识失败（直接丢弃，不回执）**：JSON 解析失败、超 4096 字节、非对象、`type` 与主题不匹配、`boxId` 非法/与主题不一致/不在白名单、`reminderId` 缺失/非法/超 64 字符 → 按 4.2 节丢弃、计数并脱敏告警，**不发布 `reminder/result`**（既无法填写合法 `reminderId`，也不应向非法或未授权的 `boxId` 回执）。
+2. **`boxId` 与 `reminderId` 合法，其余业务字段失败**（如 `scheduleId` 缺失/超长、`medName`/`doseText` 超长、`slot` 越界、`scheduledTs` 非法等）→ 携带该 `reminderId` 回复 `reminder/result(result="skipped", reason="rejected")`。
+3. **重复 `msgId`/`reminderId`** → 不重复播报，回复 `reminder/result(result="skipped", reason="duplicate")`。
+4. **状态与播报** → 按 6.3 节优先级处理（`shutting_down` > `listening_mode` > `no_speaker` > 忙碌有限重试 > `idle` 入队）。
 
 ### 5.6 `ack`（药盒→Jetson，QoS1，不 retained，v1 启用）
 
@@ -438,7 +447,7 @@ companion 对 `reminder/triggered` 的回执。`result` 枚举：`accepted`（�
 
 ### 5.7 `time/sync`（Jetson→药盒，QoS1，不 retained，v1 启用）
 
-用于无 RTC 或时钟漂移的药盒校时。companion 在连接 broker 后、发现药盒 `tsSource="unsynced"` 时立即发送，之后按 `XIAOYAO_MEDICINE_TIME_SYNC_INTERVAL_SEC`（默认 21600s，6h）周期发送或按需发送。
+用于无 RTC 或时钟漂移的药盒校时。companion 在连接 broker 后对已识别 `boxId`（`XIAOYAO_MEDICINE_BOX_IDS` 白名单或合法 `status`/`heartbeat` 发现的 `boxId`）立即发送一次；检测到 `status`/`heartbeat` 中 `tsSource="unsynced"` 或收到 `event="time_skew"` 时按需补发（同一 `boxId` 短冷却，如 ≥60s 防抖）；之后按 `XIAOYAO_MEDICINE_TIME_SYNC_INTERVAL_SEC`（默认 21600s，6h）周期发送。
 
 ```json
 {
@@ -447,7 +456,7 @@ companion 对 `reminder/triggered` 的回执。`result` 枚举：`accepted`（�
   "type": "time.sync",
   "boxId": "box01",
   "ts": "2027-01-02T08:00:00Z",
-  "epochMs": 1798848000000,
+  "epochMs": 1798876800000,
   "cmdId": "cmd-time-0001",
   "validUntil": "2027-01-02T08:05:00Z"
 }
@@ -456,10 +465,10 @@ companion 对 `reminder/triggered` 的回执。`result` 枚举：`accepted`（�
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `cmdId` | string | 是 | 命令幂等键 |
-| `epochMs` | int | 是 | 与 `ts` 对应的 UTC Unix 毫秒时间戳（实现时由发送方按 `ts` 换算；供无 ISO 解析器的药盒固件使用） |
+| `epochMs` | int | 是 | 与 `ts` 对应的 UTC Unix 毫秒时间戳（实现时由发送方按 `ts` 换算；`2027-01-02T08:00:00Z` 对应 `1798876800000`；供无 ISO 解析器的药盒固件使用） |
 | `validUntil` | string | 建议 | 命令有效期，过期丢弃并回 `ack result="expired"` |
 
-药盒收到后校时并回 `ack`（`cmd: "time.sync"`），后续 `status`/`ack` 中报告 `tsSource: "synced"`。
+药盒收到后以 `ts` 为准校时（`epochMs` 可作备用），回 `ack`（`cmd: "time.sync"`、`result: "ok"`），**随后发布新的 retained `status` 将 `tsSource` 更新为 `"synced"`**（后续 `heartbeat.tsSource` 同步为 `"synced"`）。`tsSource` 仅在 `status` 与 `heartbeat` 中定义（二者均含可选字段 `tsSource`）；`ack` 不携带 `tsSource`。
 
 ### 5.8 `reminder/play`（Jetson→药盒，QoS1，不 retained，**预留 / 二期**）
 
@@ -567,7 +576,7 @@ companion 对 `reminder/triggered` 的回执。`result` 枚举：`accepted`（�
 
 - **依赖**：允许新增 **`paho-mqtt >= 2.0`**（Eclipse Paho，纯 Python，支持 MQTT 3.1.1、TLS、LWT、自动重连与后台线程；许可 EPL-2.0 / EDL-1.0，实现 PR 写入 `requirements.txt` 并按需登记第三方许可）。
 - **延迟导入**：在使用 paho 的启动函数内部导入；功能默认关闭或未安装依赖时，主程序、HTTP 服务与离线 `pytest` 不受影响。启用但缺依赖 → 清晰错误日志并保持主程序运行。
-- **模块与生命周期**：后续新增 `companion/medicine.py`；使用 paho 后台线程；回调线程只做解析/校验/去重 → 调用 controller 内部提交方法（非阻塞入队或快速失败）→ 发布回执；**绝不在回调中做 TTS/阻塞等待/睡眠**。有限重试由独立轻量定时机制执行，受 TTL 与关闭事件控制。busy 重连退避 `reconnect_delay_set(1, 60)`；broker 不可达不阻塞主程序启动。停止时先清理重试/待播任务，再 `disconnect()`、`loop_stop()`（有超时上限），不影响远程服务与唤醒服务清理。
+- **模块与生命周期**：后续新增 `companion/medicine.py`；使用 paho 后台线程；回调线程只做解析/校验/去重 → 调用 controller 内部提交方法（非阻塞入队或快速失败）→ 发布回执；**绝不在回调中做 TTS/阻塞等待/睡眠**。有限重试由独立轻量定时机制执行，受 TTL 与关闭事件控制。断线重连退避 `reconnect_delay_set(1, 60)`；broker 不可达不阻塞主程序启动。停止时先清理重试/待播任务，再 `disconnect()`、`loop_stop()`（有超时上限），不影响远程服务与唤醒服务清理。
 - **启动模式**：`--wake` 与 `--mic` 模式下在远程服务启动后按环境变量启动药盒 MQTT 服务；文字模式不启动（无语音播报链路）。`--no-voice` 时服务仍可启动并接收事件/日志，但播报提交返回 `no_speaker` 并回 `skipped(no_speaker)`。
 - **默认关闭**：`XIAOYAO_MEDICINE_MQTT_ENABLE` 默认空；未启用时不连接 broker、不订阅任何主题、不新增端口/线程；`/status` 不新增字段。
 
@@ -581,7 +590,7 @@ companion 对 `reminder/triggered` 的回执。`result` 枚举：`accepted`（�
                                                      │ 渲染播报文本（模板）
                                                      │ 提交播报（复用 play_reminder 语义与忙碌矩阵）
                                                      ├─▶ reminder/result(accepted / skipped(reason) / failed)
-                                                     └─▶ 播报完成后 reminder/result(played)（PLAYED_RECEIPT=1）
+                                                     └─▶ 播报正常完成后 reminder/result(played)（PLAYED_RECEIPT=1）
 ```
 
 - **药盒本地计划为主**：companion 不保存计划、不判定提醒时刻，只负责语音播报与回执。
@@ -590,20 +599,26 @@ companion 对 `reminder/triggered` 的回执。`result` 枚举：`accepted`（�
 
 ### 6.3 忙碌、重试与回执
 
-收到合法 `reminder/triggered` 后：
+**判定顺序**（收到 `reminder/triggered` 后）：
+
+1. **外层与关键标识校验**：JSON 解析失败、超 4096 字节、非对象、`type` 不匹配、`boxId` 非法/不匹配/不在白名单、`reminderId` 缺失/非法/超长 → 直接丢弃、计数、脱敏告警，**不发布 `reminder/result`**（见 5.5 节）。
+2. **去重**：重复 `msgId`/`reminderId` → 不重复播报，回 `skipped(reason="duplicate")`。
+3. **其余业务字段校验失败**（`boxId` 与 `reminderId` 已合法）→ 回 `skipped(reason="rejected")`。
+4. **状态判定优先级**：`shutting_down` > `listening_mode` > `no_speaker` > 忙碌（`chatting`/`reminder`/队列满）有限重试 > `idle` 入队。例如：聊天中且 `--no-voice` 时应立即回 `no_speaker`，不进入忙碌重试；关机中即使处于 `--mic` 或忙碌也只回 `shutting_down`。
 
 | companion 状态 | 行为 | 回执 |
 |---|---|---|
-| `idle` 且 speaker 可用 | 入队播报（等价 `play_reminder` 已受理） | 立即 `accepted`；播报完成后 `played`（若 `PLAYED_RECEIPT=1`） |
+| `idle` 且 speaker 可用 | 入队播报（等价 `play_reminder` 已受理） | 立即 `accepted`；播报正常完成后 `played`（若 `PLAYED_RECEIPT=1`） |
 | `chatting` / `reminder`（正在播报）/ 队列已满 | **有限重试**：约每 0.5s 重试，直至 `XIAOYAO_MEDICINE_REMINDER_TTL_SEC`（默认 60s）；期间变为 `idle` 则入队播报；TTL=0 表示不重试 | 入队时 `accepted`；TTL 耗尽仍未播报 → `skipped(reason="busy_timeout")` |
 | `listening`（`--mic` 模式） | 一期不支持播报，**不重试、不打断监听** | 立即 `skipped(reason="listening_mode")` |
 | `--no-voice` 或 speaker 不可用 | 不重试 | 立即 `skipped(reason="no_speaker")` |
 | 关机中窗口（`shutdown_device` 受理后的延迟窗口） | 立即终止该提醒与待重试任务，**不阻塞关机倒计时**；关机开始/退出时清空本地待播提醒与重试任务 | 立即 `skipped(reason="shutting_down")` |
 | 重复 `msgId`/`reminderId` | 不重复播报 | `skipped(reason="duplicate")` |
-| 载荷校验失败 | 丢弃、计数、脱敏告警 | `skipped(reason="rejected")` |
-| 已受理后播报异常（TTS/音频设备失败或被取消） | 记录脱敏日志 | `failed` |
+| `boxId` 与 `reminderId` 合法但其余业务字段校验失败 | 丢弃该提醒、计数、脱敏告警 | `skipped(reason="rejected")` |
+| 外层/关键标识校验失败（解析失败、超长、`boxId` 非法、`reminderId` 缺失/非法） | 直接丢弃、计数、脱敏告警 | **不回执** |
+| 已受理后播报异常或被取消（TTS/音频设备失败、`stop_conversation`/`shutdown_device` 取消等） | 记录脱敏日志 | `failed`（**不发 `played`**） |
 
-- **`played` 回执**：`XIAOYAO_MEDICINE_PLAYED_RECEIPT` 默认 `1`，播报结束（`finally`）时发布 `reminder/result(result="played")`，让药盒屏幕/灯可显示「小药已播报」；设为 `0` 时仅回 `accepted`。
+- **`played` 回执**：`XIAOYAO_MEDICINE_PLAYED_RECEIPT` 默认 `1`。仅当播报**正常完成**（未发生异常且未被取消）时发布 `reminder/result(result="played")`，让药盒屏幕/灯可显示「小药已播报」；播报异常或被取消时只发布 `failed`，**不发 `played`**；`finally` 仅负责恢复 controller 状态（如回落播放前 mode / `end_activity`），不在此发回执。`PLAYED_RECEIPT=0` 时仅回 `accepted`。
 - **入队后超时**：在途命令 5s TTL 内未被主循环消费导致丢弃时，MQTT 层在剩余重试窗口内可重新提交；窗口耗尽则回 `skipped(reason="busy_timeout")`。
 - 所有回执发布到 `xiaoyao/medicine/<boxId>/reminder/result`，QoS1，不 retained；`message` 不含药名。
 
@@ -622,7 +637,8 @@ companion 对 `reminder/triggered` 的回执。`result` 枚举：`accepted`（�
 
 - **retained `status`**：启动/重连订阅后解析 retained 状态（`online`/`offline`/`error`，未知值忽略）；仅用于日志/告警与时间同步判断，不写入 `/status`。
 - **心跳**：超过约 3 个心跳周期（90s）未收到且 retained `status` 非 `offline` 时记告警；不自动判离线。
-- **时间同步**：连接 broker 后对每个已识别 `boxId` 发送 `time/sync`（QoS1，不 retained，带 `cmdId`、`validUntil`）；收到 `status`/`heartbeat` 中 `tsSource="unsynced"` 时立即补发；之后按 `XIAOYAO_MEDICINE_TIME_SYNC_INTERVAL_SEC` 周期发送或按需发送。收到 `ack` 记录结果（`ok`/`accepted`/`expired`/`unsupported` 等），重复 `cmdId` 忽略。
+- **已识别 `boxId`**：指 `XIAOYAO_MEDICINE_BOX_IDS` 白名单中的 `boxId`，以及从合法 `status`/`heartbeat`（`type`、主题与载荷 `boxId` 一致且通过白名单）发现的 `boxId`。
+- **时间同步**：连接 broker 后对每个已识别 `boxId` 发送 `time/sync`（QoS1，不 retained，带 `cmdId`、`validUntil`）；收到 `status`/`heartbeat` 中 `tsSource="unsynced"` 或 `event="time_skew"` 时按需补发（同一 `boxId` 短冷却，如 ≥60s 防抖）；之后按 `XIAOYAO_MEDICINE_TIME_SYNC_INTERVAL_SEC` 周期发送。收到 `ack`（`cmd: "time.sync"`）记录结果（`ok`/`accepted`/`expired`/`unsupported` 等），重复 `cmdId` 忽略；药盒校时成功后发布新的 `status` 将 `tsSource` 更新为 `"synced"`（后续 `heartbeat.tsSource` 随之为 `"synced"`）。
 - **`ack`**：解析 `cmdId`/`cmd`/`result`，仅做日志与超时统计；未知 `cmd`/`result` 忽略。
 
 ### 6.6 不落盘与日志脱敏
@@ -638,8 +654,8 @@ companion 对 `reminder/triggered` 的回执。`result` 枚举：`accepted`（�
 
 1. **连接与认证**：使用 `xiaoyao-box-<boxId>` clientId、MQTT 3.1.1、keepalive 30s、clean session true；从设备本地读取账号密码/CA 证书（不入日志）；TLS 8883 并校验服务器证书与主机名（联调期明文 1883 仅限可信局域网，上线前必须切 TLS）；认证失败/断网指数退避重连（1s→60s 封顶，带抖动），不刷屏。
 2. **连接后动作**：注册 LWT 到 `status`（`state:"offline", reason:"lwt"`, retained, QoS1）；发布 retained `status`（`state:"online"`，含 `tsSource`、`capabilities`、`planVersion`、`protocolVersion:"1"`）；订阅自己 `boxId` 下的 `time/sync`、`reminder/result`（二期再订阅 `reminder/play`、`reminder/cancel`、`plan/set`）。
-3. **心跳**：每 30s 发布 `heartbeat`（QoS0，不 retained），携带 `uptimeSec`、`batteryPercent`、`rssiDbm`、`state`（能力允许时）。
-4. **时间同步**：无 RTC 时连接后等待 `time/sync`；收到后以 `ts` 为准校时（`epochMs` 可作备用），回 `ack`（`cmd: "time.sync"`），之后 `tsSource="synced"`；**未校时（`tsSource="unsynced"`）不得上报计划触发的 `reminder/triggered`**；长时间未同步可发 `time_skew` 事件提示。
+3. **心跳**：每 30s 发布 `heartbeat`（QoS0，不 retained），携带 `uptimeSec`、`batteryPercent`、`rssiDbm`、`state`、`tsSource`（能力允许时；`tsSource` 与 `status` 一致）。
+4. **时间同步**：无 RTC 时连接后等待 `time/sync`；收到后以 `ts` 为准校时（`epochMs` 可作备用），回 `ack`（`cmd: "time.sync"`、`result: "ok"`），**并发布新的 retained `status` 将 `tsSource` 更新为 `"synced"`**（后续 `heartbeat.tsSource` 同步为 `"synced"`）；**未校时（`tsSource="unsynced"`）不得上报计划触发的 `reminder/triggered`**；长时间未同步可发 `time_skew` 事件（`detail.skewSec`）提示，companion 据此按需补发 `time/sync`。
 5. **本地计划与提醒触发**：v1 计划保存在药盒本地并由药盒配置；到点先按能力执行本地声光/屏幕提醒（可配置 companion 播报后静音/仅灯闪，或由 `reminder/result(played)` 控制停止本地提示——具体联动待药盒能力定型），同时发布 `reminder/triggered`（QoS1，不 retained），并保持 `reminderId` 对同一 `(scheduleId, 计划时刻)` 稳定不变。
 6. **命令处理**：收到任何 `retain=1` 的命令消息（`time/sync` 及二期命令）**必须丢弃并记日志**；按 `cmdId` 去重（重复回 `ack result="duplicate"`，不重复执行）；`validUntil` 过期回 `ack result="expired"`；校验失败回 `rejected`；未知命令或未启用能力回 `unsupported`；执行结果回 `ack`（`cmd` 用对应 `type`，如 `time.sync`）。
 7. **retained 与 QoS1 去重**：`status` 使用 retained；其余主题不 retained；对 QoS1 重投按 `msgId`/业务键（`reminderId`、`eventId`）去重；不依赖跨主题顺序。
@@ -657,12 +673,12 @@ companion 侧配置（全部默认关闭/最小暴露；非法值告警并回落
 |---|---|---|---|
 | `XIAOYAO_MEDICINE_MQTT_ENABLE` | 否 | 空（关闭） | 仅值为 `1` 时启用；其他非空值告警并保持关闭（与 `XIAOYAO_ALLOW_REMOTE_SHUTDOWN` 风格一致） |
 | `XIAOYAO_MEDICINE_MQTT_HOST` | 启用时必填 | 空 | broker 主机名/IP（本地 broker 可 `127.0.0.1`）；空则不启动并记日志 |
-| `XIAOYAO_MEDICINE_MQTT_PORT` | 否 | `8883`（TLS）；TLS 关闭时建议 `1883` | 1~65535；非法值告警并回落默认（`TLS=0` 且未显式指定端口时应用 1883 或要求显式配置） |
+| `XIAOYAO_MEDICINE_MQTT_PORT` | 否 | `TLS=1` 时 `8883`；`TLS=0` 时 `1883` | 1~65535；未显式设置时按 `TLS` 取默认（`TLS=1` → 8883，`TLS=0` → 1883）；非法值告警并回落对应默认 |
 | `XIAOYAO_MEDICINE_MQTT_TLS` | 否 | `1`（启用） | `1` 启用 TLS 并校验证书/主机名；`0` 仅限可信局域网临时联调（启动日志显著告警），上线前必须恢复 `1` |
 | `XIAOYAO_MEDICINE_MQTT_CA_CERT` | TLS 启用时必填 | 空 | CA 证书文件路径（本地文件，不入库）；缺失/不可读则 TLS 启动失败并记日志 |
 | `XIAOYAO_MEDICINE_MQTT_CLIENT_CERT` / `XIAOYAO_MEDICINE_MQTT_CLIENT_KEY` | 否 | 空 | 可选 mTLS 客户端证书/私钥路径（二期可选增强，v1 默认不启用）；仅配置其一告警并忽略 |
-| `XIAOYAO_MEDICINE_MQTT_USERNAME` | 启用时建议 | 空 | MQTT 用户名（与 `XIAOYAO_REMOTE_TOKEN` 独立） |
-| `XIAOYAO_MEDICINE_MQTT_PASSWORD` | 启用时建议 | 空 | MQTT 密码；**不写日志/不写错误消息**；从环境变量或 `0600` 本地文件加载 |
+| `XIAOYAO_MEDICINE_MQTT_USERNAME` | 启用时必填 | 空 | MQTT 用户名（与 `XIAOYAO_REMOTE_TOKEN` 独立）；启用时缺失则记错误日志并拒绝启动 MQTT 服务（主程序继续运行） |
+| `XIAOYAO_MEDICINE_MQTT_PASSWORD` | 启用时必填 | 空 | MQTT 密码；**不写日志/不写错误消息**；从环境变量或 `0600` 本地文件加载；启用时缺失（或仅配置用户名/密码其一）则记错误日志并拒绝启动 MQTT 服务（主程序继续运行） |
 | `XIAOYAO_MEDICINE_MQTT_CLIENT_ID` | 否 | `xiaoyao-companion` | 唯一 clientId；重复实例会被 broker 踢下线并记告警 |
 | `XIAOYAO_MEDICINE_BOX_IDS` | 否 | 空（接受任意合法 `boxId`，启动告警） | 逗号分隔白名单（如 `box01` 或 `box01,box02`）；非法 `boxId` 告警并忽略；生产建议显式配置 |
 | `XIAOYAO_MEDICINE_REMINDER_TTL_SEC` | 否 | `60` | 忙碌时提醒重试/排队总时长（建议 0~300；`0` = 不重试立即 `skipped(busy_timeout)`）；非法值告警并回落默认 |
@@ -675,7 +691,7 @@ companion 侧配置（全部默认关闭/最小暴露；非法值告警并回落
 
 | 常量 | 值 | 说明 |
 |---|---|---|
-| 主题前缀 | `xiaoyao/medicine` | 固定，与 `xiaoyao/power*` 分离 |
+| 主题前缀 | `xiaoyao/medicine` | 固定，与 `xiaoyao/power` / `xiaoyao/power/#` 分离 |
 | `KEEPALIVE_SEC` | `30` | MQTT keepalive |
 | `QOS` | `1` | 命令/状态/事件/回执默认 QoS（心跳 QoS0） |
 | `MAX_PAYLOAD_BYTES` | `4096` | 单条 JSON 上限（UTF-8） |
@@ -691,10 +707,10 @@ companion 侧配置（全部默认关闭/最小暴露；非法值告警并回落
 2. **默认关闭**：`XIAOYAO_MEDICINE_MQTT_ENABLE` 默认空；未启用时不连接 broker、不订阅、不新增端口/线程。
 3. **默认不落盘**：不保存用药计划/提醒内容/服药事件；去重表仅内存；`/status` 不新增字段；记录/统计与保留期待二期另行设计（本地最小化、`0600`、保留期可配、可清除）。
 4. **日志脱敏**（默认 `LOG_REDACT=1`）：仅元数据，不打印药名/剂量/`displayText` 原文；MQTT 用户名/密码、TLS 私钥、`XIAOYAO_REMOTE_TOKEN` 永不打印；原始 payload 不打印。
-5. **凭据分离**：MQTT 用户名/密码与 `XIAOYAO_REMOTE_TOKEN` 独立；mosquitto 密码哈希存储、权限 `0600`；CA 私钥/证书不入库、不写文档；真实 IP/凭据只在本地配置。
+5. **凭据分离**：MQTT 用户名/密码与 `XIAOYAO_REMOTE_TOKEN` 独立；mosquitto 密码哈希存储、属主 `mosquitto:mosquitto`、权限 `0600`；CA 私钥/证书不入库、不写文档；真实 IP/凭据只在本地配置。
 6. **输入不可信**：所有 MQTT 载荷按 4.2 校验（大小、类型、白名单、长度、时间戳），不信任药盒上报内容；`medName`/`doseText` 仅作为文本渲染进 TTS（经 `tts.py` 清理），不得用作文件路径/环境变量/命令/日志注入。
 7. **命令防重放**：命令主题不 retained；药盒忽略 `retain=1` 命令；`cmdId` 去重 + `validUntil` 过期拒绝 + clean session 不补发。
-8. **ACL 最小权限**：药盒账号仅能读写自己 `boxId` 的主题，不能读写 `xiaoyao/power*`、不能订阅 `#`；companion 账号不触碰 `xiaoyao/power*`。
+8. **ACL 最小权限**：药盒账号仅能读写自己 `boxId` 的主题，不能读写 `xiaoyao/power` / `xiaoyao/power/#`、不能订阅 `#`；companion 账号不触碰 `xiaoyao/power` / `xiaoyao/power/#`。
 9. **与远程关机解耦**：药盒事件不能触发关机/开机；关机中窗口立即跳过提醒且不阻塞关机；药盒无法通过 MQTT 修改 companion 的 token/配置。
 10. **传输安全底线**：仅限可信局域网；默认 TLS 8883 + 单向证书校验 + 用户名密码 + ACL；一期联调明文 1883 仅临时使用并在上线前切 TLS；密码随机且不入库。
 
@@ -714,38 +730,57 @@ sudo systemctl enable --now mosquitto
 
 ### 10.2 生成自签 CA 与服务器证书（占位）
 
+CA 私钥保存在独立的 root 仅可读目录（`/root/xiaoyao-ca/`），**不放入 broker 读取的证书目录**；`/etc/mosquitto/certs` 等 broker 读取的目录/文件属主为 `mosquitto:mosquitto`，确保 `mosquitto.service` 启动与重载时可读取。
+
 ```bash
-# 目录权限 0700，私钥 0600；<...> 为本地占位值
-sudo mkdir -p /etc/mosquitto/certs && sudo chmod 700 /etc/mosquitto/certs
-# 1) 自签 CA（离线/本地生成，CA 私钥仅签发使用，不入库）
-openssl req -x509 -newkey rsa:4096 -nodes -days 3650 \
-  -keyout /etc/mosquitto/certs/<CA_KEY> -out /etc/mosquitto/certs/<CA_CERT> \
-  -subj "/CN=xiaoyao-medicine-ca"
-# 2) 服务器私钥与证书请求（SAN 填 Jetson 局域网 IP/主机名）
-openssl genrsa -out /etc/mosquitto/certs/<SERVER_KEY> 2048
-openssl req -new -key /etc/mosquitto/certs/<SERVER_KEY> \
-  -out /etc/mosquitto/certs/<SERVER_CSR> -subj "/CN=<JETSON_HOST>"
-# 3) 用 CA 签发服务器证书（SAN 示例：IP:<JETSON_LAN_IP>,DNS:<JETSON_HOST>）
-openssl x509 -req -in /etc/mosquitto/certs/<SERVER_CSR> \
-  -CA /etc/mosquitto/certs/<CA_CERT> -CAkey /etc/mosquitto/certs/<CA_KEY> \
+# 目录与属主：CA 目录仅 root 可读（0700）；broker 证书目录 mosquitto 可读（0750）
+sudo install -d -o root -g root -m 0700 /root/xiaoyao-ca
+sudo install -d -o mosquitto -g mosquitto -m 0750 /etc/mosquitto/certs
+
+# 1) 自签 CA（离线/本地生成；CA 私钥仅签发使用，不入库、不放在 broker 目录）
+#    X.509 v3 扩展：basicConstraints=critical,CA:TRUE 与 keyUsage=critical,keyCertSign,cRLSign
+sudo openssl req -x509 -newkey rsa:4096 -nodes -days 3650 \
+  -keyout /root/xiaoyao-ca/<CA_KEY> -out /root/xiaoyao-ca/<CA_CERT> \
+  -subj "/CN=xiaoyao-medicine-ca" \
+  -addext "basicConstraints=critical,CA:TRUE" \
+  -addext "keyUsage=critical,keyCertSign,cRLSign"
+
+# 2) 服务器私钥与证书请求（SAN 填 Jetson 局域网 IP/主机名；CSR 放 CA 目录）
+sudo openssl genrsa -out /etc/mosquitto/certs/<SERVER_KEY> 2048
+sudo openssl req -new -key /etc/mosquitto/certs/<SERVER_KEY> \
+  -out /root/xiaoyao-ca/<SERVER_CSR> -subj "/CN=<JETSON_HOST>"
+
+# 3) 用 CA 签发服务器证书（X.509 v3 扩展：CA:FALSE / keyUsage / EKU=serverAuth / SAN）
+sudo openssl x509 -req -in /root/xiaoyao-ca/<SERVER_CSR> \
+  -CA /root/xiaoyao-ca/<CA_CERT> -CAkey /root/xiaoyao-ca/<CA_KEY> \
   -CAcreateserial -out /etc/mosquitto/certs/<SERVER_CERT> -days 825 \
-  -extfile <(printf "subjectAltName=IP:<JETSON_LAN_IP>,DNS:<JETSON_HOST>")
-# 4) 权限收紧；CA 证书（仅证书、非私钥）分发给 companion 与药盒
-sudo chmod 600 /etc/mosquitto/certs/<CA_KEY> /etc/mosquitto/certs/<SERVER_KEY>
-sudo chown mosquitto:mosquitto /etc/mosquitto/certs/<SERVER_CERT> /etc/mosquitto/certs/<SERVER_KEY>
+  -extfile <(printf "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:<JETSON_LAN_IP>,DNS:<JETSON_HOST>\n")
+
+# 4) 仅将 CA 证书（公钥部分，非私钥）复制到 broker 目录；CA 证书同时分发给 companion 与药盒
+sudo install -o mosquitto -g mosquitto -m 0640 /root/xiaoyao-ca/<CA_CERT> /etc/mosquitto/certs/<CA_CERT>
+
+# 5) 属主/权限核对与收紧：证书/私钥归 mosquitto；CA 私钥仅留在 /root/xiaoyao-ca/
+sudo chown -R mosquitto:mosquitto /etc/mosquitto/certs
+sudo chmod 0750 /etc/mosquitto/certs
+sudo chmod 0600 /etc/mosquitto/certs/<SERVER_KEY> /root/xiaoyao-ca/<CA_KEY>
+sudo chmod 0640 /etc/mosquitto/certs/<SERVER_CERT> /etc/mosquitto/certs/<CA_CERT>
 ```
+
+> 证书含完整 X.509 v3 扩展（CA 的 `basicConstraints`/`keyUsage`，服务器证书的 `basicConstraints`/`keyUsage`/`extendedKeyUsage=serverAuth`/`subjectAltName`），以兼容 Python 3.13+ 默认严格证书校验（`ssl.VERIFY_X509_STRICT`）与 ESP32 mbedTLS 校验证书链。
 
 ### 10.3 账号与 ACL（占位）
 
 ```bash
-# 密码哈希存储（不存明文），权限 0600
-sudo touch /etc/mosquitto/passwd && sudo chmod 600 /etc/mosquitto/passwd
+# 密码哈希存储（不存明文）；属主调整为 mosquitto 服务用户、权限 0600，否则 broker 无法读取
+sudo touch /etc/mosquitto/passwd
 sudo mosquitto_passwd -b /etc/mosquitto/passwd xiaoyao-companion '<STRONG_PASSWORD_1>'
 sudo mosquitto_passwd -b /etc/mosquitto/passwd box-box01 '<STRONG_PASSWORD_2>'
 # 新增药盒：sudo mosquitto_passwd -b /etc/mosquitto/passwd box-<boxId> '<STRONG_PASSWORD>'
+sudo chown mosquitto:mosquitto /etc/mosquitto/passwd
+sudo chmod 0600 /etc/mosquitto/passwd
 ```
 
-`/etc/mosquitto/aclfile`（权限 `0600`，示例）：
+`/etc/mosquitto/aclfile`（属主 `mosquitto:mosquitto`，权限 `0600`，示例）：
 
 ```text
 # companion：读药盒状态/事件/触发/ack，写回执/时间同步（二期再开放 play/cancel/plan）
@@ -778,15 +813,40 @@ topic read  xiaoyao/medicine/box01/time/sync
 # topic read  xiaoyao/medicine/box01/plan/set
 # topic write xiaoyao/medicine/box01/plan/state
 
-# 既有 ESP32 远程开机账号（示例，不在本协议范围；禁止访问 xiaoyao/medicine*）
+# 既有 ESP32 远程开机账号（示例，不在本协议范围；禁止访问 xiaoyao/medicine/#）
 # user esp32-power
 # topic write xiaoyao/power/status
 # topic read  xiaoyao/power
 ```
 
+```bash
+# ACL 文件属主/权限（与密码文件一致，broker 服务用户可读）
+sudo chown mosquitto:mosquitto /etc/mosquitto/aclfile
+sudo chmod 0600 /etc/mosquitto/aclfile
+```
+
+**所有权/权限核对命令**（部署或重载配置前执行，确保 broker 用户可读、CA 私钥不可读）：
+
+```bash
+sudo ls -ld /root/xiaoyao-ca /etc/mosquitto/certs
+sudo ls -l /etc/mosquitto/certs /etc/mosquitto/passwd /etc/mosquitto/aclfile
+sudo namei -l /etc/mosquitto/certs/<SERVER_KEY>
+sudo -u mosquitto head -c1 /etc/mosquitto/certs/<SERVER_KEY> >/dev/null && echo "OK: server key readable by mosquitto"
+sudo -u mosquitto head -c1 /etc/mosquitto/certs/<SERVER_CERT> >/dev/null && echo "OK: server cert readable by mosquitto"
+sudo -u mosquitto head -c1 /etc/mosquitto/certs/<CA_CERT> >/dev/null && echo "OK: ca cert readable by mosquitto"
+sudo -u mosquitto head -c1 /etc/mosquitto/passwd >/dev/null && echo "OK: passwd readable by mosquitto"
+sudo -u mosquitto head -c1 /etc/mosquitto/aclfile >/dev/null && echo "OK: aclfile readable by mosquitto"
+sudo -u mosquitto head -c1 /root/xiaoyao-ca/<CA_KEY> >/dev/null 2>&1 && echo "ERROR: CA key readable by mosquitto" || echo "OK: CA key not readable by mosquitto"
+```
+
 ### 10.4 mosquitto 配置（占位，`/etc/mosquitto/conf.d/medicine.conf`）
 
+确认 `/etc/mosquitto/mosquitto.conf` 包含 `include_dir /etc/mosquitto/conf.d`（Debian/Ubuntu 默认包含；若被修改需显式 include 或把配置并入主配置）。
+
 ```conf
+# 默认 per_listener_settings false：allow_anonymous / password_file / acl_file 为全局设置，对所有 listener 生效。
+# 若改为 per_listener_settings true，须为每个 listener 分别配置认证与 ACL。
+
 # 生产：TLS 8883（可仅绑定局域网地址并配合防火墙）
 listener 8883
 allow_anonymous false
@@ -802,8 +862,8 @@ log_type warning
 log_type notice
 
 # 一期联调临时明文（仅可信局域网；上线前禁用/删除本段并切回 TLS）
+# 默认 per_listener_settings false 时 allow_anonymous/password_file/acl_file 全局生效，此 listener 自动沿用
 # listener 1883 0.0.0.0
-# allow_anonymous false
 ```
 
 修改后重启并检查状态：`sudo systemctl restart mosquitto && sudo systemctl status mosquitto`。
@@ -814,14 +874,15 @@ log_type notice
 - [ ] 模拟药盒：发布 retained `status online`、周期 `heartbeat`、`event`、`reminder/triggered`；观察 companion 脱敏日志、喇叭播报文本、`reminder/result(accepted/played/skipped)` 正确。
 - [ ] `--wake` + `XIAOYAO_MEDICINE_MQTT_ENABLE=1`：连接日志不含密码；`/api/v1/status` 与 v1.3 一致无回归；`--mic` 下触发回 `skipped(listening_mode)`；聊天中触发在对话结束后补播（或 TTL 超时 `busy_timeout`）；关机中触发回 `skipped(shutting_down)` 且关机延迟不受影响。
 - [ ] 断网/重连：停止 broker 或断 Wi-Fi 后 companion 退避重连不阻塞主循环；恢复后自动重连并收到 retained `status`；药盒断开后 LWT 在 `status` 上出现 `offline` retained，重连后恢复 `online`；重启 Jetson 后 companion 启动即读到 retained `status`。
-- [ ] 时间同步：无 RTC 药盒连接后收到 `time/sync` 并回 `ack`，`tsSource` 由 `unsynced` 变为 `synced`；未校时不上报计划触发。
+- [ ] 时间同步：无 RTC 药盒连接后收到 `time/sync` 并回 `ack`（`result: "ok"`），随后发布新 `status`，`tsSource` 由 `unsynced` 变为 `synced`（`heartbeat.tsSource` 同步）；未校时不上报计划触发。
 - [ ] 安全自查：进程/日志/仓库无明文密码与私钥；环境变量或 `0600` 文件权限正确；`XIAOYAO_MEDICINE_MQTT_TLS=0` 时启动日志有显著告警。
+- [ ] 权限与服务：按 10.3 节命令核对 `/etc/mosquitto/certs`、`passwd`、`aclfile` 属主为 `mosquitto:mosquitto` 且 broker 用户可读、`/root/xiaoyao-ca/<CA_KEY>` 对 broker 用户不可读；`sudo systemctl restart mosquitto` 与 `SIGHUP` 重载均成功。
 - [ ] 资源：mosquitto + companion 在数连接下内存/CPU 低且稳定。
 
 ### 10.6 运维注意
 
 - 用户服务 `Linger=no` 的已知问题只影响用户级服务；mosquitto 以系统服务运行，开机自启不受影响。companion 本身的开机自启（如需）由部署侧另行配置。
-- 证书轮换、密码更换在维护窗口进行，更新后重启 broker 并重连客户端。
+- 证书轮换、密码更换在维护窗口进行，更新后重启 broker 并重连客户端；CA 私钥始终留在 `/root/xiaoyao-ca/`（`root:root 0700`），不复制到 broker 证书目录。
 - broker 日志关注认证失败/连接异常；不记录密码；异常高频重试通常意味着凭据或证书不一致。
 - 多药盒时每盒独立账号（`box-<boxId>`）与 ACL 条目，clientId 与 `boxId` 一一对应。
 
@@ -857,3 +918,4 @@ log_type notice
 | 版本 | 日期 | 变更 |
 |---|---|---|
 | v1.0 | 2027-01-02 | 定稿：基于已确认决策整理。确认 broker 为 Jetson 本地 mosquitto 系统服务；允许新增 `paho-mqtt >= 2.0`（实现 PR 写入）；提醒以药盒本地计划为主、companion 只负责语音播报与回执，v1 plan 由药盒本地配置、`plan/set`/`plan/state` 仅预留（APP 统一管理为二期）；传输安全为自签 CA + 单向 TLS 8883 + 用户名密码 + 按 boxId ACL，一期联调可临时明文 1883，mTLS 可选二期；药盒为独立 ESP32 设备、能力待成型后补充、本期不做药盒固件；v1 不落盘、支持多盒先验证 `box01`、忙碌有限重试 TTL 60s、`--mic` 回 `skipped(listening_mode)`、播报完成回 `played`、默认模板与日志脱敏、无 RTC 先 `time/sync` 未校时不上报触发、不改 HTTP 协议、命名空间 `xiaoyao/medicine/<boxId>/...`、独立文档 `docs/protocol-medicine.md`。 |
+| v1.0（审核修订） | 2027-01-02 | 自洽性与部署修订：修正 `time/sync` 示例 `epochMs` 与 `ts` 一致；明确 `played` 仅在播报正常完成后发送、异常/取消回 `failed` 不发 `played`；区分外层/关键标识校验失败直接丢弃不回执与业务字段失败回 `skipped(rejected)`；`heartbeat` 补 `tsSource` 并明确校时后回 `ack` + 新 `status` 更新 `tsSource`；部署脚本将 CA 私钥移至独立 root 目录、修正 broker 读取文件属主/权限并补 X.509 v3 扩展；收敛 `PORT` 默认值、`USERNAME`/`PASSWORD` 必填校验、忙碌判定优先级、`event` 特有字段入 `detail`、通配符 `#` 与 `per_listener_settings` 说明。 |
